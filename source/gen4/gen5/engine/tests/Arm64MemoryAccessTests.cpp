@@ -172,6 +172,70 @@ void Pairs() {
     }
 }
 
+void NeonReplicate() {
+    struct Case { uint32_t instruction; unsigned registers, element, width, first, base, increment; };
+    constexpr Case cases[] {
+        {0x0d40c061, 1, 1, 8, 1, 3, 0},     // LD1R.8B
+        {0x4d40cd51, 1, 8, 16, 17, 10, 0},  // LD1R.2D
+        {0x4dffc47f, 2, 2, 16, 31, 3, 4},   // LD2R.8H, wrapping at V31, post #4
+        {0x0dc5e861, 3, 4, 8, 1, 3, 19},    // LD3R.2S, post X5
+        {0x4d60e3e1, 4, 1, 16, 1, 31, 0},   // LD4R.16B, SP
+    };
+    for (const auto& c : cases) {
+        Memory memory;
+        auto state = Registers();
+        state.x[c.base] = Guest + 64;
+        state.x[5] = 19;
+        auto expected = state;
+        for (unsigned reg = 0; reg < c.registers; ++reg) {
+            auto& vector = expected.v[(c.first + reg) % 32];
+            vector.fill(std::byte{});
+            for (unsigned offset = 0; offset < c.width; offset += c.element)
+                std::copy_n(memory.bytes.data() + 64 + c.element * reg, c.element, vector.data() + offset);
+        }
+        expected.x[c.base] += c.increment;
+        const unsigned size = c.registers * c.element;
+        Success(c.instruction, Guest + 64 + size - 1, state, memory, expected, memory.bytes,
+                Guest + 64, size, Access::Read, "replicated SIMD load, register wrap and writeback");
+        state.x[c.base] = Guest + 64;
+        memory.limit = 64 + size - 1;
+        Rejected(c.instruction, Guest + 64, state, memory, "replicated load validates full operand");
+    }
+}
+
+void NeonSingleLane() {
+    struct Case { uint32_t instruction; unsigned registers, width, lane, first, base, increment; bool load; };
+    constexpr Case cases[] {
+        {0x0d009290, 1, 4, 1, 16, 20, 0, false}, // ST1.S
+        {0x4dff1c7f, 2, 1, 15, 31, 3, 2, true},  // LD2.B, wrap and post #2
+        {0x4d857061, 3, 2, 6, 1, 3, 19, false},  // ST3.H, post X5
+        {0x4d60a3e1, 4, 4, 2, 1, 31, 0, true},   // LD4.S, SP
+        {0x4d208460, 2, 8, 1, 0, 3, 0, false},   // ST2.D
+        {0x0d400060, 1, 1, 0, 0, 3, 0, true},    // LD1.B
+    };
+    for (const auto& c : cases) {
+        Memory memory;
+        auto state = Registers();
+        state.x[c.base] = Guest + 64;
+        state.x[5] = 19;
+        auto expected = state;
+        auto bytes = memory.bytes;
+        for (unsigned reg = 0; reg < c.registers; ++reg) {
+            auto* lane = expected.v[(c.first + reg) % 32].data() + c.width * c.lane;
+            auto* value = bytes.data() + 64 + reg * c.width;
+            if (c.load) std::copy_n(value, c.width, lane);
+            else std::copy_n(lane, c.width, value);
+        }
+        expected.x[c.base] += c.increment;
+        const unsigned size = c.registers * c.width;
+        Success(c.instruction, Guest + 64 + size - 1, state, memory, expected, bytes,
+                Guest + 64, size, c.load ? Access::Read : Access::Write, "single-lane SIMD transfer");
+        state.x[c.base] = Guest + 64;
+        memory.limit = 64 + size - 1;
+        Rejected(c.instruction, Guest + 64, state, memory, "single-lane transfer validates full operand");
+    }
+}
+
 void NeonMultiple() {
     struct Case { uint32_t opcode; unsigned registers, element, vector_size, first; bool interleaved,load,post,register_post; };
     constexpr Case cases[]{
@@ -278,7 +342,7 @@ void OrderedAndAtomic() {
 
 void Negative() {
     Memory m; auto s=Registers(); s.x[1]=Guest+64; s.x[2]=Guest+64; s.x[4]=Guest+64;
-    for(const uint32_t opcode:{0xffffffffu,0xd503201fu,0x0d400c20u,0x4d40c020u,
+    for(const uint32_t opcode:{0xffffffffu,0xd503201fu,0x0d404420u,0x0d409420u,0x4d41c020u,0x4d40d020u,
             0xc85ffc20u,0xc85f7c20u,0xc802fc20u,0xc8027c20u,
             0xc87f8440u,0xc87f0440u,0xc8238440u,0xc8230440u})
         Rejected(opcode,Guest+64,s,m,"unknown, unsupported lane and LL/SC instructions rejected");
@@ -491,7 +555,7 @@ void UnalignedScalarTransfers() {
 }
 } // namespace
 int main() {
-    Scalar(); Pairs(); NeonMultiple(); OrderedAndAtomic(); Negative(); ZeroCacheBlock(); ConcurrentAtomics();
+    Scalar(); Pairs(); NeonMultiple(); NeonReplicate(); NeonSingleLane(); OrderedAndAtomic(); Negative(); ZeroCacheBlock(); ConcurrentAtomics();
     ConcurrentScalarTransfers(); UnalignedScalarTransfers();
     std::printf("Arm64MemoryAccessTests: %u checks passed\n",checks);
 }

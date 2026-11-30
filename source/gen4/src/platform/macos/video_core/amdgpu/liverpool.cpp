@@ -31,18 +31,11 @@
 
 namespace AmdGpu {
 
-static void MaybeRecordVideoOutLabelLock(Libraries::VideoOut::VideoOutPort* vo_port, u64* address,
-                                         const void* data, u32 data_size) {
-    if (vo_port == nullptr || address == nullptr || !vo_port->IsVoLabel(address)) {
-        return;
+static void WriteGpuData(Libraries::VideoOut::VideoOutPort* port, void* address,
+                         const void* data, size_t size) {
+    if (!port || !port->flip_labels.TryWrite(address, data, size)) {
+        std::memcpy(address, data, size);
     }
-    u64 value = 0;
-    std::memcpy(&value, data, std::min<size_t>(data_size, sizeof(value)));
-    if (value != 1) {
-        return;
-    }
-    std::scoped_lock lock{vo_port->port_mutex};
-    vo_port->flip_labels.RecordGpuLock(vo_port->LabelIndex(address));
 }
 
 static const char* dcb_task_name{"DCB_TASK"};
@@ -933,8 +926,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const u32 data_size = (header->type3.count.Value() - 2) * 4;
                 u64* address = write_data->Address<u64*>();
                 if (!write_data->wr_one_addr.Value()) {
-                    MaybeRecordVideoOutLabelLock(vo_port, address, write_data->data, data_size);
-                    std::memcpy(address, write_data->data, data_size);
+                    WriteGpuData(vo_port, address, write_data->data, data_size);
                 } else {
                     UNREACHABLE();
                 }
@@ -999,24 +991,20 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     LOG_ERROR(Lib_GnmDriver, "IT_WAIT_REG_MEM null address — skipping");
                     break;
                 }
-                // Optimization: VO label waits are special because the emulator
-                // will write to the label when presentation is finished. So if
-                // there are no other submits to yield to we can sleep the thread
-                // instead and allow other tasks to run.
-                const u64* wait_addr = wait_reg_mem->Address<u64*>();
+                if (wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
+                    vo_port && vo_port->flip_labels.Contains(wait_reg_mem->Address())) {
+                    const auto ready = [&] { return wait_reg_mem->Test(regs.reg_array); };
 #if !defined(LUMEN_GEN4_ENABLE_FEX_GUEST_CPU) || defined(LUMEN_GEN4_DIRECT_FEX)
-                if (vo_port->IsVoLabel(wait_addr) &&
-                    num_submits == mapped_queues[GfxQueueId].submits.size()) {
-                    if (!wait_reg_mem->Test(regs.reg_array)) {
-                        LOG_WARNING(Render_Vulkan,
-                                    "VO label wait addr={:#x} value={:#x} ref={:#x} index={}",
-                                    reinterpret_cast<uintptr_t>(wait_addr), *wait_addr,
-                                    wait_reg_mem->ref, vo_port->LabelIndex(wait_addr));
+                    if (num_submits == mapped_queues[GfxQueueId].submits.size()) {
+                        vo_port->flip_labels.Wait(ready);
+                        break;
                     }
-                    vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
+#endif
+                    while (!vo_port->flip_labels.Test(ready)) {
+                        YIELD_GFX();
+                    }
                     break;
                 }
-#endif
                 u64 wait_iterations = 0;
                 while (!wait_reg_mem->Test(regs.reg_array)) {
 #ifdef ENABLE_LUMEN_HOST_RUNTIME
@@ -1427,9 +1415,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
             const u32 data_size = (header->type3.count.Value() - 2) * 4;
             if (!write_data->wr_one_addr.Value()) {
-                MaybeRecordVideoOutLabelLock(vo_port, write_data->Address<u64*>(),
-                                             write_data->data, data_size);
-                std::memcpy(write_data->Address<void*>(), write_data->data, data_size);
+                WriteGpuData(vo_port, write_data->Address<void*>(), write_data->data, data_size);
             } else {
                 UNREACHABLE();
             }
@@ -1453,6 +1439,13 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
                 !Pm4GuestPointerUsable(wait_reg_mem->Address<const void*>())) {
                 LOG_ERROR(Lib_GnmDriver, "ASC IT_WAIT_REG_MEM null address — skipping");
+                break;
+            }
+            if (wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
+                vo_port && vo_port->flip_labels.Contains(wait_reg_mem->Address())) {
+                while (!vo_port->flip_labels.Test([&] { return wait_reg_mem->Test(regs.reg_array); })) {
+                    YIELD_ASC(vqid);
+                }
                 break;
             }
             u64 wait_iterations = 0;

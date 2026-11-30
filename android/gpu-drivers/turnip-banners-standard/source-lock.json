@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "name": "Mesa Turnip Banners Standard r3",
+  "source_repository": "https://gitlab.freedesktop.org/mesa/mesa",
+  "source_commit": "c823a83e8f373a5c36c2b9ed1d7dc98a4f3360ee",
+  "recipe_repository": "https://github.com/The412Banner/Banners-Turnip",
+  "recipe_commit": "7be393dd160769eb36d9962a2605ed18fd90c2ed",
+  "recipe_license": "GPL-3.0",
+  "release": "v27.0.0-20261018-r3",
+  "variant": "Standard Android/AdrenoTools (KGSL Adreno 6xx/7xx)",
+  "archive_url": "https://github.com/The412Banner/Banners-Turnip/releases/download/v27.0.0-20261018-r3/Turnip-v27.0.0-20261018-r3.zip",
+  "archive_sha256": "3431048d3f2508e7d70f94a28b347cfdf08e60f1dc3c738025aa3640b0560b71",
+  "archive_bytes": 2638013,
+  "minimum_android_api": 28,
+  "files": {
+    "libvulkan_freedreno.so": {
+      "sha256": "c8d1654331d9f87287cbc44fa5a934348f4b7b5207aa558f83850209eaa3ef1d",
+      "bytes": 13487952
+    },
+    "meta.json": {
+      "sha256": "92da041cb755009a6a3e21b768884a7068165301deb20738091b839eb47e6126",
+      "bytes": 343
+    }
+  },
+  "legal_files": {
+    "NOTICE.txt": {
+      "sha256": "62b03ec0f821bd822f5b67b3861f04d80ed119ab58bfdbaf4639b4b2ba458543",
+      "bytes": 919
+    }
+  },
+  "shared_legal_assets": "Legal/Vulkan/turnip-banners"
+}

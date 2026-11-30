@@ -444,7 +444,7 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
                               ir.UMin(IR::U32{indexed_table->index}, ir.Imm32(31)));
     }
 
-    if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
+    if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw || inst.GetOpcode() == IR::Opcode::ImageQueryLod) {
         auto& lod_prod = resource.sharps[1].post_op_data.lod_prod;
         const u32 sampler_binding = descriptors.Add(SamplerResource{
             .sharp_fetch = ConstructSharpFetch<AmdGpu::Sampler>(resource.sharps[1]),
@@ -564,7 +564,7 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
 }
 
 IR::U32 CalculateBufferAddress(IR::IREmitter& ir, const IR::Inst& inst, const Info& info,
-                               const AmdGpu::Buffer& buffer, u32 stride) {
+                               const AmdGpu::Buffer& buffer, u32 stride, const Profile& profile) {
     const auto inst_info = inst.Flags<IR::BufferInstInfo>();
     const u32 inst_offset = inst_info.inst_offset.Value();
     const auto is_inst_typed = inst_info.inst_data_fmt != AmdGpu::DataFormat::FormatInvalid;
@@ -594,15 +594,22 @@ IR::U32 CalculateBufferAddress(IR::IREmitter& ir, const IR::Inst& inst, const In
         const IR::U32 vgpr_index = IR::GetBufferIndexArg(&inst);
         index = ir.IAdd(index, vgpr_index);
     }
-    if (buffer.add_tid_enable) {
-        ASSERT_MSG(info.l_stage == LogicalStage::Compute,
-                   "Thread ID buffer addressing is not supported outside of compute.");
-        const IR::U32 thread_id{ir.LaneId()};
+    if (buffer.add_tid_enable && (buffer.swizzle_enable || stride != 0)) {
+        // ADD_TID is a wave lane index in every shader stage, not a compute
+        // local invocation or a graphics vertex index. A linear zero stride
+        // removes its contribution entirely and needs no subgroup support.
+        ASSERT_MSG(profile.supports_subgroup_lane,
+                   "ADD_TID requires subgroup BASIC support in the host stage: "
+                   "guest_stage={} logical_stage={} shader={:#x} opcode={} "
+                   "stride={} swizzle={} index_stride={} element_size={} idxen={} offen={}",
+                   info.stage, u32(info.l_stage), info.pgm_hash, inst.GetOpcode(), stride,
+                   u32(buffer.swizzle_enable), buffer.GetIndexStride(), buffer.GetElementSize(),
+                   u32(inst_info.index_enable), u32(inst_info.voffset_enable));
+        const IR::U32 thread_id = ir.BitwiseAnd(ir.LaneId(), ir.Imm32(63));
         index = ir.IAdd(index, thread_id);
     }
     // offset = (inst_offen ? vgpr_offset : 0) + inst_offset
     IR::U32 offset = ir.Imm32(inst_offset);
-    offset = ir.IAdd(offset, soffset);
     if (inst_info.voffset_enable) {
         const IR::U32 voffset = IR::GetBufferVOffsetArg(&inst);
         offset = ir.IAdd(offset, voffset);
@@ -633,13 +640,16 @@ IR::U32 CalculateBufferAddress(IR::IREmitter& ir, const IR::Inst& inst, const In
         // buffer_offset = index * const_stride + offset
         buffer_offset = ir.IAdd(ir.IMul(index, const_stride), offset);
     }
+    // The scalar byte offset belongs to the resource base, outside the
+    // swizzled index/offset permutation (Sea Islands ISA 8.1.5).
+    buffer_offset = ir.IAdd(buffer_offset, soffset);
     if (shift != 0) {
         buffer_offset = ir.ShiftRightLogical(buffer_offset, ir.Imm32(shift));
     }
     return buffer_offset;
 }
 
-void PatchBufferArgs(IR::Inst& inst, Info& info) {
+void PatchBufferArgs(IR::Inst& inst, Info& info, const Profile& profile) {
     const auto handle = inst.Arg(0);
     const auto buffer_res = info.buffers[handle.U32()];
     const auto buffer = buffer_res.GetSharp(info);
@@ -651,7 +661,7 @@ void PatchBufferArgs(IR::Inst& inst, Info& info) {
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
     inst.SetArg(IR::LoadBufferArgs::Address,
-                CalculateBufferAddress(ir, inst, info, buffer, buffer.stride));
+                CalculateBufferAddress(ir, inst, info, buffer, buffer.stride, profile));
 }
 
 IR::Value FixCubeCoords(IR::IREmitter& ir, const AmdGpu::Image& image, const IR::Value& x,
@@ -955,6 +965,15 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
             : IR::U32{};
     const auto ms = has_ms ? IR::U32{arg} : IR::U32{};
 
+    // Image atomics have no separate IR sample argument. Retain the GCN fragid
+    // after the spatial coordinates; the backend splits it for ImageTexelPointer.
+    if (has_ms && IsImageAtomicInstruction(inst)) {
+        inst.SetArg(1, view_type == AmdGpu::ImageType::Color2DMsaaArray
+                           ? ir.CompositeConstruct(body->Arg(0), body->Arg(1), body->Arg(2), ms)
+                           : ir.CompositeConstruct(body->Arg(0), body->Arg(1), ms));
+        return;
+    }
+
     const auto is_storage = image_res.is_written;
     if (inst.GetOpcode() == IR::Opcode::ImageRead) {
         auto texel = ir.ImageRead(image_handle, coords, lod, ms, inst_info);
@@ -1001,7 +1020,7 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
     for (const auto& usage : resources) {
         IR::Inst& inst = *usage.user;
         if (IsBufferInstruction(inst)) {
-            PatchBufferArgs(inst, info);
+            PatchBufferArgs(inst, info, profile);
         } else if (IsImageInstruction(inst)) {
             PatchImageArgs(inst, info);
         } else if (IsDataRingInstruction(inst)) {

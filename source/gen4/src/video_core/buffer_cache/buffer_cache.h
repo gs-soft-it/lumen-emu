@@ -45,6 +45,9 @@ class MemoryTracker;
 class PageManager;
 
 class BufferCache {
+    friend class BufferGarbageCollectionContractTest;
+    friend class BufferUploadChunkContractTest;
+
 public:
     static constexpr u32 CACHING_PAGEBITS = 14;
     static constexpr u64 CACHING_PAGESIZE = u64{1} << CACHING_PAGEBITS;
@@ -90,6 +93,9 @@ public:
     /// Allocates and populates the BDA page table on the first DMA shader binding.
     [[nodiscard]] Buffer* GetBdaPageTableBuffer();
 
+    /// Returns the small descriptor containing the full table's GPU address.
+    [[nodiscard]] Buffer* GetBdaPageTableRootBuffer();
+
     /// Retrieves the fault buffer.
     [[nodiscard]] Buffer* GetFaultBuffer() noexcept {
         return fault_manager.GetFaultBuffer();
@@ -100,21 +106,16 @@ public:
         return slot_buffers[id];
     }
 
-    /// Retrieves a utility buffer optimized for specified memory usage.
-    StreamBuffer& GetUtilityBuffer(MemoryUsage usage) noexcept {
-        if (usage == MemoryUsage::Stream) {
-            return stream_buffer;
-        } else if (usage == MemoryUsage::Download) {
-            return download_buffer;
-        } else if (usage == MemoryUsage::DeviceLocal) {
-            return device_buffer;
-        } else {
-            return staging_buffer;
-        }
-    }
+    /// Retrieves a utility ring. Download storage is allocated on first use.
+    StreamBuffer& GetUtilityBuffer(MemoryUsage usage);
 
-    /// Invalidates any buffer in the logical page range.
-    void InvalidateMemory(VAddr device_addr, u64 size);
+    /// Scratch for image transfers; grows on demand and retires old GPU uses safely.
+    Buffer& GetImageCopyBuffer(u64 required_bytes);
+
+    /// Prepare a CPU writer, preserving GPU-owned bytes in the logical pages.
+    bool InvalidateMemory(VAddr device_addr, u64 size);
+    /// Publish an already completed backing write; preserve its exact bytes.
+    bool NotifyCpuWrite(VAddr device_addr, u64 size);
 
     /// Flushes any GPU modified buffer in the logical page range back to CPU memory.
     void ReadMemory(VAddr device_addr, u64 size, bool is_write = false);
@@ -206,10 +207,12 @@ private:
     template <bool async>
     void DownloadBufferMemory(Buffer& buffer, VAddr device_addr, u64 size, bool is_write);
     bool DownloadBufferMemoryDirect(Buffer& buffer, VAddr device_addr, u64 size, bool is_write,
-                                    const std::function<void()>* before_read = nullptr);
+                                    const std::function<void()>* before_read = nullptr,
+                                    VAddr cpu_written_address = 0, u64 cpu_written_size = 0);
     void PreserveGuestWrite(VAddr address, u32 size);
     bool WriteReadbackCopies(const Buffer& buffer, std::span<const vk::BufferCopy> copies,
-                             const u8* source, bool source_is_buffer);
+                             const u8* source, bool source_is_buffer,
+                             VAddr cpu_written_address, u64 cpu_written_size);
 
     [[nodiscard]] OverlapResult ResolveOverlaps(VAddr device_addr, u32 wanted_size);
 
@@ -229,8 +232,9 @@ private:
     bool SynchronizeBuffer(Buffer& buffer, VAddr device_addr, u32 size, bool is_written,
                            bool is_texel_buffer);
 
-    vk::Buffer UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
-                            size_t total_size_bytes);
+    void UploadCopies(Buffer& buffer, std::span<const vk::BufferCopy> copies);
+    void UploadBufferData(Buffer& buffer, std::span<const vk::BufferCopy> copies,
+                          const std::function<void(u8*, const vk::BufferCopy&)>& read_source);
 
     bool SynchronizeBufferFromImage(Buffer& buffer, VAddr device_addr, u32 size);
 
@@ -272,10 +276,11 @@ private:
     u32 shader_alias_trace_count{};
     u32 shader_alias_trace_epoch{};
     ResourcePublicationTrace::BufferBindContext publication_bind_context;
-    StreamBuffer download_buffer;
-    StreamBuffer device_buffer;
+    std::unique_ptr<StreamBuffer> download_buffer;
+    std::unique_ptr<Buffer> device_buffer;
     Buffer gds_buffer;
     std::optional<Buffer> bda_pagetable_buffer;
+    std::optional<Buffer> bda_pagetable_root_buffer;
     Common::SlotVector<Buffer> slot_buffers;
 
     /// Mode C/D: independent host-visible buffers for full-res image uploads.

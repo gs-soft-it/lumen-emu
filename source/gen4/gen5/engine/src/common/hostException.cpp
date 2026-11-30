@@ -223,9 +223,11 @@ static bool EmulateTranslatedAccess(uint64_t fault, ucontext_t* uc,
 		OperandSignalMask() {
 			sigset_t faults;
 			sigemptyset(&faults); sigaddset(&faults, SIGSEGV); sigaddset(&faults, SIGBUS);
-			active = sigprocmask(SIG_UNBLOCK, &faults, &previous) == 0;
+			// Darwin sigprocmask changes every thread in the process. Only
+			// this faulting thread needs to accept a nested alias fault.
+			active = pthread_sigmask(SIG_UNBLOCK, &faults, &previous) == 0;
 		}
-		~OperandSignalMask() { if (active) sigprocmask(SIG_SETMASK, &previous, nullptr); }
+		~OperandSignalMask() { if (active) pthread_sigmask(SIG_SETMASK, &previous, nullptr); }
 	} mask;
 	if (!mask.active) return false;
 	if (!Arm64MemoryAccess::Execute(instruction, fault, state,

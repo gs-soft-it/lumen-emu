@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <memory>
 #include "common/assert.h"
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -41,18 +42,82 @@ static bool IsTypedBufferLoad(const Gcn::GcnInst& inst) {
 
 const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base) {
     const u32* code;
+    if (sgpr_base >= info.user_data.size() || info.user_data.size() - sgpr_base < 2)
+        throw std::runtime_error("Fetch shader pointer exceeds user data");
     std::memcpy(&code, &info.user_data[sgpr_base], sizeof(code));
+    info.RequireGuestSource(reinterpret_cast<VAddr>(code), sizeof(u32));
     return code;
 }
 
-std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
-    if (!info.has_fetch_shader) {
-        return std::nullopt;
+namespace {
+constexpr size_t MaxCachedWords = 256;
+
+// The decoder peeks at an opcode before consuming it. Return the same captured
+// bytes for both reads, even if publishing a subsequent page changes an earlier one.
+struct FetchSource {
+    const Info& info;
+    const u32* base;
+    std::array<u32, MaxCachedWords> words;
+    size_t copied{};
+
+    static const void* Read(void* context, const u32* address, size_t size) {
+        auto& source = *static_cast<FetchSource*>(context);
+        source.info.RequireGuestSource(reinterpret_cast<VAddr>(address), size);
+        const size_t offset = (reinterpret_cast<VAddr>(address) -
+                               reinterpret_cast<VAddr>(source.base)) / sizeof(u32);
+        const size_t end = offset + size / sizeof(u32);
+        if (end > MaxCachedWords) return address;
+        if (end > source.copied) {
+            std::memcpy(source.words.data() + source.copied, source.base + source.copied,
+                        (end - source.copied) * sizeof(u32));
+            source.copied = end;
+        }
+        return source.words.data() + offset;
     }
+};
+
+struct FetchCacheEntry {
+    VAddr address{};
+    std::vector<u32> words;
+    FetchShaderData parsed;
+
+    bool Matches(const Info& info, VAddr base) const {
+        if (address != base) return false;
+        // A shorter replacement can return before an old continuation page.
+        // Publish and compare each page before asking for the next one.
+        auto expected = std::as_bytes(std::span{words});
+        while (!expected.empty()) {
+            const size_t chunk = std::min(expected.size(), Info::GuestSourcePageSize -
+                                         (base % Info::GuestSourcePageSize));
+            info.RequireGuestSource(base, chunk);
+            if (std::memcmp(reinterpret_cast<const void*>(base), expected.data(), chunk) != 0)
+                return false;
+            expected = expected.subspan(chunk);
+            base += chunk;
+        }
+        return true;
+    }
+};
+} // namespace
+
+std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
+    if (!info.has_fetch_shader) return std::nullopt;
 
     const auto* code = GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
+    const VAddr address = reinterpret_cast<VAddr>(code);
+    // No host or guest pointers are dereferenced from the cache. The VM reader
+    // validates the current mapping and publishes dirty bytes for every query.
+    static thread_local std::array<std::shared_ptr<const FetchCacheEntry>, 32> cache;
+    auto& slot = cache[((address >> 2) ^ (address >> 7) ^ (address >> 12)) % cache.size()];
+    // Publication may run callbacks. Keep this snapshot alive across them.
+    if (const auto entry = slot; info.guest_source_reader && entry && entry->Matches(info, address)) {
+        return entry->parsed;
+    }
+
+    FetchSource source{.info = info, .base = code};
+    GcnCodeSlice code_slice(code, code + std::numeric_limits<u32>::max(),
+                            info.guest_source_reader ? FetchSource::Read : nullptr, &source);
     FetchShaderData data{};
-    GcnCodeSlice code_slice(code, code + std::numeric_limits<u32>::max());
     GcnDecodeContext decoder;
 
     struct VsharpLoad {
@@ -67,6 +132,11 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
         data.size += inst.length;
 
         if (inst.opcode == Opcode::S_SETPC_B64) {
+            const auto consumed = reinterpret_cast<VAddr>(code_slice.Current()) - address;
+            if (info.guest_source_reader && consumed == source.copied * sizeof(u32)) {
+                std::vector<u32> words(source.words.begin(), source.words.begin() + source.copied);
+                slot = std::make_shared<FetchCacheEntry>(address, std::move(words), data);
+            }
             break;
         }
 

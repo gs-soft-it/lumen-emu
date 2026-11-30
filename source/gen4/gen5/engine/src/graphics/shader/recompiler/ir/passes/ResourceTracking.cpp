@@ -145,12 +145,13 @@ uint32_t ByteExtent(const MemoryInfo& memory) {
 class LoopBoundProof {
 public:
 	LoopBoundProof(const Program& program, const Inst& induction, const Inst& bound)
-	    : m_program(program), m_induction(induction), m_bound(bound) {}
+	    : m_program(program), m_induction(induction), m_bound(bound),
+	      m_values(induction.NumArgs() + 1) {}
 
 	bool Excludes(Value condition, bool positive) {
 		for (uint32_t incoming = 0; incoming < m_induction.NumArgs(); ++incoming) {
 			m_incoming = m_induction.PhiBlock(incoming);
-			m_values[1].clear();
+			m_current  = 1u + incoming;
 			if (Evaluate(condition, true) != (positive ? 0u : 1u)) return false;
 		}
 		return true;
@@ -285,7 +286,7 @@ private:
 		}
 		const auto* inst = value.TryInstruction();
 		if (current && m_exclude_bound && inst == &m_bound) return 0u;
-		auto& values = m_values[current];
+		auto& values = m_values[current ? m_current : 0u];
 		if (const auto found = values.find(inst); found != values.end()) {
 			if (found->second == UINT32_MAX) found->second = Unknown(value.GetType());
 			return found->second;
@@ -349,11 +350,13 @@ private:
 	const Inst& m_induction;
 	const Inst& m_bound;
 	const Block* m_incoming = nullptr;
+	uint32_t m_current = 1;
 	uint32_t m_variables = 0;
 	bool m_exclude_bound = true;
 	std::vector<Node> m_nodes {{}, {}};
 	std::vector<std::pair<Value, uint32_t>> m_literals;
-	std::array<std::map<const Inst*, uint32_t>, 2> m_values;
+	// Previous-iteration values, then current ones per incoming edge, kept across conditions.
+	std::vector<std::map<const Inst*, uint32_t>> m_values;
 	std::map<std::array<uint32_t, 3>, uint32_t> m_nodes_by_key;
 	std::map<std::array<uint32_t, 3>, uint32_t> m_choices;
 	std::map<std::tuple<ValueOpcode, uint64_t, uint32_t, uint32_t>, uint32_t> m_predicates;
@@ -818,45 +821,57 @@ private:
 		           ? native->src0.reg : UINT32_MAX;
 	}
 
+	// Appends each scalar read after the reads its operands depend on, depth-first on an explicit
+	// stack: descriptor dependencies can be thousands of values deep.
 	void CollectScalarRead(Value value, uint32_t use_pc) {
-		value = value.Resolve();
-		if (value.IsImmediate()) return;
-		auto* inst = value.TryInstruction();
-		if (inst == nullptr) Fail(use_pc, "invalid typed planning value");
-		if (m_srt_visited.contains(inst)) return;
-		const auto cycle = std::ranges::find(m_srt_visiting, inst);
-		if (cycle != m_srt_visiting.end()) {
-			if (std::any_of(cycle, m_srt_visiting.end(), [](const Inst* value) {
-				return value->GetOpcode() == ValueOpcode::Phi;
-			})) return;
-			Fail(use_pc, "cyclic typed planning value without a phi");
+		uint32_t phi_depth = 0;
+		m_srt_walk.push_back({value, use_pc, ScalarReadAction::Visit});
+		while (!m_srt_walk.empty()) {
+			const auto step = m_srt_walk.back();
+			m_srt_walk.pop_back();
+			if (step.action != ScalarReadAction::Visit) {
+				auto* inst = step.value.TryInstruction();
+				phi_depth -= inst->GetOpcode() == ValueOpcode::Phi;
+				m_srt_depths.at(inst) = UINT32_MAX; // Completed.
+				if (step.action == ScalarReadAction::Collect) m_scalar_reads.push_back(inst);
+				continue;
+			}
+			const auto resolved = step.value.Resolve();
+			if (resolved.IsImmediate()) continue;
+			auto* inst = resolved.TryInstruction();
+			if (inst == nullptr) Fail(step.use_pc, "invalid typed planning value");
+			const auto [visit, inserted] = m_srt_depths.try_emplace(inst, phi_depth);
+			if (!inserted) {
+				// A back edge is legal only if the active cycle contains a phi.
+				if (visit->second == phi_depth) Fail(step.use_pc, "cyclic typed planning value without a phi");
+				continue;
+			}
+			phi_depth += inst->GetOpcode() == ValueOpcode::Phi;
+			auto finish = ScalarReadAction::Finish;
+			uint32_t         memory_index = 0;
+			const auto*      memory       = ScalarReadMemory(*inst, memory_index);
+			const size_t     first_arg    = memory != nullptr ? 1u : 0u;
+			uint32_t         width        = 0;
+			DescriptorSource source;
+			if (memory != nullptr) {
+				const auto* handle = inst->Arg(0).Resolve().TryInstruction();
+				width              = memory->kind == ResourceKind::ScalarBuffer ? 4u : 2u;
+				if (handle == nullptr ||
+				    handle->GetOpcode() != (width == 4u ? ValueOpcode::GetBufferResource
+				                                        : ValueOpcode::GetAddressResource))
+					Fail(step.use_pc, "scalar read has an invalid resource handle");
+				MakeSource(*handle, width, false, false, ScalarReadBase(*inst), source,
+				           inst->Flags<MemoryFlags>().pc);
+				const auto offset = inst->Arg(1).Resolve();
+				if (offset.IsImmediate() && offset.GetType() == Type::U32)
+					finish = ScalarReadAction::Collect;
+			}
+			m_srt_walk.push_back({resolved, step.use_pc, finish});
+			for (size_t arg = inst->NumArgs(); arg-- > first_arg;)
+				m_srt_walk.push_back({inst->Arg(arg), step.use_pc, ScalarReadAction::Visit});
+			for (uint32_t word = width; word-- > 0;)
+				m_srt_walk.push_back({source.dwords[word], inst->Flags<MemoryFlags>().pc, ScalarReadAction::Visit});
 		}
-		m_srt_visiting.push_back(inst);
-		uint32_t memory_index = 0;
-		const auto* memory = ScalarReadMemory(*inst, memory_index);
-		DescriptorSource source;
-		if (memory != nullptr) {
-			const auto* handle = inst->Arg(0).Resolve().TryInstruction();
-			const auto width = memory->kind == ResourceKind::ScalarBuffer ? 4u : 2u;
-			if (handle == nullptr || handle->GetOpcode() !=
-			        (width == 4u ? ValueOpcode::GetBufferResource : ValueOpcode::GetAddressResource))
-				Fail(use_pc, "scalar read has an invalid resource handle");
-			MakeSource(*handle, width, false, false, ScalarReadBase(*inst), source,
-			           inst->Flags<MemoryFlags>().pc);
-			for (uint32_t word = 0; word < width; ++word)
-				CollectScalarRead(source.dwords[word], inst->Flags<MemoryFlags>().pc);
-			for (size_t arg = 1; arg < inst->NumArgs(); ++arg)
-				CollectScalarRead(inst->Arg(arg), use_pc);
-		} else {
-			for (size_t arg = 0; arg < inst->NumArgs(); ++arg)
-				CollectScalarRead(inst->Arg(arg), use_pc);
-		}
-		m_srt_visiting.pop_back();
-		m_srt_visited.insert(inst);
-		if (memory == nullptr) return;
-		const auto offset = inst->Arg(1).Resolve();
-		if (!offset.IsImmediate() || offset.GetType() != Type::U32) return;
-		m_scalar_reads.push_back(inst);
 	}
 
 	bool CanPlanScalarData(const Block* block) {
@@ -1718,12 +1733,17 @@ private:
 				return edge.positive && (lanes == LaneQuantifier::Any || edge.lanes == lanes) &&
 				       Implies(edge.condition, Value(use_of_key.user));
 			})) continue;
-			LoopBoundProof proof(m_program, *phi, *compare);
 			// The image bound and the increment guard are separate obligations: a
 			// skipped image alone does not prevent signed induction wraparound.
-			if (GuardedOnEntry(increment_block, stops, [&](const EdgePredicate& edge) {
-				return proof.Excludes(edge.condition, edge.positive);
-			})) return compare;
+			const auto [found, inserted] = m_loop_proofs.try_emplace(compare);
+			if (inserted) {
+				LoopBoundProof proof(m_program, *phi, *compare);
+				found->second =
+				    GuardedOnEntry(increment_block, stops, [&](const EdgePredicate& edge) {
+					    return proof.Excludes(edge.condition, edge.positive);
+				    });
+			}
+			if (found->second) return compare;
 		}
 		return {};
 	}
@@ -3670,6 +3690,8 @@ private:
 	}
 
 	void PlanIndirectDescriptors() {
+		// Earlier proofs predate rewrites and erasures; planning only adds instructions.
+		m_loop_proofs.clear();
 		for (auto* block: m_program.blocks) {
 			for (auto& inst: *block) {
 				if ((ImageOpcodeInfoOf(inst.GetOpcode()).access == ImageAccess::None &&
@@ -3834,6 +3856,7 @@ private:
 		image.written      = image.written || write;
 		image.atomic       = image.atomic || atomic;
 		image.unfiltered_access_only &= op == ValueOpcode::ImageRead || op == ValueOpcode::ImageWrite;
+		image.filtered_sample_only &= op == ValueOpcode::ImageSampleRaw;
 	}
 
 	uint32_t AddSampler(uint32_t source, uint32_t pc) {
@@ -4074,8 +4097,14 @@ private:
 	const ShaderWorkgroupInputInfo*            m_workgroup;
 	std::vector<Program::ScalarWrite>          m_scalar_writes;
 	std::vector<ResolvedHandle>                m_resolved_handles;
-	std::vector<const Inst*>                   m_srt_visiting;
-	std::unordered_set<const Inst*>            m_srt_visited;
+	enum class ScalarReadAction { Visit, Finish, Collect };
+	struct ScalarReadStep {
+		Value value;
+		uint32_t use_pc;
+		ScalarReadAction action;
+	};
+	std::vector<ScalarReadStep>                m_srt_walk;
+	std::unordered_map<const Inst*, uint32_t>  m_srt_depths;
 	std::vector<MemoryIndexUse>                m_memory_index_uses;
 	std::vector<Inst*>                         m_scalar_reads;
 	std::unordered_map<const Block*, bool>      m_scalar_data_control;
@@ -4085,6 +4114,7 @@ private:
 	std::vector<MemoryPatch>                   m_memory_patches;
 	std::vector<IndirectDescriptorPlan>             m_indirect_descriptors;
 	std::map<const Inst*, Value>              m_descriptor_values;
+	mutable std::unordered_map<const Inst*, bool>   m_loop_proofs; // By loop-bound comparison.
 	bool                                       m_shader_writes = false;
 };
 

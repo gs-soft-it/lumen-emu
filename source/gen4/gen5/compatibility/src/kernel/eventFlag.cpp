@@ -1,4 +1,5 @@
 #include "kernel/eventFlag.h"
+#include "kernel/eventFlagState.h"
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -15,10 +16,6 @@
 #include "loader/guestMutationScope.h"
 #endif
 
-#include <limits>
-#include <memory>
-#include <unordered_map>
-
 namespace Libs::LibKernel {
 void KernelDispatchPendingSignalForCurrentThread();
 }
@@ -29,14 +26,12 @@ LIB_NAME("libkernel", "libkernel");
 
 class KernelEventFlagPrivate {
 public:
-	enum class Result { Ok, AlreadyWaiting, TimedOut, Canceled, Deleted };
+	using Result = EventFlagWaitQueue::Result;
+	using ClearMode = EventFlagWaitQueue::ClearMode;
+	using WaitMode = EventFlagWaitQueue::WaitMode;
 
-	enum class ClearMode { None, All, Bits };
-
-	enum class WaitMode { And, Or };
-
-	KernelEventFlagPrivate(const std::string& name, bool single, bool /*fifo*/, uint64_t bits)
-	    : m_name(name), m_single_thread(single), m_bits(bits) {}
+	KernelEventFlagPrivate(const std::string& name, bool single, bool fifo, uint64_t bits)
+	    : m_name(name), m_single_thread(single), m_fifo(fifo), m_bits(bits) {}
 	virtual ~KernelEventFlagPrivate();
 
 	KYTY_CLASS_NO_COPY(KernelEventFlagPrivate);
@@ -56,12 +51,6 @@ public:
 
 private:
 	enum class Status { Set, Canceled, Deleted };
-	struct ActiveWait {
-		ActiveWait* next = nullptr;
-		bool terminal = false;
-		Result result = Result::Ok;
-		uint64_t bits = 0;
-	};
 	void YieldNative();
 
 	Common::Mutex   m_mutex;
@@ -70,19 +59,14 @@ private:
 	int             m_waiting_threads = 0;
 	std::string     m_name;
 	bool            m_single_thread = false;
+	bool            m_fifo;
+	EventFlagWaitQueue m_waiters;
 	uint64_t        m_bits          = 0;
-	ActiveWait*     m_active_waits = nullptr;
 };
 
 namespace {
 
-// A public handle is opaque and never reused. Every API pins its native owner
-// before releasing an HLE reader, including peers waiting for Cancel to drain.
-// Delete revokes new admission without freeing state used by admitted peers.
-using EventFlagRef = std::shared_ptr<KernelEventFlagPrivate>;
-Common::Mutex g_event_flags_mutex;
-std::unordered_map<KernelEventFlag, EventFlagRef> g_event_flags;
-uintptr_t g_next_event_flag = 1;
+EventFlagRegistry g_event_flags;
 
 struct NativeUnlockScope {
 	explicit NativeUnlockScope(Common::Mutex& mutex): mutex(mutex) { mutex.Unlock(); }
@@ -95,12 +79,6 @@ struct NativeWaiterRegistration {
 	~NativeWaiterRegistration() { --count; }
 	int& count;
 };
-
-EventFlagRef PinEventFlag(KernelEventFlag ef) {
-	Common::LockGuard lock(g_event_flags_mutex);
-	const auto entry = g_event_flags.find(ef);
-	return entry != g_event_flags.end() ? entry->second : EventFlagRef {};
-}
 
 struct EventFlagWaitMode {
 	KernelEventFlagPrivate::WaitMode  wait  = KernelEventFlagPrivate::WaitMode::And;
@@ -151,13 +129,7 @@ void KernelEventFlagPrivate::Close() {
 	}
 
 	m_status = Status::Deleted;
-	for (auto* active = m_active_waits; active != nullptr; active = active->next) {
-		if (!active->terminal) {
-			active->terminal = true;
-			active->result = Result::Deleted;
-			active->bits = m_bits;
-		}
-	}
+	m_waiters.Interrupt(Result::Deleted, m_bits);
 
 	m_cond_var.SignalAll();
 
@@ -175,78 +147,41 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 	if (result_written != nullptr) *result_written = false;
 	if (timeout_written != nullptr) *timeout_written = false;
 
-	uint32_t micros     = 0;
-	bool     infinitely = true;
-	if (ptr_micros != nullptr) {
-		micros     = *ptr_micros;
-		infinitely = false;
-	}
+	const bool infinitely = ptr_micros == nullptr;
+	const uint32_t micros = infinitely ? 0 : *ptr_micros;
+	uint64_t elapsed = 0;
 
-	uint32_t      elapsed = 0;
-	Common::Timer t;
-	t.Start();
+	if (m_status == Status::Deleted) return Result::Deleted;
+	if (m_single_thread && m_waiters.HasPending()) return Result::AlreadyWaiting;
 
-	auto update_timeout = [&]() {
+	EventFlagWaitQueue::Request operation {bits, wait_mode, clear_mode};
+	auto finish = [&](Result outcome, uint64_t pattern) {
+		if (result != nullptr) {
+			*result = pattern;
+			if (result_written != nullptr) *result_written = true;
+		}
 		if (ptr_micros != nullptr) {
-			*ptr_micros = (elapsed >= micros ? 0 : micros - elapsed);
+			*ptr_micros = elapsed >= micros ? 0 : static_cast<uint32_t>(micros - elapsed);
 			if (timeout_written != nullptr) *timeout_written = true;
 		}
+		return outcome;
 	};
-	auto update_result = [&]() {
-		if (result != nullptr) {
-			*result = m_bits;
-			if (result_written != nullptr) *result_written = true;
-		}
-	};
-	if (m_status == Status::Deleted) return Result::Deleted;
-
-	if (m_single_thread && m_active_waits != nullptr) {
-		return Result::AlreadyWaiting;
-	}
-	ActiveWait operation;
-	// Logical admission survives signal callbacks, while the separate native
-	// waiter count controls Cancel/Delete drain. Each operation snapshots the
-	// first terminal transition; later cancels cannot overwrite its result.
-	struct ActiveRegistration {
-		ActiveRegistration(ActiveWait*& head, ActiveWait& operation): head(head), operation(operation) {
-			operation.next = head;
-			head = &operation;
-		}
-		~ActiveRegistration() {
-			auto** current = &head;
-			while (*current != nullptr && *current != &operation) current = &(*current)->next;
-			if (*current == &operation) *current = operation.next;
-		}
-		ActiveWait*& head;
-		ActiveWait& operation;
-	} active(m_active_waits, operation);
-	auto terminal_result = [&]() {
-		if (result != nullptr) {
-			*result = operation.bits;
-			if (result_written != nullptr) *result_written = true;
-		}
-		update_timeout();
-		return operation.result;
-	};
-	if (m_status == Status::Canceled) {
-		operation.bits = m_bits;
-		operation.result = Result::Canceled;
-		return terminal_result();
-	}
-
-	while (!((wait_mode == WaitMode::And && (m_bits & bits) == bits) ||
-	         (wait_mode == WaitMode::Or && (m_bits & bits) != 0))) {
-		if ((elapsed >= micros && !infinitely)) {
-			update_result();
-			update_timeout();
-			return Result::TimedOut;
-		}
+	if (m_status == Status::Canceled) return finish(Result::Canceled, m_bits);
+	if (operation.TryConsume(m_bits)) return finish(Result::Ok, operation.snapshot);
+	if (!infinitely && micros == 0) return finish(Result::TimedOut, m_bits);
+	Common::Timer timer;
+	if (!infinitely) timer.Start();
+	int priority = 700;
+	if (!m_fifo && PthreadSelfOrNull() != nullptr) PthreadGetprio(PthreadSelfOrNull(), &priority);
+	EventFlagWaitQueue::Registration registration(m_waiters, operation, priority);
+	while (!operation.complete) {
+		if (!infinitely && elapsed >= micros) return finish(Result::TimedOut, m_bits);
 
 #if defined(LUMEN_PS5_FEXCORE)
 		bool timed_out = false;
 #endif
 		{
-		NativeWaiterRegistration registration(m_waiting_threads);
+		NativeWaiterRegistration native_wait(m_waiting_threads);
 #if defined(LUMEN_PS5_FEXCORE)
 		// The waiter count pins this native object through wake and readmission.
 		// Guest outputs/timeout are staged by the public API; neither its local
@@ -255,11 +190,8 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 			NativeUnlockScope unlock(m_mutex);
 			Loader::GuestExecution::GuestHostWaitScope wait;
 			Common::LockGuard native_wait_lock(m_mutex);
-			// Set/Cancel/Delete can run while the mutex is released. Rechecking
-			// both status and bits here prevents a notification being lost.
-			if (m_status == Status::Set &&
-			    !((wait_mode == WaitMode::And && (m_bits & bits) == bits) ||
-			      (wait_mode == WaitMode::Or && (m_bits & bits) != 0))) {
+			// A producer may already have completed this request while the lock was released.
+			if (!operation.complete) {
 				constexpr uint32_t poll_micros = 10000;
 				timed_out = !m_cond_var.WaitFor(&m_mutex, infinitely ? poll_micros : micros - elapsed);
 			}
@@ -273,15 +205,10 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 #endif
 		} // Unregister while holding the mutex, including exception unwinding.
 
-		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
+		if (!infinitely) elapsed = static_cast<uint64_t>(timer.GetTimeS() * 1000000.0);
 
-		if (operation.terminal) return terminal_result();
-		// Consume a satisfied event under this same mutex before any signal
-		// callback can clear/set/cancel it. Only nonterminal waits poll signals.
-		if ((wait_mode == WaitMode::And && (m_bits & bits) == bits) ||
-		    (wait_mode == WaitMode::Or && (m_bits & bits) != 0)) break;
 #if defined(LUMEN_PS5_FEXCORE)
-		if (infinitely && timed_out) {
+		if (!operation.complete && infinitely && timed_out) {
 			// Baseline CondVar::Wait polls signals only after its 10ms timeout;
 			// WaitFor does not. Preserve that behavior after readmission only.
 			// A signal callback can exit/throw or Cancel/Delete this same flag.
@@ -290,21 +217,10 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 			NativeUnlockScope unlock(m_mutex);
 			LibKernel::KernelDispatchPendingSignalForCurrentThread();
 		}
-		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
-		if (operation.terminal) return terminal_result();
 #endif
 	}
 
-	update_result();
-	update_timeout();
-
-	switch (clear_mode) {
-		case ClearMode::All: m_bits = 0; break;
-		case ClearMode::Bits: m_bits &= ~bits; break;
-		case ClearMode::None: break;
-	}
-
-	return Result::Ok;
+	return finish(operation.result, operation.snapshot);
 }
 
 bool KernelEventFlagPrivate::Set(uint64_t bits) {
@@ -315,8 +231,7 @@ bool KernelEventFlagPrivate::Set(uint64_t bits) {
 	if (m_status == Status::Deleted) return false;
 
 	m_bits |= bits;
-
-	m_cond_var.SignalAll();
+	if (m_waiters.Satisfy(m_bits)) m_cond_var.SignalAll();
 	return true;
 }
 
@@ -338,21 +253,10 @@ bool KernelEventFlagPrivate::Cancel(uint64_t bits, int* num_waiting_threads) {
 	}
 	if (m_status == Status::Deleted) return false;
 
-	if (num_waiting_threads != nullptr) {
-		*num_waiting_threads = 0;
-		for (auto* active = m_active_waits; active != nullptr; active = active->next)
-			++*num_waiting_threads;
-	}
-
 	m_status = Status::Canceled;
-	m_bits   = bits;
-	for (auto* active = m_active_waits; active != nullptr; active = active->next) {
-		if (!active->terminal) {
-			active->terminal = true;
-			active->result = Result::Canceled;
-			active->bits = bits;
-		}
-	}
+	m_bits = bits;
+	const int canceled = m_waiters.Interrupt(Result::Canceled, bits);
+	if (num_waiting_threads != nullptr) *num_waiting_threads = canceled;
 
 	m_cond_var.SignalAll();
 
@@ -393,15 +297,7 @@ int KYTY_SYSV_ABI KernelCreateEventFlag(KernelEventFlag* ef, const char* name, u
 		default: return KERNEL_ERROR_EINVAL;
 	}
 
-	{
-		Common::LockGuard lock(g_event_flags_mutex);
-		if (g_next_event_flag == std::numeric_limits<uintptr_t>::max())
-			EXIT("event flag handle space exhausted\n");
-		const auto handle = reinterpret_cast<KernelEventFlag>(g_next_event_flag++);
-		g_event_flags.emplace(handle,
-		    std::make_shared<KernelEventFlagPrivate>(std::string(name), single, fifo, init_pattern));
-		*ef = handle;
-	}
+	*ef = g_event_flags.Add(std::make_shared<KernelEventFlagPrivate>(name, single, fifo, init_pattern));
 
 	LOGF("\tEventFlag create: %s\n", name);
 
@@ -411,14 +307,8 @@ int KYTY_SYSV_ABI KernelCreateEventFlag(KernelEventFlag* ef, const char* name, u
 int KYTY_SYSV_ABI KernelDeleteEventFlag(KernelEventFlag ef) {
 	PRINT_NAME();
 
-	EventFlagRef owner;
-	{
-		Common::LockGuard lock(g_event_flags_mutex);
-		const auto entry = g_event_flags.find(ef);
-		if (entry == g_event_flags.end()) return KERNEL_ERROR_ESRCH;
-		owner = std::move(entry->second);
-		g_event_flags.erase(entry);
-	}
+	auto owner = g_event_flags.Remove(ef);
+	if (!owner) return KERNEL_ERROR_ESRCH;
 
 	owner->Close();
 
@@ -429,7 +319,7 @@ int KYTY_SYSV_ABI KernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
                                       uint64_t* result_pat, KernelUseconds* timeout) {
 	PRINT_NAME();
 
-	auto owner = PinEventFlag(ef);
+	auto owner = g_event_flags.Pin(ef);
 	if (!owner) {
 		return KERNEL_ERROR_ESRCH;
 	}
@@ -502,7 +392,7 @@ int KYTY_SYSV_ABI KernelPollEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
                                       uint64_t* result_pat) {
 	PRINT_NAME();
 
-	auto owner = PinEventFlag(ef);
+	auto owner = g_event_flags.Pin(ef);
 	if (!owner) {
 		return KERNEL_ERROR_ESRCH;
 	}
@@ -530,7 +420,7 @@ int KYTY_SYSV_ABI KernelPollEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
 int KYTY_SYSV_ABI KernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
 	PRINT_NAME();
 
-	auto owner = PinEventFlag(ef);
+	auto owner = g_event_flags.Pin(ef);
 	if (!owner) {
 		return KERNEL_ERROR_ESRCH;
 	}
@@ -541,7 +431,7 @@ int KYTY_SYSV_ABI KernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
 int KYTY_SYSV_ABI KernelClearEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
 	PRINT_NAME();
 
-	auto owner = PinEventFlag(ef);
+	auto owner = g_event_flags.Pin(ef);
 	if (!owner) {
 		return KERNEL_ERROR_ESRCH;
 	}
@@ -553,7 +443,7 @@ int KYTY_SYSV_ABI KernelCancelEventFlag(KernelEventFlag ef, uint64_t set_pattern
                                         int* num_wait_threads) {
 	PRINT_NAME();
 
-	auto owner = PinEventFlag(ef);
+	auto owner = g_event_flags.Pin(ef);
 	if (!owner) {
 		return KERNEL_ERROR_ESRCH;
 	}

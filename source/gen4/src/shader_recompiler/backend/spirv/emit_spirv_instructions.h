@@ -427,7 +427,7 @@ Id EmitConvertS32S8(EmitContext& ctx, Id value);
 Id EmitConvertS32S16(EmitContext& ctx, Id value);
 
 void EmitSetImageTableIndex(EmitContext& ctx, u32 handle, Id index);
-Id EmitImageHandle(EmitContext& ctx, Id, Id);
+Id EmitImageHandle(EmitContext& ctx, Id, Id, Id);
 Id EmitImageSampleRaw(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address1, Id address2,
                       Id address3, Id address4);
 Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id bias,
@@ -468,9 +468,9 @@ Id EmitImageAtomicCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id add
 Id EmitCubeFaceIndex(EmitContext& ctx, IR::Inst* inst, Id cube_coords);
 Id EmitLaneId(EmitContext& ctx);
 Id EmitWarpId(EmitContext& ctx);
-Id EmitQuadShuffle(EmitContext& ctx, Id value, Id index);
+Id EmitQuadShuffle(EmitContext& ctx, Id value, const IR::Value& index);
 Id EmitReadFirstLane(EmitContext& ctx, Id value);
-Id EmitReadLane(EmitContext& ctx, Id value, Id lane);
+Id EmitReadLane(EmitContext& ctx, Id value, const IR::Value& lane);
 Id EmitWriteLane(EmitContext& ctx, Id value, Id write_value, u32 lane);
 Id EmitBallot(EmitContext& ctx, Id bit);
 Id EmitBallotFindLsb(EmitContext& ctx, Id mask);

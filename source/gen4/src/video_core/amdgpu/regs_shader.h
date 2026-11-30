@@ -3,6 +3,10 @@
 
 #pragma once
 
+#include <cstring>
+#include <optional>
+#include <stdexcept>
+
 #include "common/assert.h"
 #include "common/types.h"
 #include "shader_recompiler/params.h"
@@ -209,33 +213,70 @@ struct ComputeProgram {
     }
 };
 
-static constexpr const BinaryInfo& SearchBinaryInfo(const u32* code) {
+template <typename PrepareRead>
+static BinaryInfo SearchBinaryInfo(const u32* code, PrepareRead&& prepare) {
+    const VAddr base = reinterpret_cast<VAddr>(code);
+    if (base > UINT64_MAX - sizeof(u32) * 2 || !prepare(base, sizeof(u32) * 2)) {
+        throw std::runtime_error(fmt::format("Shader header unavailable: base={:#x}", base));
+    }
+    std::array<u32, 2> header;
+    std::memcpy(header.data(), code, sizeof(header));
+    const auto read_info = [&](VAddr address) -> std::optional<BinaryInfo> {
+        if (address > UINT64_MAX - sizeof(BinaryInfo) ||
+            !prepare(address, sizeof(BinaryInfo::signature_ref))) return std::nullopt;
+        std::array<u8, sizeof(BinaryInfo::signature_ref)> signature;
+        std::memcpy(signature.data(), reinterpret_cast<const void*>(address), signature.size());
+        if (signature != BinaryInfo::signature_ref) return std::nullopt;
+        if (!prepare(address, sizeof(BinaryInfo))) {
+            throw std::runtime_error(fmt::format(
+                "Shader metadata truncated: base={:#x} metadata={:#x}", base, address));
+        }
+        BinaryInfo info;
+        std::memcpy(&info, reinterpret_cast<const void*>(address), sizeof(info));
+        return info;
+    };
     constexpr u32 token_mov_vcchi = 0xBEEB03FF;
-    if (code[0] == token_mov_vcchi) {
-        const auto* info = std::bit_cast<const BinaryInfo*>(code + (code[1] + 1) * 2);
-        if (info->Valid()) {
-            return *info;
+    if (header[0] == token_mov_vcchi) {
+        const u64 offset = (u64(header[1]) + 1) * 2 * sizeof(u32);
+        if (base <= UINT64_MAX - offset) {
+            if (auto info = read_info(base + offset)) return *info;
         }
     }
-    constexpr u32 signature_size = sizeof(BinaryInfo::signature_ref) / sizeof(u8);
     constexpr u32 search_limit = 0x4000;
-    const u32* end = code + search_limit;
-    for (const u32* it = code; it < end; ++it) {
-        if (const BinaryInfo* info = std::bit_cast<const BinaryInfo*>(it); info->Valid()) {
-            return *info;
-        }
+    u64 available_signature_bytes = 0;
+    for (u64 offset = 0; offset < search_limit * sizeof(u32); offset += sizeof(u32)) {
+        if (base > UINT64_MAX - offset - sizeof(BinaryInfo::signature_ref) ||
+            !prepare(base + offset, sizeof(BinaryInfo::signature_ref))) break;
+        available_signature_bytes = offset + sizeof(BinaryInfo::signature_ref);
+        if (auto info = read_info(base + offset)) return *info;
     }
-    UNREACHABLE_MSG("Shader binary info not found.");
+    throw std::runtime_error(fmt::format(
+        "Shader metadata not found: base={:#x} header={:08x},{:08x} scanned_mapped_bytes={:#x}",
+        base, header[0], header[1], available_signature_bytes));
 }
 
-static constexpr Shader::ShaderParams GetParams(const auto& sh) {
+template <typename PrepareRead>
+static Shader::ShaderParams GetParams(const auto& sh, PrepareRead&& prepare) {
     const auto* code = sh.template Address<u32*>();
-    const auto& bininfo = SearchBinaryInfo(code);
+    const auto bininfo = SearchBinaryInfo(code, prepare);
+    if (!bininfo.length || bininfo.length % sizeof(u32) != 0 ||
+        reinterpret_cast<VAddr>(code) > UINT64_MAX - bininfo.length ||
+        !prepare(reinterpret_cast<VAddr>(code), bininfo.length)) {
+        throw std::runtime_error(fmt::format(
+            "Shader code span unavailable: base={:#x} metadata_length={:#x}",
+            reinterpret_cast<VAddr>(code), u32(bininfo.length)));
+    }
     return {
         .user_data = sh.user_data,
         .code = std::span{code, bininfo.length / sizeof(u32)},
         .hash = bininfo.shader_hash,
     };
+}
+
+// Offline callers must own readable storage for the entire declared binary.
+// Runtime pipeline lookup supplies its owner-thread source reader explicitly.
+static Shader::ShaderParams GetParams(const auto& sh) {
+    return GetParams(sh, [](VAddr, u64) { return true; });
 }
 
 } // namespace AmdGpu

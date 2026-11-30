@@ -27,6 +27,10 @@ volatile unsigned char* backing_alias{};
 volatile sig_atomic_t readbacks{};
 volatile sig_atomic_t invalidations{};
 volatile sig_atomic_t protection_calls{};
+#if defined(__APPLE__) && defined(__aarch64__)
+volatile sig_atomic_t retire_before_dispatch{};
+volatile sig_atomic_t restored_faults{};
+#endif
 
 std::size_t PageIndex(std::uintptr_t address) {
     return (address - watched_address) / VideoCore::HostPageWatch::GuestPageSize;
@@ -54,10 +58,28 @@ bool WatchAccess(void* context, void* fault_address) {
     else read_faults = read_faults + 1;
     if (host_watch) {
         using Watch = VideoCore::HostPageWatch;
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (retire_before_dispatch) {
+            // Model the cache owner removing the last watch after the kernel
+            // recorded a real write fault and before the dispatcher inspects it.
+            retire_before_dispatch = 0;
+            if (Common::IsRestoredDataPageFault(context, fault_address)) _exit(93);
+            watches[0] = 0;
+            if (!ApplyHostWatch()) _exit(94);
+        }
+#endif
         const auto blocked = host_watch->FaultPages(address, write, [](auto page) {
             return watches[PageIndex(page)].load();
         });
-        if (blocked.count == 0) return false;
+        if (blocked.count == 0) {
+#if defined(__APPLE__) && defined(__aarch64__)
+            if (Common::IsRestoredDataPageFault(context, fault_address)) {
+                restored_faults = restored_faults + 1;
+                return true;
+            }
+#endif
+            return false;
+        }
         for (std::size_t i = 0; i < blocked.count; ++i) {
             const auto index = PageIndex(blocked.pages[i]);
             if (watches[index].load() & Watch::Read) {
@@ -148,6 +170,14 @@ int main() {
         bytes[Watch::GuestPageSize] = 0x63;
         CHECK(write_faults == before_writes + 1 && invalidations == 2);
         CHECK(watches[0] == 0 && watches[2] == 0);
+
+#if defined(__APPLE__) && defined(__aarch64__)
+        watches[0] = Watch::Write;
+        CHECK(ApplyHostWatch());
+        retire_before_dispatch = 1;
+        bytes[0] = 0x46;
+        CHECK(bytes[0] == 0x46 && restored_faults == 1 && retire_before_dispatch == 0);
+#endif
 
         // VM rights remain authoritative when a watch is removed. An absent
         // neighboring subpage rejects protection changes for the whole host

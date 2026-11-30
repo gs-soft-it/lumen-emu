@@ -476,6 +476,8 @@ bool RectDistanceProbe(Libs::Graphics::RenderContext& renderer,
         const vk::Rect2D scissor {{0, 0}, {rendering.width, rendering.height}};
         command.setViewportWithCount(1, &viewport);
         command.setScissorWithCount(1, &scissor);
+        command.setCullMode(vk::CullModeFlagBits::eNone);
+        command.setFrontFace(vk::FrontFace::eCounterClockwise);
         command.setLineWidth(1);
         command.setDepthTestEnable(false);
         command.setDepthWriteEnable(false);
@@ -487,8 +489,6 @@ bool RectDistanceProbe(Libs::Graphics::RenderContext& renderer,
 #if !defined(__APPLE__)
         command.setDepthBoundsTestEnable(false);
         command.setDepthBounds(0.0f, 1.0f);
-        const vk::Bool32 color_write = VK_TRUE;
-        command.setColorWriteEnableEXT(1, &color_write);
 #endif
         if (graphics.attachment_feedback_loop_enabled)
             command.setAttachmentFeedbackLoopEnableEXT({});
@@ -777,6 +777,8 @@ bool TypedFragmentExportProbe(Libs::Graphics::RenderContext& renderer,
         const vk::Viewport viewport {0, static_cast<float>(height), static_cast<float>(width), -static_cast<float>(height), 0, 1};
         const vk::Rect2D scissor {{0, 0}, {width, height}};
         command.setViewportWithCount(1, &viewport); command.setScissorWithCount(1, &scissor);
+        command.setCullMode(vk::CullModeFlagBits::eNone);
+        command.setFrontFace(vk::FrontFace::eCounterClockwise);
         command.setLineWidth(1); command.setDepthTestEnable(false); command.setDepthWriteEnable(false);
         command.setDepthCompareOp(vk::CompareOp::eAlways); command.setDepthBiasEnable(false);
         command.setStencilTestEnable(false);
@@ -785,8 +787,6 @@ bool TypedFragmentExportProbe(Libs::Graphics::RenderContext& renderer,
 #if !defined(__APPLE__)
         command.setDepthBoundsTestEnable(false);
         command.setDepthBounds(0.0f, 1.0f);
-        const std::array<vk::Bool32, 3> writes {VK_TRUE, VK_TRUE, VK_TRUE};
-        command.setColorWriteEnableEXT(writes.size(), writes.data());
 #endif
         if (graphics.attachment_feedback_loop_enabled) command.setAttachmentFeedbackLoopEnableEXT({});
         scheduler.BeginRendering(rendering);
@@ -939,6 +939,8 @@ bool TypedFragmentExportProbe(Libs::Graphics::RenderContext& renderer,
         const vk::Rect2D scissor {{0, 0}, {width, height}};
         command.setViewportWithCount(1, &viewport);
         command.setScissorWithCount(1, &scissor);
+        command.setCullMode(vk::CullModeFlagBits::eNone);
+        command.setFrontFace(vk::FrontFace::eCounterClockwise);
         command.setLineWidth(1);
         command.setDepthTestEnable(false);
         command.setDepthWriteEnable(false);
@@ -950,8 +952,6 @@ bool TypedFragmentExportProbe(Libs::Graphics::RenderContext& renderer,
 #if !defined(__APPLE__)
         command.setDepthBoundsTestEnable(false);
         command.setDepthBounds(0.0f, 1.0f);
-        const vk::Bool32 write = VK_TRUE;
-        command.setColorWriteEnableEXT(1, &write);
 #endif
         if (graphics.attachment_feedback_loop_enabled) command.setAttachmentFeedbackLoopEnableEXT({});
         scheduler.BeginRendering(rendering);

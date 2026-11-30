@@ -385,32 +385,37 @@ std::filesystem::path UdsPackagePath(uint32_t service_label) {
 std::vector<int> FindUdsTrophies(const Package& package, std::string_view event_name,
                                  const std::map<std::string, UdsInteger>& properties) {
 	const auto rules = package.event_rules.find(std::string(event_name));
-	if (rules == package.event_rules.end()) {
+	if (rules == package.event_rules.end() || properties.empty() || package.trophies.empty()) {
 		return {};
 	}
+	std::vector<std::pair<uint64_t, uint64_t>> values;
+	values.reserve(rules->second.size());
+	for (const auto& rule: rules->second) {
+		const auto property = properties.find(rule.input);
+		if (property == properties.end()) continue;
+		if (rule.is_uint32) {
+			if (const auto* input = std::get_if<uint32_t>(&property->second)) {
+				values.emplace_back(rule.stat_id, *input);
+			}
+		} else if (const auto* input = std::get_if<uint64_t>(&property->second)) {
+			values.emplace_back(rule.stat_id, *input);
+		}
+	}
+	if (values.empty()) return {};
+
 	std::vector<int> ids;
 	for (const auto& [id, trophy]: package.trophies) {
 		if (trophy.grade == 1 || !trophy.uds_stat_id || !trophy.target) {
 			continue;
 		}
-		for (const auto& rule: rules->second) {
-			const auto value = properties.find(rule.input);
-			if (rule.stat_id != *trophy.uds_stat_id || value == properties.end()) {
-				continue;
-			}
-			std::optional<uint64_t> number;
-			if (rule.is_uint32) {
-				if (const auto* input = std::get_if<uint32_t>(&value->second)) number = *input;
-			} else if (const auto* input = std::get_if<uint64_t>(&value->second)) {
-				number = *input;
-			}
-			if (!number) continue;
+		for (const auto& [stat_id, number]: values) {
+			if (stat_id != *trophy.uds_stat_id) continue;
 			bool matched = false;
 			switch (trophy.comparison) {
-				case Comparison::GreaterEqual: matched = *number >= *trophy.target; break;
-				case Comparison::Greater: matched = *number > *trophy.target; break;
-				case Comparison::LessEqual: matched = *number <= *trophy.target; break;
-				case Comparison::Less: matched = *number < *trophy.target; break;
+				case Comparison::GreaterEqual: matched = number >= *trophy.target; break;
+				case Comparison::Greater: matched = number > *trophy.target; break;
+				case Comparison::LessEqual: matched = number <= *trophy.target; break;
+				case Comparison::Less: matched = number < *trophy.target; break;
 				case Comparison::None: break;
 			}
 			if (matched) {

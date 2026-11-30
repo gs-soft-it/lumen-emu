@@ -246,17 +246,36 @@ public:
                           BridgeSyscallHandler* syscalls = nullptr)
     : Previous {ActiveFexExecution} {
     ActiveFexExecution = {&context, thread, signalDelegator, syscalls};
+#if defined(__APPLE__)
+    // Guest workers can inherit a blocked SIGBUS. Darwin needs both fault
+    // signals to deliver alignment faults and faults from watched guest pages.
+    sigemptyset(&RestoreBlocked);
+    sigaddset(&RestoreBlocked, SIGBUS);
+    sigaddset(&RestoreBlocked, SIGSEGV);
+    sigset_t inherited {};
+    if (pthread_sigmask(SIG_UNBLOCK, &RestoreBlocked, &inherited) != 0) std::abort();
+    if (!sigismember(&inherited, SIGBUS)) sigdelset(&RestoreBlocked, SIGBUS);
+    if (!sigismember(&inherited, SIGSEGV)) sigdelset(&RestoreBlocked, SIGSEGV);
+#endif
   }
 
   FexExecutionSignalScope(const FexExecutionSignalScope&) = delete;
   FexExecutionSignalScope& operator=(const FexExecutionSignalScope&) = delete;
 
   ~FexExecutionSignalScope() {
+#if defined(__APPLE__)
+    if (sigismember(&RestoreBlocked, SIGBUS) || sigismember(&RestoreBlocked, SIGSEGV)) {
+      if (pthread_sigmask(SIG_BLOCK, &RestoreBlocked, nullptr) != 0) std::abort();
+    }
+#endif
     ActiveFexExecution = Previous;
   }
 
 private:
   ActiveFexExecutionState Previous;
+#if defined(__APPLE__)
+  sigset_t RestoreBlocked {};
+#endif
 };
 
 void FexMessageHandler(LogMan::DebugLevels level, const char* message) {
@@ -740,6 +759,12 @@ public:
         PendingOrbisSignal.Handler == 0) {
       return;
     }
+    DeliverPendingOrbisSignalSlow();
+  }
+
+  // Most HLE boundaries have no signal to deliver. Keep the architectural
+  // snapshot and nested callback frame off that path without changing polling.
+  __attribute__((noinline)) void DeliverPendingOrbisSignalSlow() {
     const auto handler = PendingOrbisSignal.Handler;
     const auto sig = PendingOrbisSignal.OrbisSig;
     const bool trace_enabled = FexTraceEnabled();
@@ -756,20 +781,25 @@ public:
     InvocationState nested_invocation;
     InvocationScope nested_scope {*this, nested_invocation, thread};
 
-    // Guest stack: prefer CurrentFrame RSP when it looks like PS4 VA; otherwise
-    // fall back to this pthread's guest stack (first GC kill often arrives before
-    // FEX has spilled guest RSP into CurrentFrame — frame holds host values).
-    const auto looks_guest = [](uint64_t a) {
-      // Tight PS4 user window. Host Android stacks sit at ~0x7e.. / 0x7c.. and
-      // must not be used as guest RSP (HandleCallback + x86 stack ops crash).
-      return a >= 0x100000000ULL && a < 0x900000000ULL;
+    constexpr uint64_t kUcontextBytes =
+        (sizeof(Libraries::Kernel::Ucontext) + 0x3full) & ~uint64_t{0x3f};
+    const uint64_t siginfo_bytes = PendingOrbisSignal.SiginfoArguments
+        ? sizeof(Libraries::Kernel::Siginfo) : 0;
+    // Check the frame, alignment padding and callback return slot against the
+    // actual guest mapping. Host frames saved during an HLE call are ineligible.
+    const auto writable_frame = [&](uint64_t rsp) {
+      if (rsp < kUcontextBytes + siginfo_bytes + 32) return false;
+      const auto context = (rsp - kUcontextBytes) & ~uint64_t{0xf};
+      const auto begin = context - siginfo_bytes - 16;
+      return IsWritableRange(thread, begin, rsp - begin) ||
+             Bridge.QueryMemoryAccess(begin, rsp - begin, true);
     };
     uint64_t work_rsp = PendingOrbisSignal.WorkRsp != 0 ? PendingOrbisSignal.WorkRsp : state.gregs[REG_RSP];
-    if (!looks_guest(work_rsp)) {
+    if (!writable_frame(work_rsp)) {
       // Prefer Orbis pthread guest stack (strong FexCurrentGuestStackTop in
       // exception.cpp). Harness keeps the weak stub → 0.
       const auto top = Libraries::Kernel::FexCurrentGuestStackTop();
-      if (top != 0 && looks_guest(top - 0x100)) {
+      if (top >= 0x100 && writable_frame(top - 0x100)) {
         work_rsp = top - 0x100;
         if (trace_enabled) std::fprintf(stderr,
                      "LUMEN_HOST_FEX_SIGNAL use pthread stack top=%#lx "
@@ -782,7 +812,7 @@ public:
     // Save interrupted frame (may hold host values mid-HLE).
     const uint64_t saved_rip = state.rip;
     const uint64_t saved_rsp = state.gregs[REG_RSP];
-    if (!looks_guest(work_rsp)) {
+    if (!writable_frame(work_rsp)) {
       std::fprintf(stderr,
                    "LUMEN_HOST_FEX_SIGNAL flush abort: no guest stack frame_rsp=%#lx\n",
                    static_cast<unsigned long>(saved_rsp));
@@ -809,31 +839,20 @@ public:
     //   mov rdi, rsi          // uctx
     //   mov rcx, [handler_slot]; mov rsi, rdx; jmp rcx
     // So second arg to real Unity handler is mc_rsp — MUST be valid guest SP.
-    uint64_t ctx_addr = 0;
-    constexpr uint64_t kUcontextBytes =
-        (sizeof(Libraries::Kernel::Ucontext) + 0x3full) & ~uint64_t{0x3f};
-    if (work_rsp > kUcontextBytes + 0x100) {
-      ctx_addr = (work_rsp - kUcontextBytes) & ~uint64_t{0xf};
-      auto* uctx = reinterpret_cast<Libraries::Kernel::Ucontext*>(
-          static_cast<uintptr_t>(ctx_addr));
-      std::memset(uctx, 0, sizeof(*uctx));
-      auto& mc = uctx->uc_mcontext;
-      // Stack for the real handler (read at uctx+0xf8).
-      mc.mc_rsp = PendingOrbisSignal.SiginfoArguments && looks_guest(saved_rsp) ? saved_rsp : work_rsp;
-      mc.mc_rbp = work_rsp;
-      if (looks_guest(saved_rip)) {
-        mc.mc_rip = saved_rip;
-      } else {
-        // Dummy guest RIP in eboot range so stack-walkers see a code address.
-        mc.mc_rip = 0x8000000a0ULL;
-      }
-      mc.mc_fsbase = state.fs_cached;
-      mc.mc_gsbase = state.gs_cached;
-      mc.mc_fs = static_cast<u16>(state.fs_cached & 0xffff);
-      mc.mc_gs = static_cast<u16>(state.gs_cached & 0xffff);
-      // Handler stack below the uctx blob.
-      state.gregs[REG_RSP] = ctx_addr;
+    const uint64_t ctx_addr = (work_rsp - kUcontextBytes) & ~uint64_t{0xf};
+    auto* uctx = reinterpret_cast<Libraries::Kernel::Ucontext*>(ctx_addr);
+    std::memset(uctx, 0, sizeof(*uctx));
+    auto& mc = uctx->uc_mcontext;
+    mc.mc_rsp = PendingOrbisSignal.SiginfoArguments && writable_frame(saved_rsp) ? saved_rsp : work_rsp;
+    mc.mc_rbp = work_rsp;
+    if (QueryGuestExecutableRange(thread, saved_rip).Size != 0) {
+      mc.mc_rip = saved_rip;
     }
+    mc.mc_fsbase = state.fs_cached;
+    mc.mc_gsbase = state.gs_cached;
+    mc.mc_fs = static_cast<u16>(state.fs_cached & 0xffff);
+    mc.mc_gs = static_cast<u16>(state.gs_cached & 0xffff);
+    state.gregs[REG_RSP] = ctx_addr;
     state.gregs[REG_RDI] = static_cast<uint64_t>(static_cast<uint32_t>(sig));
     state.gregs[REG_RSI] = ctx_addr;
 

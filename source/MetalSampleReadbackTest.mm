@@ -3,6 +3,7 @@
 #include <glslang/Public/ShaderLang.h>
 #include <glslang/Public/ResourceLimits.h>
 #include <glslang/SPIRV/GlslangToSpv.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -199,6 +200,306 @@ static void CheckImmutableSamplers(VkDevice device, VkQueue queue) {
     std::puts("native Metal immutable sampler arrays, separate/combined sampling, updates and copies: PASS");
 }
 
+static void CheckCompressedVolume(VkPhysicalDevice physical, VkDevice device, VkQueue queue,
+                                  VkCommandBuffer command, VkBuffer buffer, VkDeviceMemory bufferMemory,
+                                  VkFormat sourceFormat, VkFormat destinationFormat, uint32_t blockBytes,
+                                  bool array = false) {
+    VkPhysicalDeviceFeatures features{};
+    vkGetPhysicalDeviceFeatures(physical, &features);
+    if (!features.textureCompressionBC) return;
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = array ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_3D;
+    info.format = sourceFormat;
+    info.extent = {20, 20, array ? 1u : 4u};
+    info.mipLevels = 5;
+    info.arrayLayers = array ? 2 : 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+    if (!array) info.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+    VkImageFormatProperties properties{};
+    OK(vkGetPhysicalDeviceImageFormatProperties(physical, info.format, info.imageType, info.tiling,
+                                                info.usage, info.flags, &properties));
+    CHECK(properties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+    VkImage image{};
+    OK(vkCreateImage(device, &info, nullptr, &image));
+    VkMemoryRequirements requirements{};
+    vkGetImageMemoryRequirements(device, image, &requirements);
+    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocation.allocationSize = requirements.size;
+    VkDeviceMemory memory{};
+    OK(vkAllocateMemory(device, &allocation, nullptr, &memory));
+    OK(vkBindImageMemory(device, image, memory, 0));
+    CHECK(image->metalTexture.textureType == (array ? MTLTextureType2DArray : MTLTextureType3D));
+    VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    viewInfo.image = image;
+    viewInfo.viewType = array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_3D;
+    viewInfo.format = destinationFormat;
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, info.mipLevels, 0, info.arrayLayers};
+    VkImageView view{};
+    OK(vkCreateImageView(device, &viewInfo, nullptr, &view));
+
+    VkImage copied{};
+    info.format = destinationFormat;
+    info.flags = 0;
+    OK(vkCreateImage(device, &info, nullptr, &copied));
+    vkGetImageMemoryRequirements(device, copied, &requirements);
+    allocation.allocationSize = requirements.size;
+    VkDeviceMemory copiedMemory{};
+    OK(vkAllocateMemory(device, &allocation, nullptr, &copiedMemory));
+    OK(vkBindImageMemory(device, copied, copiedMemory, 0));
+    std::array<VkBufferImageCopy, 5> copies{};
+    size_t total = 0;
+    for (unsigned mip = 0; mip < copies.size(); ++mip) {
+        const auto side = info.extent.width >> mip;
+        const auto depth = std::max(1u, info.extent.depth >> mip);
+        const auto blocks = (side + 3u) / 4u;
+        copies[mip].bufferOffset = total;
+        copies[mip].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, info.arrayLayers};
+        copies[mip].imageExtent = {side, side, depth};
+        total += blocks * blocks * depth * info.arrayLayers * blockBytes;
+    }
+    constexpr VkDeviceSize resultOffset = 2048;
+    CHECK(total <= resultOffset);
+    std::vector<uint8_t> expected(total);
+    for (size_t i = 0; i < total; ++i) expected[i] = static_cast<uint8_t>((i / blockBytes) * 7 + i % blockBytes);
+    void* mapped = nullptr;
+    OK(vkMapMemory(device, bufferMemory, 0, VK_WHOLE_SIZE, 0, &mapped));
+    std::memcpy(mapped, expected.data(), total);
+    std::memset(static_cast<uint8_t*>(mapped) + resultOffset, 0, total);
+    vkUnmapMemory(device, bufferMemory);
+
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    OK(vkResetCommandBuffer(command, 0));
+    OK(vkBeginCommandBuffer(command, &begin));
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.image = image;
+    barrier.subresourceRange = viewInfo.subresourceRange;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &barrier);
+    barrier.image = copied;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &barrier);
+    barrier.image = image;
+    vkCmdCopyBufferToImage(command, buffer, image, barrier.newLayout, copies.size(), copies.data());
+    auto cleared = copies;
+    for (auto& copy : cleared) copy.bufferOffset += resultOffset;
+    vkCmdCopyBufferToImage(command, buffer, copied, barrier.newLayout, cleared.size(), cleared.data());
+    barrier.oldLayout = barrier.newLayout;
+    barrier.srcAccessMask = barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.image = copied;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &barrier);
+    barrier.image = image;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &barrier);
+    std::array<VkImageCopy, 5> regions{};
+    for (unsigned mip = 0; mip < regions.size(); ++mip) {
+        regions[mip].srcSubresource = regions[mip].dstSubresource = copies[mip].imageSubresource;
+        regions[mip].extent = copies[mip].imageExtent;
+    }
+    // Mip 1 is 10x10x2. Copy only its last partial block and verify that
+    // all eight preceding blocks in each slice keep their cleared bytes.
+    regions[1].srcOffset = regions[1].dstOffset = {8, 8, 0};
+    regions[1].extent = {2, 2, copies[1].imageExtent.depth};
+    for (unsigned slice = 0; slice < 2; ++slice)
+        std::fill_n(expected.begin() + copies[1].bufferOffset + slice * 9 * blockBytes,
+                    8 * blockBytes, uint8_t{0});
+    vkCmdCopyImage(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   copied, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regions.size(), regions.data());
+    barrier.image = copied;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &barrier);
+    for (auto& copy : copies) copy.bufferOffset += resultOffset;
+    vkCmdCopyImageToBuffer(command, copied, barrier.newLayout, buffer, copies.size(), copies.data());
+    OK(vkEndCommandBuffer(command));
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &command;
+    OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+    OK(vkQueueWaitIdle(queue));
+    OK(vkMapMemory(device, bufferMemory, 0, VK_WHOLE_SIZE, 0, &mapped));
+    CHECK(!std::memcmp(static_cast<uint8_t*>(mapped) + resultOffset, expected.data(), total));
+    vkUnmapMemory(device, bufferMemory);
+    vkDestroyImageView(device, view, nullptr);
+    vkDestroyImage(device, image, nullptr);
+    vkFreeMemory(device, memory, nullptr);
+    vkDestroyImage(device, copied, nullptr);
+    vkFreeMemory(device, copiedMemory, nullptr);
+    std::printf("BC native %s copy %d -> %d, 5 mip levels through 2x2 and 1x1, partial border and guard blocks, %zu verified bytes PASS\n",
+                array ? "2D array" : "3D", int(sourceFormat), int(destinationFormat), total);
+}
+
+static void CheckVolumeAtomics(VkPhysicalDevice physical, VkDevice device, VkQueue queue,
+                               VkCommandBuffer command, VkBuffer output, VkDeviceMemory outputMemory) {
+    VkFormatProperties properties{};
+    vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32_SINT, &properties);
+    if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT)) return;
+    VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    imageInfo.imageType = VK_IMAGE_TYPE_3D;
+    imageInfo.format = VK_FORMAT_R32_SINT;
+    imageInfo.extent = {8, 4, 4};
+    imageInfo.mipLevels = 2;
+    imageInfo.arrayLayers = 1;
+    imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    imageInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+    VkImage image{};
+    OK(vkCreateImage(device, &imageInfo, nullptr, &image));
+    VkMemoryRequirements requirements{};
+    vkGetImageMemoryRequirements(device, image, &requirements);
+    VkMemoryAllocateInfo memoryInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    memoryInfo.allocationSize = requirements.size;
+    VkDeviceMemory imageMemory{};
+    OK(vkAllocateMemory(device, &memoryInfo, nullptr, &imageMemory));
+    OK(vkBindImageMemory(device, image, imageMemory, 0));
+    if (@available(macOS 14.0, iOS 17.0, *)) {
+        // Gen4 also includes storage usage on its regular multisample color targets.
+        auto multisampleInfo = imageInfo;
+        multisampleInfo.imageType = VK_IMAGE_TYPE_2D;
+        multisampleInfo.extent.depth = multisampleInfo.mipLevels = 1;
+        multisampleInfo.samples = VK_SAMPLE_COUNT_4_BIT;
+        multisampleInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        VkImage multisampleImage{};
+        OK(vkCreateImage(device, &multisampleInfo, nullptr, &multisampleImage));
+        vkGetImageMemoryRequirements(device, multisampleImage, &requirements);
+        memoryInfo.allocationSize = requirements.size;
+        VkDeviceMemory multisampleMemory{};
+        OK(vkAllocateMemory(device, &memoryInfo, nullptr, &multisampleMemory));
+        OK(vkBindImageMemory(device, multisampleImage, multisampleMemory, 0));
+        CHECK(multisampleImage->metalTexture.textureType == MTLTextureType2DMultisample);
+        CHECK(multisampleImage->metalTexture.sampleCount == 4);
+        vkDestroyImage(device, multisampleImage, nullptr);
+        vkFreeMemory(device, multisampleMemory, nullptr);
+    }
+    VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    viewInfo.image = image;
+    viewInfo.format = imageInfo.format;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_3D;
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, 1};
+    VkImageView view{};
+    OK(vkCreateImageView(device, &viewInfo, nullptr, &view));
+    const std::array<VkDescriptorSetLayoutBinding, 2> bindings{{
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}}};
+    VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    setInfo.bindingCount = bindings.size();
+    setInfo.pBindings = bindings.data();
+    VkDescriptorSetLayout setLayout{};
+    OK(vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &setLayout));
+    const std::array<VkDescriptorPoolSize, 2> sizes{{
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}}};
+    VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    poolInfo.maxSets = 1;
+    poolInfo.poolSizeCount = sizes.size();
+    poolInfo.pPoolSizes = sizes.data();
+    VkDescriptorPool pool{};
+    OK(vkCreateDescriptorPool(device, &poolInfo, nullptr, &pool));
+    VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocate.descriptorPool = pool;
+    allocate.descriptorSetCount = 1;
+    allocate.pSetLayouts = &setLayout;
+    VkDescriptorSet set{};
+    OK(vkAllocateDescriptorSets(device, &allocate, &set));
+    const std::array<VkDescriptorBufferInfo,2> bufferInfo{{{output, 0, 32}, {output, 256, 16}}};
+    VkDescriptorImageInfo descriptorImage{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+    std::array<VkWriteDescriptorSet,2> writes{};
+    for (unsigned i = 0; i < writes.size(); ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = bindings[i].descriptorType;
+    }
+    writes[0].descriptorCount = bufferInfo.size();
+    writes[0].pBufferInfo = bufferInfo.data();
+    writes[1].pImageInfo = &descriptorImage;
+    vkUpdateDescriptorSets(device, writes.size(), writes.data(), 0, nullptr);
+    VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layoutInfo.setLayoutCount = 1;
+    layoutInfo.pSetLayouts = &setLayout;
+    VkPipelineLayout layout{};
+    OK(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &layout));
+    const auto words = CompileSource(R"(#version 450
+        #extension GL_EXT_shader_8bit_storage : require
+        #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+        layout(local_size_x=1) in;
+        layout(set=0,binding=0,std430) buffer Results { int value[]; } results[2];
+        layout(set=0,binding=0,std430) buffer ByteResults { uint8_t value[]; } bytes[2];
+        layout(set=0,binding=0,std430) buffer ScalarView { float value[]; } scalar;
+        layout(set=0,binding=1,r32i) uniform iimage3D volume;
+        void main() {
+            ivec3 a=ivec3(2,1,1), b=ivec3(2,1,0);
+            imageAtomicExchange(volume,a,7);
+            imageAtomicExchange(volume,b,33);
+            memoryBarrierImage();
+            results[0].value[0]=imageAtomicAdd(volume,a,-5);
+            results[0].value[1]=imageAtomicAdd(volume,a,0);
+            results[0].value[2]=imageAtomicAdd(volume,b,0);
+            bytes[1].value[0]=uint8_t(42);
+            bytes[0].value[12]=uint8_t(91);
+            results[1].value[1]=12345;
+            scalar.value[4]=1.25;
+        })", EShLangCompute);
+    VkShaderModuleCreateInfo shaderInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    shaderInfo.codeSize = words.size() * sizeof(uint32_t);
+    shaderInfo.pCode = words.data();
+    VkShaderModule module{};
+    OK(vkCreateShaderModule(device, &shaderInfo, nullptr, &module));
+    VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    pipelineInfo.layout = layout;
+    pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                          VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
+    VkPipeline pipeline{};
+    OK(vkCreateComputePipelines(device, {}, 1, &pipelineInfo, nullptr, &pipeline));
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    OK(vkBeginCommandBuffer(command, &begin));
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = viewInfo.subresourceRange;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &barrier);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+    vkCmdDispatch(command, 1, 1, 1);
+    OK(vkEndCommandBuffer(command));
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &command;
+    OK(vkQueueSubmit(queue, 1, &submit, {}));
+    OK(vkQueueWaitIdle(queue));
+    void* mapped{};
+    OK(vkMapMemory(device, outputMemory, 0, 272, 0, &mapped));
+    const std::array<int32_t,3> expected{7,2,33};
+    CHECK(std::memcmp(mapped, expected.data(), sizeof(expected)) == 0);
+    CHECK(static_cast<uint8_t*>(mapped)[12] == 91 && static_cast<uint8_t*>(mapped)[256] == 42 &&
+          static_cast<int32_t*>(mapped)[65] == 12345 && static_cast<float*>(mapped)[4] == 1.25f);
+    vkUnmapMemory(device, outputMemory);
+    vkDestroyPipeline(device, pipeline, nullptr);
+    vkDestroyShaderModule(device, module, nullptr);
+    vkDestroyPipelineLayout(device, layout, nullptr);
+    vkDestroyDescriptorPool(device, pool, nullptr);
+    vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
+    vkDestroyImageView(device, view, nullptr);
+    vkDestroyImage(device, image, nullptr);
+    vkFreeMemory(device, imageMemory, nullptr);
+    std::puts("R32Sint volume atomic exchange and add on mip 1 and two depth slices PASS");
+    std::puts("Two SSBO descriptors, aliased byte and word views with independent offsets PASS");
+}
+
+#include "tests/MetalAliasedColorReadback.inc"
+#include "tests/MetalMemoryFenceReadback.inc"
+
 int main() { @autoreleasepool {
     CHECK(glslang::InitializeProcess());
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; VkInstance instance{};
@@ -210,6 +511,10 @@ int main() { @autoreleasepool {
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&features12};
     vkGetPhysicalDeviceFeatures2(physical,&features);CHECK(features12.drawIndirectCount);
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,&features12};dci.queueCreateInfoCount=1;dci.pQueueCreateInfos=&qci;
+    VkPhysicalDeviceFeatures enabled{};
+    CHECK(features.features.independentBlend);
+    enabled.independentBlend = VK_TRUE;
+    dci.pEnabledFeatures = &enabled;
     VkDevice device{};OK(vkCreateDevice(physical,&dci,nullptr,&device));VkQueue queue{};vkGetDeviceQueue(device,0,0,&queue);
     CheckImmutableSamplers(device,queue);
     VkPipelineCacheCreateInfo cacheInfo{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
@@ -248,7 +553,7 @@ int main() { @autoreleasepool {
     for(uint32_t i=0;i<4;++i){[enc setStencilReferenceValue:17+i];[enc setFragmentBytes:&i length:4 atIndex:0];[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];}
     [enc endEncoding];[native commit];[native waitUntilCompleted];CHECK(native.status==MTLCommandBufferStatusCompleted);
 
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bci.size=4096;bci.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bci.size=4096;bci.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
     VkBuffer buffer{};OK(vkCreateBuffer(device,&bci,nullptr,&buffer));VkMemoryAllocateInfo bai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};bai.allocationSize=4096;bai.memoryTypeIndex=1;
     VkDeviceMemory outputMemory{};OK(vkAllocateMemory(device,&bai,nullptr,&outputMemory));OK(vkBindBufferMemory(device,buffer,outputMemory,0));
     const std::array<VkDescriptorSetLayoutBinding,2> bindings{{{0,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},{1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}}};
@@ -257,6 +562,15 @@ int main() { @autoreleasepool {
     const std::array<VkDescriptorPoolSize,2> sizes{{{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,3},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3}}};VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};dpci.maxSets=3;dpci.poolSizeCount=2;dpci.pPoolSizes=sizes.data();VkDescriptorPool descriptorPool{};OK(vkCreateDescriptorPool(device,&dpci,nullptr,&descriptorPool));
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};cpci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;VkCommandPool commandPool{};OK(vkCreateCommandPool(device,&cpci,nullptr,&commandPool));
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};cbai.commandPool=commandPool;cbai.commandBufferCount=1;VkCommandBuffer command{};OK(vkAllocateCommandBuffers(device,&cbai,&command));
+    CheckCompressedVolume(physical, device, queue, command, buffer, outputMemory,
+                          VK_FORMAT_BC1_RGBA_SRGB_BLOCK, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 8);
+    CheckCompressedVolume(physical, device, queue, command, buffer, outputMemory,
+                          VK_FORMAT_BC3_UNORM_BLOCK, VK_FORMAT_BC3_SRGB_BLOCK, 16);
+    CheckCompressedVolume(physical, device, queue, command, buffer, outputMemory,
+                          VK_FORMAT_BC1_RGBA_SRGB_BLOCK, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 8, true);
+    CheckVolumeAtomics(physical, device, queue, command, buffer, outputMemory);
+    CheckAliasedColorTargets(device, queue, command, buffer, outputMemory);
+    CheckMemoryFences(device->metalDevice, queue->metalQueue);
     for(uint32_t plane=0;plane<3;++plane) {
         const bool depth=plane==1, stencilPlane=plane==2;const uint32_t bytes=stencilPlane?1:4;
         void* mapped{};OK(vkMapMemory(device,outputMemory,0,4096,0,&mapped));std::memset(mapped,0xA5,4096);vkUnmapMemory(device,outputMemory);
@@ -282,16 +596,29 @@ int main() { @autoreleasepool {
     // Two GPU-counted draws split one logical pass twice. A preceding direct
     // draw proves attachment preservation; final STORE/DONT_CARE and optional
     // MSAA resolve must retain their original Vulkan meaning after both splits.
-    for (bool resolve : {false,true}) {
+    enum class ColorTarget { Flat, Volume, Multisample };
+    for (auto target : {ColorTarget::Flat, ColorTarget::Volume, ColorTarget::Multisample}) {
+    const bool resolve = target == ColorTarget::Multisample;
+    const bool volume = target == ColorTarget::Volume;
+    const uint32_t layers = volume ? 2 : 1;
     VkImageCreateInfo colorInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     colorInfo.imageType=VK_IMAGE_TYPE_2D;colorInfo.format=VK_FORMAT_R8G8B8A8_UNORM;
     colorInfo.extent={4,4,1};colorInfo.mipLevels=colorInfo.arrayLayers=1;colorInfo.samples=resolve?VK_SAMPLE_COUNT_4_BIT:VK_SAMPLE_COUNT_1_BIT;
     colorInfo.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (volume) {
+        colorInfo.imageType = VK_IMAGE_TYPE_3D;
+        colorInfo.flags = VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+        colorInfo.extent.depth = layers;
+    }
     VkImage colorImage{};OK(vkCreateImage(device,&colorInfo,nullptr,&colorImage));
     VkMemoryRequirements colorRequirements{};vkGetImageMemoryRequirements(device,colorImage,&colorRequirements);
     VkMemoryAllocateInfo colorAllocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};colorAllocation.allocationSize=colorRequirements.size;
     VkDeviceMemory colorMemory{};OK(vkAllocateMemory(device,&colorAllocation,nullptr,&colorMemory));OK(vkBindImageMemory(device,colorImage,colorMemory,0));
     VkImageViewCreateInfo colorViewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};colorViewInfo.image=colorImage;colorViewInfo.viewType=VK_IMAGE_VIEW_TYPE_2D;colorViewInfo.format=colorInfo.format;colorViewInfo.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+    if (volume) {
+        colorViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        colorViewInfo.subresourceRange.layerCount = layers;
+    }
     VkImageView colorView{};OK(vkCreateImageView(device,&colorViewInfo,nullptr,&colorView));
     VkImage resolveImage{};VkDeviceMemory resolveMemory{};VkImageView resolveView{};
     if(resolve) {
@@ -302,7 +629,12 @@ int main() { @autoreleasepool {
         auto resolveViewInfo=colorViewInfo;resolveViewInfo.image=resolveImage;
         OK(vkCreateImageView(device,&resolveViewInfo,nullptr,&resolveView));
     }
-    auto vertexWords=CompileSource("#version 450\nvoid main(){vec2 p[3]=vec2[](vec2(-1,-1),vec2(3,-1),vec2(-1,3));gl_Position=vec4(p[gl_VertexIndex],0,1);}",EShLangVertex);
+    std::string vertexShader = "#version 450\n";
+    if (volume) vertexShader += "#extension GL_ARB_shader_viewport_layer_array : require\n";
+    vertexShader += "void main(){vec2 p[3]=vec2[](vec2(-1,-1),vec2(3,-1),vec2(-1,3));"
+                    "gl_Position=vec4(p[gl_VertexIndex],0,1);";
+    if (volume) vertexShader += "gl_Layer=gl_InstanceIndex;";
+    auto vertexWords = CompileSource(vertexShader + "}", EShLangVertex);
     auto fragmentWords=CompileSource("#version 450\nlayout(location=0) out vec4 color;void main(){color=vec4(0.125,0,0,0);}",EShLangFragment);
     std::array<VkShaderModule,2> modules{};
     for(size_t i=0;i<2;++i){const auto& words=i?fragmentWords:vertexWords;VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();OK(vkCreateShaderModule(device,&ci,nullptr,&modules[i]));}
@@ -328,21 +660,26 @@ int main() { @autoreleasepool {
         vkCmdFillBuffer(command,buffer,2048,4,requested);VkDependencyInfo barrier{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};vkCmdPipelineBarrier2(command,&barrier);
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};color.imageView=colorView;color.imageLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;color.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;color.storeOp=store?VK_ATTACHMENT_STORE_OP_STORE:VK_ATTACHMENT_STORE_OP_DONT_CARE;
         if(resolve){color.resolveMode=VK_RESOLVE_MODE_AVERAGE_BIT;color.resolveImageView=resolveView;color.resolveImageLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;}
-        VkRenderingInfo render{VK_STRUCTURE_TYPE_RENDERING_INFO};render.renderArea.extent={4,4};render.layerCount=1;render.colorAttachmentCount=1;render.pColorAttachments=&color;
+        VkRenderingInfo render{VK_STRUCTURE_TYPE_RENDERING_INFO};render.renderArea.extent={4,4};render.layerCount=layers;render.colorAttachmentCount=1;render.pColorAttachments=&color;
         vkCmdBeginRendering(command,&render);vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_GRAPHICS,drawPipeline);
-        vkCmdDraw(command,3,1,0,0);
+        vkCmdDraw(command,3,layers,0,0);
         if(indexed) vkCmdBindIndexBuffer(command,buffer,2304,VK_INDEX_TYPE_UINT32);
         for(unsigned repeat=0;repeat<2;++repeat) {
             if(indexed) vkCmdDrawIndexedIndirectCount(command,buffer,1408,buffer,2048,2,sizeof(VkDrawIndexedIndirectCommand));
             else vkCmdDrawIndirectCount(command,buffer,1024,buffer,2048,2,sizeof(VkDrawIndirectCommand));
         }
         vkCmdEndRendering(command);vkCmdPipelineBarrier2(command,&barrier);
-        VkBufferImageCopy readback{};readback.bufferOffset=3072;readback.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};readback.imageExtent={4,4,1};
+        VkBufferImageCopy readback{};readback.bufferOffset=3072;readback.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};readback.imageExtent={4,4,layers};
         if(store||resolve) vkCmdCopyImageToBuffer(command,resolve?resolveImage:colorImage,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,buffer,1,&readback);
         OK(vkEndCommandBuffer(command));VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;OK(vkQueueSubmit(queue,1,&submit,{}));OK(vkQueueWaitIdle(queue));
         if(store||resolve) {
             OK(vkMapMemory(device,outputMemory,0,4096,0,&arguments));const uint32_t expected=(1+2*std::min(requested,2u))*32;
             for(size_t i=0;i<16;++i){const auto actual=static_cast<uint32_t*>(arguments)[3072/4+i];if(actual!=expected){std::fprintf(stderr,"indirect resolve=%u store=%u indexed=%u count=%u pixel=%zu got=%08x expected=%08x\n",resolve,store,indexed,requested,i,actual,expected);std::abort();}}
+            if (volume) {
+                // The direct draw reaches slice 1. All indirect draws target slice 0.
+                const auto* secondSlice = static_cast<const uint32_t*>(arguments) + 3072 / 4 + 16;
+                for (size_t pixel = 0; pixel < 16; ++pixel) CHECK(secondSlice[pixel] == 32);
+            }
             vkUnmapMemory(device,outputMemory);
         }
     }
@@ -352,5 +689,5 @@ int main() { @autoreleasepool {
     vkDestroyPipelineCache(device,pipelineCache,nullptr);
     vkDestroyCommandPool(device,commandPool,nullptr);vkDestroyDescriptorPool(device,descriptorPool,nullptr);vkDestroyPipelineLayout(device,layout,nullptr);vkDestroyDescriptorSetLayout(device,setLayout,nullptr);vkDestroyBuffer(device,buffer,nullptr);vkFreeMemory(device,outputMemory,nullptr);
     for(size_t i=0;i<2;++i){vkDestroyImage(device,images[i],nullptr);vkFreeMemory(device,imageMemory[i],nullptr);}vkDestroyDevice(device,nullptr);vkDestroyInstance(instance,nullptr);glslang::FinalizeProcess();
-    std::puts("MSAA raw color, depth and stencil; repeated GPU counted draws, STORE/DONT_CARE and final MSAA resolve PASS");
+    std::puts("MSAA raw color, depth and stencil; repeated GPU counted draws, layered 3D rendering, STORE/DONT_CARE and final MSAA resolve PASS");
 }}

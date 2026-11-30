@@ -11,6 +11,9 @@
 #include "../../src/core/fex/fex_guest_engine_direct.cpp"
 #include <Interface/Context/Context.h>
 #include <type_traits>
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+#include <mach/thread_act.h>
+#endif
 
 namespace Lumen::Ps5::DirectFex {
 bool HandleHostSignal(int signal, siginfo_t* info, void* context) noexcept {
@@ -72,7 +75,7 @@ struct Runtime {
     std::unordered_map<std::uint64_t, HostTargetRecord> veneers;
     std::unique_ptr<HostCallTable> indexedHostCalls;
     std::uint64_t nextOperation {1};
-    std::unordered_set<Engine::Thread*> threads;
+    std::unordered_map<Engine::Thread*, pthread_t> threads;
     std::array<struct sigaction, 2> previousSignals {};
     std::uint64_t frequency {};
     std::uint32_t scale {};
@@ -87,6 +90,60 @@ Runtime& Data() {
     static Runtime* runtime = new Runtime;
     return *runtime;
 }
+
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+// Sample only registered guest threads, and hold the ownership lock until
+// their FEX frames are no longer needed. Do no allocation or I/O while a
+// thread is suspended: it may have been interrupted while holding a host lock.
+void StartGuestSampler(Runtime& runtime) {
+    const char* path = std::getenv("LUMEN_PS5_FEX_SAMPLE_FILE");
+    if (path == nullptr || *path == '\0') return;
+    auto* file = std::fopen(path, "w");
+    if (file == nullptr) return;
+    std::fputs("FEX guest samples: OS thread, host PC, guest RIP, fragment entry, ARM words from PC-8, ARM registers\n", file);
+    std::fflush(file);
+    std::thread([&runtime, file] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            std::lock_guard lock(runtime.threadsMutex);
+            for (const auto& [thread, hostThread] : runtime.threads) {
+                const auto port = pthread_mach_thread_np(hostThread);
+                uint64_t tid {};
+                if (pthread_threadid_np(hostThread, &tid) || thread_suspend(port) != KERN_SUCCESS) continue;
+                arm_thread_state64_t regs {};
+                arm_exception_state64_t exception {};
+                mach_msg_type_number_t exceptionCount = ARM_EXCEPTION_STATE64_COUNT;
+                thread_get_state(port, ARM_EXCEPTION_STATE64, reinterpret_cast<thread_state_t>(&exception), &exceptionCount);
+                mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+                const bool read = thread_get_state(port, ARM_THREAD_STATE64,
+                    reinterpret_cast<thread_state_t>(&regs), &count) == KERN_SUCCESS;
+                const uint64_t pc = read ? arm_thread_state64_get_pc(regs) : 0;
+                auto* native = thread->Native;
+                auto* context = runtime.context;
+                const bool jit = read && context->IsAddressInCodeBuffer(native, pc);
+                uint64_t rip {}, fragment {};
+                std::array<uint32_t, 5> opcodes {};
+                if (jit) {
+                    rip = context->RestoreRIPFromHostPC(native, pc);
+                    fragment = context->GetGuestBlockEntry(native);
+                    if (context->IsAddressInCodeBuffer(native, pc - 8) &&
+                        context->IsAddressInCodeBuffer(native, pc + 8))
+                        std::memcpy(opcodes.data(), reinterpret_cast<const void*>(pc - 8), sizeof(opcodes));
+                }
+                thread_resume(port);
+                if (!jit) continue;
+                std::fprintf(file, "tid=%llu host=%#llx guest=%#llx fragment=%#llx esr=%#x far=%#llx arm=",
+                    tid, pc, rip, fragment, exception.__esr, exception.__far);
+                for (const auto op : opcodes) std::fprintf(file, "%08x ", op);
+                std::fputs("x=", file);
+                for (const auto reg : regs.__x) std::fprintf(file, "%llx ", reg);
+                std::fputc('\n', file);
+            }
+            std::fflush(file);
+        }
+    }).detach();
+}
+#endif
 
 std::uint32_t FailureCode(const Core::Fex::EngineFailure& failure) {
     switch (failure.Stage) {
@@ -137,16 +194,12 @@ bool ConfigureOptIns(Runtime& runtime) {
     if (!performance.valid) return false;
     if (performance.hle_indexed_dispatch)
         runtime.indexedHostCalls = std::make_unique<HostCallTable>();
-    if (const auto* value = std::getenv("LUMEN_PS5_FEX_VENEER_CACHE")) {
-        if (std::strcmp(value, "1") == 0) runtime.veneerCacheEnabled = true;
-        else if (std::strcmp(value, "0") != 0) return false;
-    }
-    if (const auto* value = std::getenv("LUMEN_FEX_MAX_INST")) {
-        if (std::strcmp(value, "128") == 0) runtime.maxInstOptIn = 128;
-        else if (std::strcmp(value, "5000") == 0) runtime.maxInstOptIn = 5000;
-        else return false;
+    runtime.veneerCacheEnabled = performance.veneer_cache;
+    if (performance.fex_max_inst_requested) {
+        runtime.maxInstOptIn = performance.fex_max_inst;
         // Gen4 loads its environment layer during Engine::Create. An absent
-        // Lumen selector leaves its existing environment and defaults intact.
+        // Lumen override leaves its existing environment and defaults intact.
+        const char* value = performance.fex_max_inst == 128 ? "128" : "5000";
         if (setenv("FEX_MAXINST", value, 1) != 0) return false;
     }
     // Dense IDs already carry the return address; the optional old lookup
@@ -372,6 +425,9 @@ void Initialize() {
     runtime.status.guestResult = 42;
     runtime.status.logicalCores = static_cast<std::uint32_t>(std::max(1L, sysconf(_SC_NPROCESSORS_ONLN)));
     runtime.status.code = LUMEN_ANDROID_FEXCORE_RUNTIME_READY_V1;
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    StartGuestSampler(runtime);
+#endif
 }
 
 void CopyResult(LumenAndroidFexCoreGuestStateV1& output, const FEXCore::Core::CPUState& native) {
@@ -507,7 +563,7 @@ std::uint32_t Run(LumenAndroidFexCoreGuestStateV1* state,
             runtime.engine->DestroyThread(thread);
             return FailureCode(*failure);
         }
-        runtime.threads.insert(thread);
+        runtime.threads.emplace(thread, pthread_self());
     }
     struct NativeExitCleanup { Runtime* runtime; Engine::Thread* thread; } cleanup {&runtime, thread};
     Core::Fex::EngineResult<Core::GuestExecutionState> result;
@@ -747,7 +803,7 @@ bool EndCodeMutation(std::uint64_t begin, std::uint64_t size, bool committed) no
     if (tls.mutationDepth == 0 || (committed && (size == 0 || begin > UINT64_MAX - size))) return false;
     if (committed) {
         Data().context->InvalidateCodeBuffersCodeRange(begin, size);
-        for (auto* thread : Data().threads)
+        for (const auto& [thread, hostThread] : Data().threads)
             Data().context->InvalidateThreadCachedCodeRange(thread->Native, begin, size);
     }
     if (--tls.mutationDepth == 0) {

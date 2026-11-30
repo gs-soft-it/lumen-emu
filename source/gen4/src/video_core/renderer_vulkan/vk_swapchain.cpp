@@ -3,19 +3,22 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <limits>
+#include <thread>
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "common/scope_exit.h"
 #include "core/emulator_settings.h"
 #include "imgui/renderer/imgui_core.h"
 #include "lumen/succi_benchmark.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_startup_error.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/renderer_vulkan/vk_swapchain_policy.h"
 
 #ifdef __ANDROID__
-#include <SDL3/SDL_vulkan.h>
 extern "C" void LumenGen4OnPresentedFrame();
 #endif
 
@@ -27,6 +30,7 @@ constexpr bool IsAndroidSwapchain =
 #else
     false;
 #endif
+#ifndef __ANDROID__
 bool RequiresRecreation(vk::Result result) {
     using SwapchainPolicy::Outcome;
     switch(result) {
@@ -38,6 +42,7 @@ bool RequiresRecreation(vk::Result result) {
     default:return true;
     }
 }
+#endif
 }
 
 static constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
@@ -46,23 +51,33 @@ static constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
 };
 
 Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& window_)
-    : instance{instance_}, window{window_}, surface{CreateSurface(instance.GetInstance(), window)} {
-    std::fprintf(stderr, "LUMEN_HOST_SWAPCHAIN_FORMAT_ENTER\n");
-    if (!FindPresentFormat()) {
-        UNREACHABLE_MSG("Initial presentation surface has no supported format");
-    }
-    std::fprintf(stderr, "LUMEN_HOST_SWAPCHAIN_FORMAT_READY\n");
-    FindPresentMode();
-    std::fprintf(stderr, "LUMEN_HOST_SWAPCHAIN_MODE_READY\n");
-
-    Create(window.GetWidth(), window.GetHeight());
-    if (needs_recreation) {
-        UNREACHABLE_MSG("Initial presentation swapchain is unavailable");
+    : instance{instance_}, window{window_} {
+    auto cleanup = SCOPE_GUARD {
+        Destroy();
+        instance.GetInstance().destroySurfaceKHR(surface);
+    };
+    // Android's rendering thread can start while the UI is still replacing
+    // its native window. Wait only for a transient WSI failure and only here,
+    // before creating ImGui and the present frames.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    for (;;) {
+        const auto status = Create(window.GetWidth(), window.GetHeight());
+        if (!status.reason) break;
+        if (!IsAndroidSwapchain || !SwapchainPolicy::IsTransientSurfaceResult(VkResult(status.result)) ||
+            std::chrono::steady_clock::now() >= deadline) {
+            throw StartupError(fmt::format("Cannot start Vulkan presentation. {} ({}).",
+                                           status.reason, vk::to_string(status.result)));
+        }
+        // A zero-sized or out-of-date surface may belong to the previous
+        // SurfaceHolder even when the driver has not reported SURFACE_LOST.
+        needs_surface_recreation = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
     std::fprintf(stderr, "LUMEN_HOST_SWAPCHAIN_READY\n");
     std::fprintf(stderr, "LUMEN_HOST_IMGUI_ENTER\n");
     ImGui::Core::Initialize(instance, window, image_count, surface_format.format);
     std::fprintf(stderr, "LUMEN_HOST_IMGUI_READY\n");
+    cleanup.Cancel();
 }
 
 Swapchain::~Swapchain() {
@@ -70,29 +85,24 @@ Swapchain::~Swapchain() {
     instance.GetInstance().destroySurfaceKHR(surface);
 }
 
-void Swapchain::Create(u32 width_, u32 height_) {
+Swapchain::CreationResult Swapchain::Create(u32 width_, u32 height_) {
     width = width_;
     height = height_;
     // A failed recovery stays pending. AcquireNextImage must not index the
     // retired swapchain or its semaphores while Android has no native window.
     needs_recreation = true;
 
-    if (needs_surface_recreation) {
-        Destroy();
+    Destroy();
+    if (!surface || needs_surface_recreation) {
+        needs_surface_recreation = true;
         if (surface) {
             instance.GetInstance().destroySurfaceKHR(surface);
             surface = nullptr;
         }
 #ifdef __ANDROID__
-        // SDL obtains the current ANativeWindow. The WindowSystemInfo captured
-        // at startup may refer to a window retired during Android pause/resume.
-        VkSurfaceKHR replacement{};
-        if (!SDL_Vulkan_CreateSurface(window.GetSDLWindow(),
-                                      static_cast<VkInstance>(instance.GetInstance()), nullptr,
-                                      &replacement)) {
-            LOG_DEBUG(Render_Vulkan, "Android surface recovery deferred: {}", SDL_GetError());
-            return;
-        }
+        vk::SurfaceKHR replacement{};
+        const auto result = CreateAndroidWindowSurface(instance.GetInstance(), replacement);
+        if (result != vk::Result::eSuccess) return {"The Android window surface is unavailable", result};
         surface = replacement;
 #else
         surface = CreateSurface(instance.GetInstance(), window);
@@ -102,11 +112,11 @@ void Swapchain::Create(u32 width_, u32 height_) {
         if (support_result != vk::Result::eSuccess || !supported) {
             LOG_WARNING(Render_Vulkan, "Replacement surface cannot use present queue: {} supported={}",
                         vk::to_string(support_result), bool(supported));
-            return;
+            return {"The graphics queue cannot present to this surface",
+                    support_result == vk::Result::eSuccess ? vk::Result::eErrorFeatureNotPresent
+                                                          : support_result};
         }
-        if (!FindPresentFormat()) {
-            return;
-        }
+        if (const auto status = FindPresentFormat(); status.reason) return status;
         FindPresentMode();
         needs_hdr &= supports_hdr;
         // A later capability/create failure can set this again. Keep the new
@@ -114,10 +124,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
         needs_surface_recreation = false;
     }
 
-    Destroy();
-    if (!surface || !SetSurfaceProperties()) {
-        return;
-    }
+    if (const auto status = SetSurfaceProperties(); status.reason) return status;
 
     const std::array queue_family_indices = {
         instance.GetGraphicsQueueFamilyIndex(),
@@ -136,8 +143,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
         .imageColorSpace = format.colorSpace,
         .imageExtent = extent,
         .imageArrayLayers = 1,
-        .imageUsage = vk::ImageUsageFlagBits::eColorAttachment |
-                      vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
+        .imageUsage = image_usage,
         .imageSharingMode = sharing_mode,
         .queueFamilyIndexCount = queue_family_indices_count,
         .pQueueFamilyIndices = queue_family_indices.data(),
@@ -152,25 +158,32 @@ void Swapchain::Create(u32 width_, u32 height_) {
     if (swapchain_result != vk::Result::eSuccess) {
         needs_surface_recreation |= swapchain_result == vk::Result::eErrorSurfaceLostKHR;
         LOG_WARNING(Render_Vulkan, "Swapchain recreation deferred: {}", vk::to_string(swapchain_result));
-        return;
+        return {"The driver could not create the presentation swapchain", swapchain_result};
     }
     swapchain = chain;
 
-    SetupImages();
-    RefreshSemaphores();
+    if (const auto status = SetupImages(); status.reason) return status;
+    if (const auto status = RefreshSemaphores(); status.reason) return status;
     needs_recreation = false;
+    return {};
 }
 
 void Swapchain::Recreate(u32 width_, u32 height_) {
     LOG_DEBUG(Render_Vulkan, "Recreate the swapchain: width={} height={} HDR={}", width_, height_,
               needs_hdr);
-    const auto previous_format = needs_hdr ? SURFACE_FORMAT_HDR.format : surface_format.format;
-    Create(width_, height_);
-    const auto current_format = needs_hdr ? SURFACE_FORMAT_HDR.format : surface_format.format;
-    if (!needs_recreation && previous_format != current_format) {
-        ImGui::Core::OnSurfaceFormatChange(needs_hdr ? SURFACE_FORMAT_HDR.format
-                                                    : surface_format.format);
+    if (const auto status = Create(width_, height_); status.reason) {
+#ifdef __ANDROID__
+        if (!SwapchainPolicy::IsTransientSurfaceResult(VkResult(status.result))) {
+            CheckAndroidPresentation(status.result, status.reason);
+        }
+        needs_surface_recreation = true;
+#endif
+        LOG_DEBUG(Render_Vulkan, "Presentation recovery deferred: {} ({})",
+                  status.reason, vk::to_string(status.result));
+        return;
     }
+    const auto current_format = needs_hdr ? SURFACE_FORMAT_HDR.format : surface_format.format;
+    ImGui::Core::OnSurfaceFormatChange(current_format);
 }
 
 void Swapchain::SetHDR(bool hdr) {
@@ -186,13 +199,12 @@ void Swapchain::SetHDR(bool hdr) {
 
     needs_hdr = hdr;
     Recreate(width, height);
-    ImGui::Core::OnSurfaceFormatChange(needs_hdr ? SURFACE_FORMAT_HDR.format
-                                                 : surface_format.format);
 }
 
 void Swapchain::SetUnthrottledPresentation(bool enabled) {
     if (unthrottled_presentation == enabled) return;
     unthrottled_presentation = enabled;
+    if (!surface || needs_surface_recreation) return;
     const auto previous = present_mode;
     FindPresentMode();
     LOG_INFO(Render_Vulkan, "Presentation policy unthrottled={} mode={}", enabled,
@@ -200,14 +212,46 @@ void Swapchain::SetUnthrottledPresentation(bool enabled) {
     if (present_mode != previous) Recreate(width, height);
 }
 
+#ifdef __ANDROID__
+bool Swapchain::HandleAndroidPresentation(vk::Result result, const char* operation, bool acquiring) {
+    if (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) return true;
+    // Some WSI drivers report UNKNOWN when the window changes. Allow one
+    // fresh surface, then stop if the next acquire returns it again.
+    if (acquiring && result == vk::Result::eErrorUnknown && !retried_unknown_acquire) {
+        retried_unknown_acquire = true;
+        needs_surface_recreation = true;
+    } else if (!SwapchainPolicy::IsTransientSurfaceResult(VkResult(result))) {
+        if (result == vk::Result::eErrorDeviceLost) {
+            LOG_CRITICAL(Render_Vulkan, "DEVICE_LOST_SNAPSHOT {} frame_index={} image_count={} image_index={}",
+                         operation, frame_index, image_count, image_index);
+        }
+        CheckAndroidPresentation(result, operation);
+    }
+    needs_surface_recreation |= result == vk::Result::eErrorSurfaceLostKHR ||
+                                result == vk::Result::eErrorNativeWindowInUseKHR;
+    needs_recreation = true;
+    return false;
+}
+#endif
+
 bool Swapchain::AcquireNextImage() {
     if (needs_recreation || !swapchain || image_acquired.empty()) {
         return false;
     }
     vk::Device device = instance.GetDevice();
-    vk::Result result =
-        device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
-                                   image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
+    // The Android compositor can stop consuming buffers while the Activity
+    // is paused. A timeout skips the frame without retiring a valid swapchain.
+    constexpr u64 acquire_timeout_ns =
+        IsAndroidSwapchain ? 250'000'000 : std::numeric_limits<u64>::max();
+    vk::Result result = device.acquireNextImageKHR(swapchain, acquire_timeout_ns,
+        image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
+#ifdef __ANDROID__
+    if (result == vk::Result::eTimeout || result == vk::Result::eNotReady) return false;
+    const bool ready = HandleAndroidPresentation(
+        result, "The graphics driver could not acquire a display image", true);
+    if (ready) retried_unknown_acquire = false;
+    return ready;
+#else
 
     switch (result) {
     case vk::Result::eSuccess:
@@ -248,6 +292,7 @@ bool Swapchain::AcquireNextImage() {
     }
 
     return !needs_recreation;
+#endif
 }
 
 bool Swapchain::Present() {
@@ -265,12 +310,12 @@ bool Swapchain::Present() {
 
     auto result = instance.GetPresentQueue().presentKHR(present_info);
 #ifdef __ANDROID__
-    // Count only presentations accepted by the real swapchain, never guest
-    // flips or draw submissions. Suboptimal still presents the current image.
-    if (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) {
-        LumenGen4OnPresentedFrame();
+    if (!HandleAndroidPresentation(result, "The graphics driver could not present the game frame", false)) {
+        return false;
     }
-#endif
+    // Only an accepted present counts as a frame on Android.
+    LumenGen4OnPresentedFrame();
+#else
     if (RequiresRecreation(result) && (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR ||
         result == vk::Result::eErrorDeviceLost || result == vk::Result::eErrorSurfaceLostKHR)) {
         static std::atomic_uint32_t logged_recreation_reasons{};
@@ -301,18 +346,21 @@ bool Swapchain::Present() {
                    vk::to_string(result));
     }
 
+#endif
     frame_index = (frame_index + 1) % image_count;
 
     return !needs_recreation;
 }
 
-bool Swapchain::FindPresentFormat() {
+Swapchain::CreationResult Swapchain::FindPresentFormat() {
     const auto [formats_result, formats] =
         instance.GetPhysicalDevice().getSurfaceFormatsKHR(surface);
     if (formats_result != vk::Result::eSuccess || formats.empty()) {
         needs_surface_recreation |= formats_result == vk::Result::eErrorSurfaceLostKHR;
         LOG_WARNING(Render_Vulkan, "No presentation surface formats: {}", vk::to_string(formats_result));
-        return false;
+        return {"The driver did not provide any presentation formats",
+                formats_result == vk::Result::eSuccess ? vk::Result::eErrorFormatNotSupported
+                                                      : formats_result};
     }
 
     // Check if the device supports HDR formats. Here we care of Rec.2020 PQ only as it is expected
@@ -327,26 +375,27 @@ bool Swapchain::FindPresentFormat() {
 
     // If there is a single undefined surface format, the device doesn't care, so we'll just use
     // RGBA sRGB.
-    if (formats[0].format == vk::Format::eUndefined) {
+    if (formats.size() == 1 && formats[0].format == vk::Format::eUndefined) {
         surface_format.format = vk::Format::eR8G8B8A8Unorm;
-        surface_format.colorSpace = vk::ColorSpaceKHR::eSrgbNonlinear;
-        return true;
+        surface_format.colorSpace = formats[0].colorSpace;
+        return {};
     }
 
-    // Try to find a suitable format.
-    for (const vk::SurfaceFormatKHR& sformat : formats) {
-        vk::Format format = sformat.format;
-        if (format != vk::Format::eR8G8B8A8Unorm && format != vk::Format::eB8G8R8A8Unorm) {
-            continue;
-        }
-
-        surface_format.format = format;
-        surface_format.colorSpace = sformat.colorSpace;
-        return true;
+    const auto priority = [](vk::SurfaceFormatKHR candidate) {
+        return SwapchainPolicy::SdrFormatPriority(VkFormat(candidate.format),
+                                                  VkColorSpaceKHR(candidate.colorSpace));
+    };
+    const auto best = std::ranges::min_element(formats, {}, priority);
+    if (priority(*best) != SwapchainPolicy::SdrPreference::Unsupported) {
+        surface_format = *best;
+        return {};
     }
 
-    LOG_ERROR(Render_Vulkan, "Unable to find required swapchain format");
-    return false;
+    for (const auto& candidate : formats) {
+        LOG_WARNING(Render_Vulkan, "Unsupported presentation format {} in {}",
+                    vk::to_string(candidate.format), vk::to_string(candidate.colorSpace));
+    }
+    return {"The surface has no compatible SDR color format", vk::Result::eErrorFormatNotSupported};
 }
 
 void Swapchain::FindPresentMode() {
@@ -399,20 +448,21 @@ void Swapchain::FindPresentMode() {
     }
 }
 
-bool Swapchain::SetSurfaceProperties() {
+Swapchain::CreationResult Swapchain::SetSurfaceProperties() {
     const auto [capabilities_result, capabilities] =
         instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
     if (capabilities_result != vk::Result::eSuccess) {
         needs_surface_recreation |= capabilities_result == vk::Result::eErrorSurfaceLostKHR;
         LOG_WARNING(Render_Vulkan, "Surface capabilities unavailable: {}", vk::to_string(capabilities_result));
-        return false;
+        return {"The driver could not query the presentation surface", capabilities_result};
     }
-    constexpr auto required_usage = vk::ImageUsageFlagBits::eColorAttachment |
-                                    vk::ImageUsageFlagBits::eTransferSrc |
-                                    vk::ImageUsageFlagBits::eTransferDst;
-    if ((capabilities.supportedUsageFlags & required_usage) != required_usage) {
-        LOG_ERROR(Render_Vulkan, "Surface lacks required presentation image usage");
-        return false;
+    image_usage = vk::ImageUsageFlags{SwapchainPolicy::PresentationUsage(
+        VkImageUsageFlags(capabilities.supportedUsageFlags))};
+    if (!image_usage) {
+        LOG_WARNING(Render_Vulkan, "Presentation image usage reported by driver: {}",
+                    vk::to_string(capabilities.supportedUsageFlags));
+        return {"The presentation surface does not support color attachments",
+                vk::Result::eErrorFeatureNotPresent};
     }
 
     extent = capabilities.currentExtent;
@@ -431,13 +481,16 @@ bool Swapchain::SetSurfaceProperties() {
     }
 
     if (!extent.width || !extent.height) {
-        return false;
+        return {"The presentation window has zero size", vk::Result::eNotReady};
     }
 
     // Select number of images in swap chain, we prefer one buffer in the background to work on
     image_count = capabilities.minImageCount + 1;
     if (capabilities.maxImageCount > 0) {
         image_count = std::min(image_count, capabilities.maxImageCount);
+    }
+    if (image_count < 2) {
+        return {"Presentation requires at least two images", vk::Result::eErrorFeatureNotPresent};
     }
 
     // Prefer identity transform if possible
@@ -453,10 +506,10 @@ bool Swapchain::SetSurfaceProperties() {
                                  vk::CompositeAlphaFlagBitsKHR::eInherit}) {
         if (capabilities.supportedCompositeAlpha & candidate) {
             composite_alpha = candidate;
-            return image_count != 0;
+            return {};
         }
     }
-    return false;
+    return {"The surface has no compatible composite alpha mode", vk::Result::eErrorFeatureNotPresent};
 }
 
 void Swapchain::Destroy() {
@@ -495,22 +548,21 @@ void Swapchain::Destroy() {
     image_index = 0;
 }
 
-void Swapchain::RefreshSemaphores() {
+Swapchain::CreationResult Swapchain::RefreshSemaphores() {
     const vk::Device device = instance.GetDevice();
     image_acquired.resize(image_count);
     present_ready.resize(image_count);
 
     for (vk::Semaphore& semaphore : image_acquired) {
         auto [semaphore_result, sem] = device.createSemaphore({});
-        ASSERT_MSG(semaphore_result == vk::Result::eSuccess,
-                   "Failed to create image acquired semaphore: {}",
-                   vk::to_string(semaphore_result));
+        if (semaphore_result != vk::Result::eSuccess)
+            return {"Could not create a presentation acquire semaphore", semaphore_result};
         semaphore = sem;
     }
     for (vk::Semaphore& semaphore : present_ready) {
         auto [semaphore_result, sem] = device.createSemaphore({});
-        ASSERT_MSG(semaphore_result == vk::Result::eSuccess,
-                   "Failed to create present ready semaphore: {}", vk::to_string(semaphore_result));
+        if (semaphore_result != vk::Result::eSuccess)
+            return {"Could not create a presentation ready semaphore", semaphore_result};
         semaphore = sem;
     }
 
@@ -518,13 +570,16 @@ void Swapchain::RefreshSemaphores() {
         SetObjectName(device, image_acquired[i], "Swapchain Semaphore: image_acquired {}", i);
         SetObjectName(device, present_ready[i], "Swapchain Semaphore: present_ready {}", i);
     }
+    return {};
 }
 
-void Swapchain::SetupImages() {
+Swapchain::CreationResult Swapchain::SetupImages() {
     vk::Device device = instance.GetDevice();
     auto [images_result, imgs] = device.getSwapchainImagesKHR(swapchain);
-    ASSERT_MSG(images_result == vk::Result::eSuccess, "Failed to create swapchain images: {}",
-               vk::to_string(images_result));
+    if (images_result != vk::Result::eSuccess)
+        return {"Could not enumerate the presentation images", images_result};
+    if (imgs.size() < 2)
+        return {"The driver returned fewer than two presentation images", vk::Result::eErrorInitializationFailed};
     images = std::move(imgs);
     image_count = static_cast<u32>(images.size());
     images_view.resize(image_count);
@@ -543,8 +598,8 @@ void Swapchain::SetupImages() {
                     .layerCount = 1,
                 },
         });
-        ASSERT_MSG(im_view_result == vk::Result::eSuccess, "Failed to create image view: {}",
-                   vk::to_string(im_view_result));
+        if (im_view_result != vk::Result::eSuccess)
+            return {"Could not create a presentation image view", im_view_result};
         images_view[i] = im_view;
     }
 
@@ -552,6 +607,7 @@ void Swapchain::SetupImages() {
         SetObjectName(device, images[i], "Swapchain Image {}", i);
         SetObjectName(device, images_view[i], "Swapchain ImageView {}", i);
     }
+    return {};
 }
 
 } // namespace Vulkan

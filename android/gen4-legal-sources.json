@@ -51,7 +51,7 @@
   "Legal/gen4/dependencies/libpng/contrib/gregbook/LICENSE": "source/licenses/gen4/dependencies/libpng/contrib/gregbook/LICENSE",
   "Legal/gen4/dependencies/libpng/contrib/pngexif/LICENSE_MIT.txt": "source/licenses/gen4/dependencies/libpng/contrib/pngexif/LICENSE_MIT.txt",
   "Legal/gen4/dependencies/libpng/contrib/pngminus/LICENSE.txt": "source/licenses/gen4/dependencies/libpng/contrib/pngminus/LICENSE.txt",
-  "Legal/gen4/dependencies/libressl/COPYING": "source/licenses/gen4/dependencies/libressl/COPYING",
+  "Legal/gen4/dependencies/mbedtls/LICENSE": "source/licenses/gen4/dependencies/mbedtls/LICENSE",
   "Legal/gen4/dependencies/libusb/COPYING": "source/licenses/gen4/dependencies/libusb/COPYING",
   "Legal/gen4/dependencies/magic_enum/LICENSE": "source/licenses/gen4/dependencies/magic_enum/LICENSE",
   "Legal/gen4/dependencies/magic_enum/test/3rdparty/Catch2/LICENSE": "source/licenses/gen4/dependencies/magic_enum/test/3rdparty/Catch2/LICENSE",

@@ -167,6 +167,52 @@ void ImageInfo::UpdateSize() {
 	}
 }
 
+ImageSubresource ImageInfo::SubresourceOf(const ImageInfo& container, int32_t required_mip) const noexcept {
+	if (!IsCompatible(container) || tile_mode != container.tile_mode || type != container.type ||
+	    IsVolume() || extent.depth != container.extent.depth || resources.levels != 1 || resources.layers == 0 ||
+	    container.resources.layers == 0 ||
+	    container.resources.levels > container.mip_layout.size() || !data.Valid() ||
+	    !container.data.Valid() || data.address < container.data.address ||
+	    data.End() > container.data.End() ||
+	    container.data.size % container.resources.layers != 0 ||
+	    data.size % resources.layers != 0 || HasStencil() != container.HasStencil() ||
+	    (HasStencil() && (stencil.address < container.stencil.address ||
+	                      stencil.End() > container.stencil.End()))) {
+		return {};
+	}
+
+	// PS5 block slices contain the entire reversed mip chain.
+	const auto slice_stride  = container.data.size / container.resources.layers;
+	const auto child_stride  = data.size / resources.layers;
+	const auto address_delta = data.address - container.data.address;
+	const auto layer         = address_delta / slice_stride;
+	if ((resources.layers > 1 && child_stride != slice_stride) || layer > INT32_MAX ||
+	    layer >= container.resources.layers || resources.layers > container.resources.layers - layer) {
+		return {};
+	}
+	// Tail levels share an offset, so the extent identifies the level.
+	for (uint32_t level = 0; level < container.resources.levels; ++level) {
+		if (required_mip >= 0 && level != static_cast<uint32_t>(required_mip)) continue;
+		const auto& layout = container.mip_layout[level];
+		if (extent.width != std::max(container.extent.width >> level, 1u) ||
+		    extent.height != std::max(container.extent.height >> level, 1u) ||
+		    mip_layout[0].pitch != layout.pitch || mip_layout[0].height != layout.height ||
+		    layout.size == 0 || layout.size % container.resources.layers != 0) {
+			continue;
+		}
+		const auto mip_offset = layout.offset;
+		if (child_stride != layout.size / container.resources.layers) {
+			continue;
+		}
+		if (mip_offset != address_delta % slice_stride ||
+		    child_stride > slice_stride - mip_offset) {
+			continue;
+		}
+		return {static_cast<int32_t>(level), static_cast<int32_t>(layer)};
+	}
+	return {};
+}
+
 uint64_t ImageInfo::LinearSize(uint32_t levels) const {
 	levels = levels == 0 ? resources.levels : levels;
 	EXIT_IF(levels == 0 || levels > resources.levels || levels > mip_layout.size());

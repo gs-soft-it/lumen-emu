@@ -18,3 +18,4 @@ void* LumenAndroidVulkanLoadObject(const char* path);
 void* LumenAndroidVulkanLoadFunction(void* object, const char* name);
 void LumenAndroidVulkanUnloadObject(void* object);
 const char* LumenAndroidVulkanDriverError();
+bool LumenAndroidVulkanIsSystemDriver();

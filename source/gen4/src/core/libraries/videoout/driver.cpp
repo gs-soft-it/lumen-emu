@@ -2,6 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <optional>
 
 #include "common/assert.h"
@@ -15,6 +20,7 @@
 #include "imgui/renderer/imgui_core.h"
 #include "lumen/succi_benchmark.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/frame_interval_window.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
@@ -24,6 +30,38 @@ extern "C" void LumenGen4OnGuestFlip();
 #endif
 
 namespace Libraries::VideoOut {
+
+namespace {
+void TraceGuestFlip(bool presented) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("LUMEN_FRAME_PIPELINE_TRACE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (!enabled) return;
+    // Flip runs on the present thread. Cached host redraws and host blank frames
+    // never enter this trace; acceptance is reported separately from guest flips.
+    static VideoCore::FrameIntervalWindow window;
+    static std::uint64_t window_id{};
+    const auto now_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    const auto report = window.Record(now_ns, presented);
+    if (!report) return;
+    std::fprintf(stderr,
+        "GEN4_FRAME_PIPELINE_V1 window=%" PRIu64 " start_ns=%" PRIu64 " end_ns=%" PRIu64
+        " elapsed_ms=%.6f interval_count=%" PRIu64 " guest_flips=%" PRIu64
+        " accepted_presentations=%" PRIu64 " failed_presentations=%" PRIu64
+        " cumulative_guest_flips=%" PRIu64 " avg_interval_ms=%.6f min_interval_ms=%.6f"
+        " p95_interval_ms=%.6f max_interval_ms=%.6f over_30fps_budget=%" PRIu64
+        " metric=guest_flip_completions pixel_unique=unmeasured\n",
+        ++window_id, report->start_ns, report->end_ns,
+        static_cast<double>(report->end_ns - report->start_ns) / 1'000'000.0,
+        report->interval_count, report->interval_count, report->accepted_presentations,
+        report->failed_presentations, report->cumulative_flips, report->AverageIntervalMs(),
+        static_cast<double>(report->min_interval_ns) / 1'000'000.0,
+        static_cast<double>(report->p95_interval_ns) / 1'000'000.0,
+        static_cast<double>(report->max_interval_ns) / 1'000'000.0, report->over_30fps_budget);
+}
+} // namespace
 
 constexpr static bool Is32BppPixelFormat(PixelFormat format) {
     switch (format) {
@@ -72,11 +110,9 @@ void VideoOutDriver::Close(s32 handle) {
     // Mark as closed
     main_port.is_open = false;
     main_port.flip_rate = 0;
-    main_port.prev_index = -1;
     main_port.flip_labels.ResetAll();
 
     // Clear port information
-    std::memset(main_port.buffer_labels.data(), 0, sizeof(main_port.buffer_labels));
     std::memset(main_port.groups.data(), 0, sizeof(main_port.groups));
     std::memset(&main_port.vblank_status, 0, sizeof(main_port.vblank_status));
     main_port.flip_status = FlipStatus{};
@@ -174,9 +210,7 @@ int VideoOutDriver::RegisterBuffers(VideoOutPort* port, s32 startIndex, void* co
         };
 
         // Reset flip label also when registering buffer
-        port->buffer_labels[startIndex + i] = 0;
-        port->flip_labels.ResetBuffer(static_cast<s32>(startIndex + i));
-        port->SignalVoLabel();
+        port->flip_labels.ResetBuffer(static_cast<s32>(startIndex + i), true);
 
 #ifdef LUMEN_GEN4_DIRECT_FEX
         presenter->RegisterVideoOutSurface(group, address);
@@ -206,7 +240,7 @@ int VideoOutDriver::UnregisterBuffers(VideoOutPort* port, s32 attributeIndex) {
             continue;
         }
         buffer.group_index = -1;
-        port->flip_labels.ResetBuffer(i);
+        port->flip_labels.ResetBuffer(i, false);
     }
 
     return ORBIS_OK;
@@ -257,6 +291,7 @@ void VideoOutDriver::Flip(const Request& req) {
     // Present the frame.
     const bool presented = presenter->Present(req.frame);
     if (req.index >= 0) {
+        TraceGuestFlip(presented);
         if (presented) Lumen::Gen4::SucciBenchmark::OnGuestPresented();
         else Lumen::Gen4::SucciBenchmark::PresentationFailed();
     }
@@ -292,26 +327,11 @@ void VideoOutDriver::Flip(const Request& req) {
         }
     }
 
-    // Reset prev flip label
-    if (port->prev_index != -1) {
-        port->buffer_labels[port->prev_index] = 0;
-        {
-            std::scoped_lock lock{port->port_mutex};
-            port->flip_labels.CancelRetirementForIndex(port->prev_index);
-        }
-        port->SignalVoLabel();
-    }
-    // save to prev buf index
-    port->prev_index = req.index;
-    if (req.eop && req.lock_generation != FlipLabelTracker::kInvalidGeneration && req.index >= 0) {
-        std::scoped_lock lock{port->port_mutex};
-        port->flip_labels.ScheduleRetirement(req.index, req.lock_generation,
-                                             port->vblank_status.count + 1);
-    }
+    port->flip_labels.Present(req.index, req.lock_generation, req.eop, port->vblank_status.count);
 }
 
 void VideoOutDriver::DrawBlankFrame() {
-    const auto empty_frame = presenter->PrepareBlankFrame(false);
+    const auto empty_frame = presenter->PrepareBlankFrame(true);
     if (empty_frame) {
         presenter->Present(empty_frame);
     }
@@ -325,7 +345,8 @@ void VideoOutDriver::DrawLastFrame() {
 }
 
 bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
-                                bool is_eop /*= false*/, u64 lock_generation) {
+                                bool is_eop /*= false*/) {
+    const auto [lock_generation, label] = port->flip_labels.Inspect(index);
     {
         std::unique_lock lock{port->port_mutex};
         if (index != -1 && port->flip_status.flip_pending_num > 16) {
@@ -334,6 +355,10 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
         }
 
         if (is_eop) {
+            if (label != 1) {
+                LOG_WARNING(Lib_VideoOut, "Out of order flip IRQ: index={} label={} pending={}",
+                            index, label, port->flip_status.flip_pending_num);
+            }
             ++port->flip_status.gc_queue_num;
         }
         ++port->flip_status.flip_pending_num; // integral GPU and CPU pending flips counter
@@ -425,7 +450,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
         // Check if it's time to take a request.
         auto& vblank_status = main_port.vblank_status;
-        ApplyDueLabelRetirement();
+        main_port.flip_labels.RetireAtVblank(vblank_status.count);
         if (uncapped || vblank_status.count % (main_port.flip_rate + 1) == 0) {
             const auto request = receive_request(uncapped);
             if (!request) {
@@ -468,20 +493,6 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
         if (!uncapped) timer.End();
     }
-}
-
-void VideoOutDriver::ApplyDueLabelRetirement() {
-    std::optional<s32> index;
-    {
-        std::scoped_lock lock{main_port.port_mutex};
-        index = main_port.flip_labels.ConsumeDueRetirement(main_port.vblank_status.count);
-    }
-    if (!index.has_value()) {
-        return;
-    }
-    main_port.buffer_labels[*index] = 0;
-    main_port.SignalVoLabel();
-    LOG_INFO(Lib_VideoOut, "retired scanout label index={}", *index);
 }
 
 } // namespace Libraries::VideoOut

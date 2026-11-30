@@ -24,10 +24,17 @@ constexpr u32 TargetVulkanApiVersion = VK_API_VERSION_1_2;
 constexpr u32 TargetVulkanApiVersion = VK_API_VERSION_1_3;
 #endif
 
+void RequireVulkanVersion(std::string_view source, u32 version);
+void CheckVulkanStartupResult(vk::Result result, std::string_view operation);
+
+#ifdef __ANDROID__
+vk::Result CreateAndroidWindowSurface(vk::Instance instance, vk::SurfaceKHR& surface);
+void CheckAndroidPresentation(vk::Result result, const char* operation);
+#endif
 vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::WindowSDL& emu_window);
 
 vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool enable_validation,
-                                  bool enable_crash_diagnostic);
+                                  bool enable_crash_diagnostic, u32* loader_version = nullptr);
 
 vk::UniqueDebugUtilsMessengerEXT CreateDebugCallback(vk::Instance instance);
 

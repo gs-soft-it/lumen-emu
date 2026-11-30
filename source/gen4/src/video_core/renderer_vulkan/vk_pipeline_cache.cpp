@@ -10,6 +10,7 @@
 #include "common/path_util.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
+#include "core/memory.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/fma_split_diag.h"
 #include "shader_recompiler/info.h"
@@ -17,6 +18,7 @@
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
+#include "video_core/renderer_vulkan/depth_attachment_sampling.h"
 #include "video_core/renderer_vulkan/legacy_vertex_attributes.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/primitive_expansion.h"
@@ -223,7 +225,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
         gs_info.in_vertex_data_size = regs.vgt_esgs_ring_itemsize;
         gs_info.out_vertex_data_size = regs.vgt_gs_vert_itemsize[0];
         gs_info.mode = regs.vgt_gs_mode.mode;
-        const auto params_vc = AmdGpu::GetParams(regs.vs_program);
+        const auto params_vc = GetShaderParams(regs.vs_program);
         gs_info.vs_copy = params_vc.code;
         gs_info.vs_copy_hash = params_vc.hash;
         DumpShader(gs_info.vs_copy, gs_info.vs_copy_hash, Shader::Stage::Vertex, 0, "copy.bin");
@@ -335,6 +337,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             bool(vk12_props.shaderSignedZeroInfNanPreserveFloat64),
         .support_legacy_vertex_attributes = instance_.IsLegacyVertexAttributesSupported(),
         .supports_image_load_store_lod = instance_.IsImageLoadStoreLodSupported(),
+        .supports_storage_image_multisample = instance_.IsStorageImageMultisampleSupported(),
         .supports_native_cube_calc = instance_.IsAmdGcnShaderSupported(),
         .supports_trinary_minmax = instance_.IsAmdShaderTrinaryMinMaxSupported(),
         .supports_buffer_fp32_atomic_min_max =
@@ -459,11 +462,11 @@ bool PipelineCache::RefreshGraphicsKey(bool automatic_direct_draw) {
     const auto& regs = liverpool->regs;
     auto& key = graphics_key;
 
-    const bool db_enabled = regs.depth_buffer.DepthValid() || regs.depth_buffer.StencilValid();
-
-    key.z_format = regs.depth_buffer.DepthValid() ? regs.depth_buffer.z_info.format
-                                                  : AmdGpu::DepthBuffer::ZFormat::Invalid;
-    key.stencil_format = regs.depth_buffer.StencilValid()
+    const auto aspects = BoundDepthStencilAspects(regs.depth_buffer, regs.depth_control);
+    const bool db_enabled = static_cast<bool>(aspects);
+    key.z_format = (aspects & vk::ImageAspectFlagBits::eDepth)
+                       ? regs.depth_buffer.z_info.format : AmdGpu::DepthBuffer::ZFormat::Invalid;
+    key.stencil_format = (aspects & vk::ImageAspectFlagBits::eStencil)
                              ? regs.depth_buffer.stencil_info.format
                              : AmdGpu::DepthBuffer::StencilFormat::Invalid;
     key.depth_clamp_enable = !regs.depth_render_override.disable_viewport_clamp;
@@ -557,10 +560,46 @@ bool PipelineCache::RefreshGraphicsKey(bool automatic_direct_draw) {
     return true;
 }
 
+bool PipelineCache::PrepareGeometryPassthrough() {
+#ifdef LUMEN_GEN4_NATIVE_METAL
+    const auto& regs = liverpool->regs;
+    if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw || regs.enable_primitive_id ||
+        (regs.primitive_type != AmdGpu::PrimitiveType::TriangleList &&
+         regs.primitive_type != AmdGpu::PrimitiveType::TriangleStrip) ||
+        regs.vgt_gs_out_prim_type.GetPrimitiveType(0) != AmdGpu::GsOutputPrimitiveType::TriangleStrip ||
+        regs.vgt_gs_max_vert_out != 3 ||
+        (regs.vgt_gs_instance_cnt.IsEnabled() && regs.vgt_gs_instance_cnt.count != 1) ||
+        !regs.gs_program.Address<const u32*>() || !regs.vs_program.Address<const u32*>()) return false;
+    const auto params = GetShaderParams(regs.gs_program);
+    auto runtime = BuildRuntimeInfo(Stage::Geometry, LogicalStage::Geometry);
+    const auto& gs = runtime.gs_info;
+    u64 identity = HashCombine(params.hash, gs.vs_copy_hash);
+    identity = HashCombine(identity, u64(gs.in_vertex_data_size) << 32 | gs.out_vertex_data_size);
+    identity = HashCombine(identity, XXH3_64bits(gs.outputs.data(), sizeof(gs.outputs)));
+    if (identity != last_geometry_interface) {
+        last_geometry_interface = identity;
+        geometry_passthrough.reset();
+        if (!Shader::IsTriangleForwardingCode(params.code, gs)) return false;
+        Shader::Info info{Stage::Geometry, LogicalStage::Geometry, params};
+        info.BeginGuestSourceReads(guest_source_reader);
+        const auto program = Shader::TranslateProgram(params.code, pools, info, runtime, profile);
+        geometry_passthrough = Shader::FindTrianglePassthrough(program);
+        LOG_INFO(Render_Vulkan, "Geometry forwarding shader={:#x} copies={} target={},{} slices={}",
+                 params.hash, geometry_passthrough ? geometry_passthrough->size() : 0,
+                 u32(regs.color_buffers[0].GetDataFmt()), u32(regs.color_buffers[0].GetNumberFmt()),
+                 regs.color_buffers[0].view.slice_max + 1);
+    }
+    return geometry_passthrough.has_value();
+#else
+    return false;
+#endif
+}
+
 bool PipelineCache::RefreshGraphicsStages() {
     const auto& regs = liverpool->regs;
     auto& key = graphics_key;
     fetch_shader = std::nullopt;
+    fuse_geometry = false;
 
     Shader::Backend::Bindings binding{};
     const auto bind_stage = [&](Shader::Stage stage_in, Shader::LogicalStage stage_out) -> bool {
@@ -579,7 +618,10 @@ bool PipelineCache::RefreshGraphicsStages() {
             return false;
         }
 
-        const auto params = AmdGpu::GetParams(*pgm);
+        auto params = GetShaderParams(*pgm);
+        if (stage_in == Stage::Export && fuse_geometry) {
+            params.hash = HashCombine(params.hash, last_geometry_interface);
+        }
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader_;
         std::tie(infos[stage_out_idx], modules[stage_out_idx], fetch_shader_,
                  key.stage_hashes[stage_out_idx]) =
@@ -617,6 +659,11 @@ bool PipelineCache::RefreshGraphicsStages() {
     switch (regs.stage_enable.raw) {
     case AmdGpu::ShaderStageEnable::VgtStages::EsGs:
         if (!instance.IsGeometryStageSupported()) {
+            if (PrepareGeometryPassthrough()) {
+                fuse_geometry = true;
+                if (!bind_stage(Stage::Export, LogicalStage::Vertex)) return false;
+                break;
+            }
             LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
             return false;
         }
@@ -683,6 +730,10 @@ bool PipelineCache::RefreshGraphicsStages() {
         // Stride will still be handled outside the pipeline using dynamic state.
         u32 vertex_binding = 0;
         for (const auto& attrib : fetch_shader->attributes) {
+            ASSERT(attrib.semantic < Shader::IR::NumParams);
+            if ((vs_info->active_vertex_input_mask & (u32{1} << attrib.semantic)) == 0) {
+                continue;
+            }
             const auto& buffer = attrib.GetSharp(*vs_info);
             ASSERT_MSG(vertex_binding < MaxVertexBufferCount,
                        "Vertex attribute binding count exceeded limit: {} >= {}", vertex_binding,
@@ -698,9 +749,31 @@ bool PipelineCache::RefreshGraphicsStages() {
 bool PipelineCache::RefreshComputeKey() {
     Shader::Backend::Bindings binding{};
     const auto& cs_pgm = liverpool->GetCsRegs();
-    const auto cs_params = AmdGpu::GetParams(cs_pgm);
+    const auto cs_params = GetShaderParams(cs_pgm);
     std::tie(infos[0], modules[0], fetch_shader, compute_key.value) =
         GetProgram(Shader::Stage::Compute, LogicalStage::Compute, cs_params, binding);
+    return true;
+}
+
+bool PipelineCache::IsShaderCodeReadable(VAddr address, u64 size) const {
+    if (!size || address > UINT64_MAX - size) return false;
+    const VAddr end = address + size;
+    while (address < end) {
+        void* begin{};
+        void* limit{};
+        u32 protection{};
+        const auto error = Core::Memory::Instance()->QueryProtection(address, &begin, &limit,
+                                                                     &protection);
+        const auto permissions = static_cast<Core::MemoryProt>(protection);
+        if (error || False(permissions & (Core::MemoryProt::CpuRead | Core::MemoryProt::GpuRead)) ||
+            reinterpret_cast<VAddr>(limit) <= address) {
+            LOG_ERROR(Render_Recompiler,
+                "Shader code source is not readable: address={:#x} size={:#x} protection={:#x} query_error={}",
+                address, end - address, protection, error);
+            return false;
+        }
+        address = std::min(end, reinterpret_cast<VAddr>(limit));
+    }
     return true;
 }
 
@@ -711,8 +784,34 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.stage, perm_idx, "bin");
 
-    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
-    auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    static constexpr std::array HostShaderStages{
+        vk::ShaderStageFlagBits::eFragment,
+        vk::ShaderStageFlagBits::eTessellationControl,
+        vk::ShaderStageFlagBits::eTessellationEvaluation,
+        vk::ShaderStageFlagBits::eVertex,
+        vk::ShaderStageFlagBits::eGeometry,
+        vk::ShaderStageFlagBits::eCompute,
+    };
+    static_assert(HostShaderStages.size() == u32(LogicalStage::NumLogicalStages));
+    ASSERT(u32(info.l_stage) < HostShaderStages.size());
+    auto translation_profile = profile;
+    translation_profile.supports_subgroup_lane =
+        instance.IsSubgroupLaneSupported(HostShaderStages[u32(info.l_stage)]);
+    auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, translation_profile);
+    if (info.stage == Stage::Export && fuse_geometry) {
+        Shader::FuseTrianglePassthrough(ir_program, *geometry_passthrough);
+    }
+    auto emission_profile = translation_profile;
+    emission_profile.supports_group_shuffle =
+        instance.IsSubgroupShuffleSupported(HostShaderStages[u32(info.l_stage)]);
+    if (info.l_stage == LogicalStage::Compute && instance.IsSubgroupSize64Supported()) {
+        // Match ComputePipeline's required subgroup size, including the
+        // constant-broadcast fallback on devices whose default width is 32.
+        emission_profile.subgroup_size = 64;
+    }
+    ASSERT_MSG(emission_profile.subgroup_size != 0,
+               "Shader emission requires a nonzero physical subgroup size");
+    auto spv = Shader::Backend::SPIRV::EmitSPIRV(emission_profile, runtime_info, ir_program, binding);
     DumpShader(spv, info.pgm_hash, info.stage, perm_idx, "spv");
     if (Shader::Backend::SPIRV::ShouldSplitFmaNoContraction(info.pgm_hash, info.stage) &&
         EmulatorSettings.IsDumpShaders()) {
@@ -742,11 +841,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     if (is_patched) {
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.stage, info.pgm_hash);
         module = CompileSPV(*patch, instance.GetDevice());
+        info.external_sampler_usage = true;
     } else {
         module = CompileSPV(spv, instance.GetDevice());
     }
 
-    RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+    RegisterShaderBinary(std::move(spv), {info.pgm_hash, info.stage, info.l_stage}, perm_idx);
 
     const auto name = GetShaderName(info.stage, info.pgm_hash, perm_idx);
     Vulkan::SetObjectName(instance.GetDevice(), module, name);
@@ -761,48 +861,55 @@ PipelineCache::Result PipelineCache::GetProgram(Stage stage, LogicalStage l_stag
                                                 const Shader::ShaderParams& params,
                                                 Shader::Backend::Bindings& binding) {
     auto runtime_info = BuildRuntimeInfo(stage, l_stage);
-    auto [it_pgm, new_program] = program_cache.try_emplace(params.hash);
+    const VideoCore::ShaderProgramKey program_key{params.hash, stage, l_stage};
+    auto [it_pgm, new_program] = program_cache.try_emplace(program_key);
     if (new_program) {
         it_pgm.value() = std::make_unique<Program>(stage, l_stage, params);
-        auto& program = it_pgm.value();
-        auto start = binding;
-        const auto module = CompileModule(program->info, runtime_info, params.code, 0, binding);
-        auto spec = Shader::StageSpecialization(program->info, runtime_info, profile, start);
-        const auto perm_hash = HashCombine(params.hash, 0);
-
-        RegisterShaderMeta(program->info, spec.fetch_shader_data, spec, perm_hash, 0);
-        program->AddPermut(module, std::move(spec));
-        return std::make_tuple(&program->info, module, program->modules[0].spec.fetch_shader_data,
-                               perm_hash);
     }
 
-    auto& program = it_pgm.value();
-    auto& info = program->info;
-    info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
-    info.user_data = params.user_data;
-    info.RefreshFlatBuf();
-    auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
-
-    size_t perm_idx = program->modules.size();
-    u64 perm_hash = HashCombine(params.hash, perm_idx);
-
-    vk::ShaderModule module{};
-
-    const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
-    if (it == program->modules.end()) {
-        auto new_info = Shader::Info(stage, l_stage, params);
-        module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
-
-        RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
-        program->AddPermut(module, std::move(spec));
-    } else {
+    auto& program = *it_pgm.value();
+    for (size_t perm_idx = 0; perm_idx < program.modules.size(); ++perm_idx) {
+        auto& candidate = program.modules[perm_idx];
+        if (!candidate.module || !candidate.spec.Valid()) {
+            continue; // Disk loading can leave gaps before an earlier permutation is loaded.
+        }
+        // Only tessellation control/evaluation specialize runtime information
+        // from guest constants during resource lookup. All other stages can
+        // reject incompatible runtime variants before walking their descriptors.
+        const bool reads_tess_constants = l_stage == LogicalStage::TessellationControl ||
+                                          l_stage == LogicalStage::TessellationEval;
+        if (!reads_tess_constants && candidate.spec.runtime_info != runtime_info) {
+            continue;
+        }
+        auto& info = program.GetInfo(candidate);
+        info.pgm_base = params.Base(); // Inline cbuffer addresses follow the current program base.
+        info.user_data = params.user_data;
+        info.BeginGuestSourceReads(guest_source_reader);
+        info.RefreshFlatBuf();
+        const auto query = Shader::StageSpecialization(info, runtime_info, profile, binding);
+        if (!(candidate.spec == query)) {
+            continue;
+        }
         info.AddBindings(binding);
-        module = it->module;
-        perm_idx = std::distance(program->modules.begin(), it);
-        perm_hash = HashCombine(params.hash, perm_idx);
+        return std::make_tuple(&info, candidate.module, candidate.spec.fetch_shader_data,
+                               program_key.PermutationHash(perm_idx));
     }
-    return std::make_tuple(&program->info, module,
-                           program->modules[perm_idx].spec.fetch_shader_data, perm_hash);
+
+    const size_t perm_idx = program.modules.size();
+    const u64 perm_hash = program_key.PermutationHash(perm_idx);
+    auto owned_info = new_program ? std::unique_ptr<Shader::Info>{}
+                                  : std::make_unique<Shader::Info>(stage, l_stage, params);
+    auto& info = owned_info ? *owned_info : program.info;
+    info.BeginGuestSourceReads(guest_source_reader);
+    const auto start = binding;
+    const auto module = CompileModule(info, runtime_info, params.code, perm_idx, binding);
+    auto spec = Shader::StageSpecialization(info, runtime_info, profile, start);
+    info.active_fragment_input_mask = spec.fragment_input_mask;
+    info.active_vertex_input_mask = spec.vertex_input_mask;
+    RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
+    program.AddPermut(module, std::move(spec), std::move(owned_info));
+    return std::make_tuple(&info, module, program.modules[perm_idx].spec.fetch_shader_data,
+                           perm_hash);
 }
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
@@ -814,6 +921,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
                 const auto& d = instance.GetDevice();
                 d.destroyShaderModule(m.module);
                 m.module = CompileSPV(spv_code, d);
+                program->GetInfo(m).external_sampler_usage = true;
                 new_module = m.module;
             }
         }

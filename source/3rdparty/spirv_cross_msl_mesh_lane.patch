@@ -1,0 +1,11 @@
+--- a/spirv_msl.cpp
++++ b/spirv_msl.cpp
+@@ -17799,6 +17799,8 @@
+ 		if (msl_options.emulate_subgroups)
+ 			// Shouldn't be reached.
+ 			SPIRV_CROSS_THROW("SubgroupLocalInvocationId is handled specially with emulation.");
++		if (execution.model == ExecutionModelMeshEXT && msl_options.supports_msl_version(3))
++			return "thread_index_in_simdgroup";
+ 		if (execution.model == ExecutionModelFragment)
+ 		{
+ 			if (!msl_options.supports_msl_version(2, 2))

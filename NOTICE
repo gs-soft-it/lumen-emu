@@ -1,5 +1,5 @@
 Lumen Emu - PS4/PS5 emulator port optimised for Android, iOS and Mac (Apple Silicon)
-License and provenance notice, updated 2026-10-22
+License and provenance notice, updated 2026-11-11
 
 Lumen builds on shadPS4, Kyty and KytyPS5. GS-Soft supplies the Android
 integration and platform optimisations. Original authors and contributors
@@ -65,6 +65,15 @@ Active Gen4 and Android direct Gen5 CPU translation uses FEX at
 f2b679f6028ce1c38875233aecfcf5d3f8ebecec in source/3rdparty/fex-gen4,
 under MIT with its dependency notices in source/licenses/gen4/cpu.
 The e17fdf9 FEX pin above applies to the retained legacy/facade paths.
+
+Selected performance schema and validation tests, adapted 2026-11-11:
+  Copyright 2026 Lumen Emu performance fork, GPL-2.0-only.
+  Source: https://github.com/Ziran123lst/lumen-emu, revision
+  63cae3e8e5281980bd15f98a111182db664f6b73 (perf/settings-framework).
+  Lumen adapts the descriptor, validation and test work to its existing
+  PS5 direct startup, preserving approved defaults and explicit rollback
+  selectors. The fork's presets, WebView shell, CI workflow and configurable
+  cache interval are not imported. See LICENSES.md and the adapted files.
 
 PS4 text dialog adapter, 2026-10-03:
   source/emulator/src/Libs/LibSceImeDialog.cpp adapts the host editor and

@@ -30,6 +30,11 @@ struct RenderState {
 	uint32_t                                                   height                = 0;
 	uint32_t                                                   num_layers            = 1;
 	uint32_t                                                   num_color_attachments = 0;
+	// A reduced color pass resolves back to the original guest image before
+	// subsequent accesses through texture, buffer or readback aliases.
+	vk::Image                                                  guest_color {};
+	vk::Image                                                  reduced_color {};
+	vk::Extent2D                                               guest_extent {};
 
 	bool operator==(const RenderState&) const = default;
 };

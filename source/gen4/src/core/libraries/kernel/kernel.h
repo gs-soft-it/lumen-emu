@@ -21,6 +21,7 @@ s32 NativeToPosixErrno(s32 const e);
 #endif
 s32* PS4_SYSV_ABI __Error();
 const char* PS4_SYSV_ABI sceKernelGetFsSandboxRandomWord();
+void InitializeSanitizerReplacements();
 
 extern Core::EntryParams entry_params;
 

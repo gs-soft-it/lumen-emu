@@ -4,3 +4,5 @@ macos/fexcore-runtime/patches/*.patch whitespace=-blank-at-eol
 source/cpu/qemu/patches/*.patch whitespace=-blank-at-eol
 # Imported patches prefix tab-indented context with a required space.
 source/gen4/gen5/updates/*/*.patch whitespace=-blank-at-eol,-space-before-tab
+# SPIRV-Cross patches can end with a required empty context line.
+source/3rdparty/spirv_cross_*.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof

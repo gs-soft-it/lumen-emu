@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdio>
+#include <type_traits>
 
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
@@ -9,13 +10,18 @@
 #include "shader_recompiler/info.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/mobile_render_target.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderBinaryVersion = 2u;
-static constexpr u32 ShaderMetaVersion = 6u;
+// Old buffer ownership could compile stale code while retaining its metadata
+// hash. Resource specialization alone cannot reject those persisted modules.
+static constexpr u32 ShaderBinaryVersion = 11u;
+static constexpr u32 ShaderMetaVersion = 14u;
+static constexpr u32 ReducedColorPassVersion = 13u;
+static constexpr u32 OldestShaderMetaVersion = 12u;
 static constexpr u32 PipelineKeyVersion = 3u;
 } // namespace Serialization
 
@@ -78,18 +84,20 @@ void RegisterShaderMeta(const Shader::Info& info,
 
     spec.Serialize(ar);
     info.Serialize(ar);
+    meta.Write(static_cast<u8>(info.supports_reduced_color_pass));
 
     Storage::DataBase::Instance().Save(Storage::BlobType::ShaderMeta,
                                        fmt::format("{:#018x}", perm_hash), ar.TakeOff());
 }
 
-void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx) {
+void RegisterShaderBinary(std::vector<u32>&& spv, const VideoCore::ShaderProgramKey& key,
+                           size_t perm_idx) {
     if (!Storage::DataBase::Instance().IsOpened()) {
         return;
     }
 
     Storage::DataBase::Instance().Save(Storage::BlobType::ShaderBinary,
-                                       fmt::format("{:#018x}_{}", pgm_hash, perm_idx),
+                                       key.BinaryName(perm_idx),
                                        std::move(spv));
 }
 
@@ -100,7 +108,8 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
 
     u32 meta_version{};
     meta.Read(meta_version);
-    if (meta_version != Serialization::ShaderMetaVersion) {
+    if (meta_version < Serialization::OldestShaderMetaVersion ||
+        meta_version > Serialization::ShaderMetaVersion) {
         return false;
     }
 
@@ -115,7 +124,23 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     meta.Read(perm_idx);
 
     spec.Deserialize(ar);
-    info.Deserialize(ar);
+    const bool has_sampler_usage = meta_version >= Serialization::ShaderMetaVersion;
+    if (!info.Deserialize(ar, has_sampler_usage)) return false;
+    // Old sample modules declare every sampler. Their image-only stages can
+    // also contain GET_LOD with its SSAMP missing from the resource list.
+    if (!has_sampler_usage && (!info.samplers.empty() || !info.images.empty())) return false;
+    // Old fragment metadata lacks raster-grid eligibility. Recompile it on
+    // demand in 720p mode; other stages and the standard mode can still reuse it.
+    if (meta_version < Serialization::ReducedColorPassVersion &&
+        info.l_stage == Shader::LogicalStage::Fragment && UseMobile720p()) {
+        return false;
+    }
+    u8 reduced = 0;
+    if (meta_version >= Serialization::ReducedColorPassVersion) {
+        if (ar.IsEoS()) return false;
+        meta.Read(reduced);
+    }
+    info.supports_reduced_color_pass = reduced == 1;
 
     fetch_shader_data = spec.fetch_shader_data;
     return true;
@@ -267,9 +292,11 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
         return false;
     }
 
+    const VideoCore::ShaderProgramKey program_key{
+        program->info.pgm_hash, program->info.stage, program->info.l_stage};
     std::vector<u32> spv{};
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderBinary,
-                                       fmt::format("{:#018x}_{}", program->info.pgm_hash, perm_idx),
+                                       program_key.BinaryName(perm_idx),
                                        spv);
     if (spv.empty()) {
         return false;
@@ -280,25 +307,36 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     vk::ShaderModule module{};
 
-    auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
+    auto [it_pgm, new_program] = program_cache.try_emplace(program_key);
+    std::unique_ptr<Shader::Info> owned_info;
     if (new_program) {
         module = CompileSPV(spv, instance.GetDevice());
         it_pgm.value() = std::move(program);
     } else {
-        const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
+        const auto it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
         if (it != it_pgm.value()->modules.end()) {
             // If the permutation is already preloaded, make sure it has the same permutation index
             const auto idx = std::distance(it_pgm.value()->modules.begin(), it);
             ASSERT_MSG(perm_idx == idx, "Permutation {} is already inserted at {}! ({}_{:x})",
                        perm_idx, idx, program->info.stage, program->info.pgm_hash);
-            module = it->module;
-        } else {
-            module = CompileSPV(spv, instance.GetDevice());
+            // Existing pipelines can retain this exact Info pointer. Duplicate
+            // loads must not replace it with the newly deserialized object.
+            infos[stage] = &it_pgm.value()->GetInfo(*it);
+            modules[stage] = it->module;
+            runtime_infos[stage] = it->spec.runtime_info;
+            fetch_shader = it->spec.fetch_shader_data;
+            return true;
         }
+        module = CompileSPV(spv, instance.GetDevice());
+        owned_info = std::make_unique<Shader::Info>(std::move(program->info));
     }
-    it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
+    auto& info = owned_info ? *owned_info : it_pgm.value()->info;
+    info.active_fragment_input_mask = spec.fragment_input_mask;
+    info.active_vertex_input_mask = spec.vertex_input_mask;
+    runtime_infos[stage] = spec.runtime_info;
+    it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx, std::move(owned_info));
 
-    infos[stage] = &it_pgm.value()->info;
+    infos[stage] = &info;
     modules[stage] = module;
 
     return true;
@@ -387,24 +425,82 @@ void PipelineCache::Sync() {
 
 namespace Shader {
 
+static_assert(std::is_trivially_copyable_v<BufferResource>);
+static_assert(std::is_trivially_copyable_v<ImageResource>);
+static_assert(std::is_trivially_copyable_v<SamplerResource>);
+static_assert(std::is_trivially_copyable_v<FMaskResource>);
+
 void Info::Serialize(Serialization::Archive& ar) const {
     Serialization::Writer info{ar};
 
-    info.Write(this, sizeof(InfoPersistent));
+    // Persist values, never small_vector allocator/inline-buffer pointers.
+    info.Write(buffers);
+    info.Write(images);
+    info.Write(samplers);
+    info.Write(fmasks);
+    info.Write(ud_mask);
+    info.Write(fetch_shader_sgpr_base);
+    info.Write(pgm_hash);
+    info.Write(tess_consts_dword_offset);
+    info.Write(tess_consts_ptr_base);
+    info.Write(stage);
+    info.Write(l_stage);
+    info.Write(mrt_mask);
+    info.Write(has_fetch_shader);
+    info.Write(has_bitwise_xor);
+    info.Write(uses_dma);
     info.Write(flattened_ud_buf);
     info.Write(flattened_ud_ignored_source_indices);
     srt_info.Serialize(ar);
+    for (size_t slot = 0; slot < samplers.size(); ++slot) {
+        // The database stores the original binary even when an external patch is active.
+        info.Write(static_cast<u8>(sampler_usage.empty() || sampler_usage[slot]));
+    }
 }
 
-bool Info::Deserialize(Serialization::Archive& ar) {
+bool Info::Deserialize(Serialization::Archive& ar, bool has_sampler_usage) {
+    guest_source_reader = {};
+    prepared_source_pages.clear();
     Serialization::Reader info{ar};
 
-    info.Read(this, sizeof(Shader::InfoPersistent));
+    // Reader appends container elements, so a reused receiver needs fresh
+    // logical lists while retaining its own valid storage and allocator.
+    buffers.clear();
+    images.clear();
+    samplers.clear();
+    external_sampler_usage = false;
+    sampler_usage.clear();
+    fmasks.clear();
+    flattened_ud_buf.clear();
+    flattened_ud_ignored_source_indices.clear();
+    info.Read(buffers);
+    info.Read(images);
+    info.Read(samplers);
+    info.Read(fmasks);
+    info.Read(ud_mask);
+    info.Read(fetch_shader_sgpr_base);
+    info.Read(pgm_hash);
+    info.Read(tess_consts_dword_offset);
+    info.Read(tess_consts_ptr_base);
+    info.Read(stage);
+    info.Read(l_stage);
+    info.Read(mrt_mask);
+    info.Read(has_fetch_shader);
+    info.Read(has_bitwise_xor);
+    info.Read(uses_dma);
     info.Read(flattened_ud_buf);
     info.Read(flattened_ud_ignored_source_indices);
 
     if (!srt_info.Deserialize(ar)) {
         return false;
+    }
+    if (has_sampler_usage) {
+        sampler_usage.resize(samplers.size());
+        for (u8& used : sampler_usage) {
+            if (ar.IsEoS()) return false;
+            info.Read(used);
+            if (used > 1) return false;
+        }
     }
     return std::ranges::all_of(flattened_ud_ignored_source_indices, [&](u16 index) {
         return index < srt_info.flattened_bufsize_dw;
@@ -462,6 +558,8 @@ void StageSpecialization::Serialize(Serialization::Archive& ar) const {
 
     spec.Write(start);
     spec.Write(runtime_info);
+    spec.Write(fragment_input_mask);
+    spec.Write(vertex_input_mask);
 
     spec.Write(bitset.to_string());
 
@@ -484,6 +582,8 @@ bool StageSpecialization::Deserialize(Serialization::Archive& ar) {
 
     spec.Read(start);
     spec.Read(runtime_info);
+    spec.Read(fragment_input_mask);
+    spec.Read(vertex_input_mask);
 
     std::string bits{};
     spec.Read(bits);

@@ -41,7 +41,9 @@
 #include <fmt/format.h>
 #include <limits>
 #include <span>
-#if defined(LUMEN_PS5_IOS_SPIRV_READER)
+#if defined(LUMEN_ANDROID_SPIRV_PROGRAMS)
+#include "graphics/shader/spirvBinary/androidTools.h"
+#elif defined(LUMEN_PS5_IOS_SPIRV_READER)
 #include "graphics/shader/spirvBinary/reader.h"
 #else
 #include <spirv-tools/libspirv.hpp>
@@ -367,7 +369,9 @@ bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,
 	if (!force_validate && !Config::ShaderValidationEnabled()) {
 		return true;
 	}
-#if defined(LUMEN_PS5_IOS_SPIRV_READER)
+#if defined(LUMEN_ANDROID_SPIRV_PROGRAMS)
+	return SpirvBinary::ValidateAndroidShader(spirv, maintenance8_enabled, label, shader_hash);
+#elif defined(LUMEN_PS5_IOS_SPIRV_READER)
 	(void)maintenance8_enabled;
 	const auto issue = SpirvBinary::Inspect(spirv);
 	if (!issue.message) {
@@ -428,6 +432,7 @@ std::size_t PipelineCache::GraphicsPipelineKeyHash::operator()(const GraphicsPip
 	for (uint32_t i = 0; i < key.vertex_input.attribute_count; i++) {
 		PipelineKeyHash::Mix(hash, key.vertex_input.attributes[i].offset);
 		PipelineKeyHash::Mix(hash, key.vertex_input.attributes[i].binding);
+		PipelineKeyHash::Mix(hash, key.vertex_input.attributes[i].format);
 	}
 	PipelineKeyHash::Mix(hash, XXH3_64bits(&key.static_params, sizeof(key.static_params)));
 	return hash;
@@ -691,6 +696,9 @@ struct PipelineCache::ProgramCache {
 		    .read_specialization_memory = ReadShaderGuestMemory,
 		    .null_descriptor_fallback = graphics.null_descriptor_fallback_enabled,
 		    .explicit_image_bounds = !graphics.robust_image_access_enabled,
+#if defined(LUMEN_PS5_NATIVE_METAL)
+		    .shader_image_view_min_lod = !graphics.image_view_min_lod_enabled,
+#endif
 		};
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			runtime.workgroup_counts = input_info.workgroup_counts;
@@ -767,6 +775,7 @@ struct PipelineCache::ProgramCache {
 				if (entry == programs.end()) ShaderRecompiler::RefreshShaderSource(*current, runtime);
 				translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
 				translated.program.source_reads = current->reads;
+				translated.program.info.reads_queue_id |= current->call_targets.info.reads_queue_id;
 			} else {
 				translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
 			}
@@ -795,19 +804,16 @@ struct PipelineCache::ProgramCache {
 		input_info.stage = {.program = &permutation.program, .resources = &entry->second.resources};
 		permutation.program.bindings.AdvancePushData(push_data_cursor);
 
-		std::array<size_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> counts {};
-		for (const auto& [key, source]: programs) {
-			counts[static_cast<size_t>(key.stage)] += source.permutations.size();
-		}
+		++compiled_counts[static_cast<size_t>(entry->first.stage)];
 		// Guest geometry shaders are compiled through the host mesh stage.
 		std::printf("Shaders: VS %zu | PS %zu | CS %zu | GS %zu | LS %zu | HS %zu | TES %zu\n",
-		            counts[static_cast<size_t>(ShaderType::Vertex)],
-		            counts[static_cast<size_t>(ShaderType::Pixel)],
-		            counts[static_cast<size_t>(ShaderType::Compute)],
-		            counts[static_cast<size_t>(ShaderType::Mesh)],
-		            counts[static_cast<size_t>(ShaderType::Local)],
-		            counts[static_cast<size_t>(ShaderType::TessellationControl)],
-		            counts[static_cast<size_t>(ShaderType::TessellationEvaluation)]);
+		            compiled_counts[static_cast<size_t>(ShaderType::Vertex)],
+		            compiled_counts[static_cast<size_t>(ShaderType::Pixel)],
+		            compiled_counts[static_cast<size_t>(ShaderType::Compute)],
+		            compiled_counts[static_cast<size_t>(ShaderType::Mesh)],
+		            compiled_counts[static_cast<size_t>(ShaderType::Local)],
+		            compiled_counts[static_cast<size_t>(ShaderType::TessellationControl)],
+		            compiled_counts[static_cast<size_t>(ShaderType::TessellationEvaluation)]);
 		return permutation.handle;
 	}
 
@@ -823,6 +829,7 @@ struct PipelineCache::ProgramCache {
 		}
 	}
 
+	std::array<size_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> compiled_counts {};
 	std::unordered_map<ProgramKey, SourceEntry, ProgramKeyHash> programs;
 	ProgramKey                                                  lookup_key;
 	GraphicContext&                                             graphics;
@@ -1107,7 +1114,7 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
     const HW::ShaderRegisters& sh, const HW::Context& context, const HW::UserConfig& user_config,
     std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping, bool pixel_active,
     std::array<ShaderVertexInputInfo, 3>& vertex_info, ShaderPixelInputInfo& pixel_info,
-    std::span<const Prospero::TextureNumericClass> target_numeric_class) {
+    std::span<const Prospero::TextureNumericClass> target_numeric_class, uint32_t rasterization_samples) {
 	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
 	std::array<ShaderParams, 3> vertex_params;
 	if (tess_active) {
@@ -1128,8 +1135,21 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 		                         .buffer_format != Prospero::BufferFormat::k32UInt);
 	}
 	if (mesh_active) {
-		EXIT_NOT_IMPLEMENTED(!m_graphics.mesh_shader_enabled);
 		auto& mesh              = vertex_info[0].mesh;
+		if (!m_graphics.mesh_shader_enabled) {
+			const auto& shader = vertex_params[0];
+			DumpShaderOriginal("ms", shader.hash, shader.code);
+			if (!shader.back_code.empty()) {
+				DumpShaderOriginal("ms_back", shader.hash, shader.back_code);
+			}
+			EXIT("mesh shader unavailable: hash=%016" PRIx64 " front=%zu back=%zu input=%u "
+			     "fast_launch=%u wave=%u threads=%u input_vertices=%u input_primitives=%u "
+			     "max_vertices=%u max_primitives=%u lds_bytes=%u\n",
+			     shader.hash, shader.code.size_bytes(), shader.back_code.size_bytes(),
+			     mesh.input_primitive, static_cast<uint32_t>(mesh.fast_launch), mesh.wave_size,
+			     mesh.threads_num[0], mesh.vertices_per_group, mesh.primitives_per_group,
+			     mesh.max_vertices, mesh.max_primitives, mesh.lds_size_dwords * 4u);
+		}
 		const auto& limits      = m_graphics.mesh_shader_properties;
 		mesh.barycentric_limits = {
 		    std::min(limits.maxMeshSharedMemorySize, limits.maxMeshPayloadAndSharedMemorySize),
@@ -1159,6 +1179,7 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	ShaderParams pixel_params;
 	if (pixel_active) {
 		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
+		pixel_info.rasterization_samples = rasterization_samples;
 		EXIT_IF(!target_numeric_class.empty() && target_numeric_class.size() != 8);
 		if (!target_numeric_class.empty()) {
 			for (uint32_t index = 0; index < 8; ++index) {
@@ -1283,7 +1304,10 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	input_info.lds_storage = input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
 	uint32_t          push_data_cursor = 0;
-	return m_program_cache->Get(params, input_info, push_data_cursor);
+	const auto module = m_program_cache->Get(params, input_info, push_data_cursor);
+	// A graphics queue module can also serve async compute unless it consumed HW_ID2.
+	EXIT_NOT_IMPLEMENTED(module && input_info.async_compute && input_info.stage.program->info.reads_queue_id);
+	return module;
 }
 
 bool PipelineStaticParameters::operator==(const PipelineStaticParameters& other) const noexcept {
@@ -1425,6 +1449,12 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 	EXIT_IF(attachment_samples == 0 ||
 	        vulkan_sample_count(attachment_samples) == vk::SampleCountFlagBits {});
 
+	if (ps_active && ps_input_info->rasterization_samples != 0 &&
+	    ps_input_info->rasterization_samples != attachment_samples) {
+		EXIT("fragment rasterization sample specialization disagrees with attachments: %u and %u\n",
+		     ps_input_info->rasterization_samples, attachment_samples);
+	}
+
 	if (ps_active && depth.depth_test_enable && ps_input_info->ps_execute_on_noop) {
 		static std::atomic<uint32_t> log_count {0};
 		if (log_count.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -1444,12 +1474,9 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 		EXIT("Pipeline: sample-rate shading is required but unsupported by the host\n");
 	}
 	const bool rect_list = Prospero::IsRectList(command.GetUserConfig().GetPrimType());
-	static_params.cull_back  = !rect_list && mc.cull_back;
-	static_params.cull_front = !rect_list && mc.cull_front;
-	static_params.face       = mc.face;
 	static_params.provoking_vtx_last = mc.provoking_vtx_last;
 	static_params.polygon_mode =
-	    ResolvePolygonMode(mc, static_params.cull_front, static_params.cull_back);
+	    ResolvePolygonMode(mc, !rect_list && mc.cull_front, !rect_list && mc.cull_back);
 	if (static_params.polygon_mode != vk::PolygonMode::eFill && !m_graphics.fill_mode_non_solid_enabled) {
 		EXIT("Pipeline: non-solid polygon mode is required but unsupported by the host\n");
 	}
@@ -1477,6 +1504,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 			const auto binding = vs_input_info.resources_dst[attribute].buffer_index;
 			EXIT_IF(binding < 0 || binding >= vs_input_info.buffers_num);
 			key.vertex_input.attributes[attribute] = {
+			    .format = vs_input_info.resources[attribute].RawFormat(),
 			    .offset = static_cast<uint32_t>(vs_input_info.resources[attribute].Base48() -
 			                                    vs_input_info.buffers[binding].addr),
 			    .binding = static_cast<uint8_t>(binding),
@@ -1497,11 +1525,12 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 		if (capture_id < CaptureLimit) {
 			std::string text = fmt::format(
 			    "PipelineCaptureV1 id={} vs_id={} vs_hash=0x{:016x} ps_id={} ps_hash=0x{:016x} "
-			    "topology={} samples={} colors={} target_mask=0x{:08x}\n",
+			    "topology={} samples={} colors={} target_mask=0x{:08x} "
+			    "restart={} provoking_last={}\n",
 			    capture_id, vs_id, vs_input_info.stage.program->shader_hash, ps_id,
 			    ps_active ? ps_input_info->stage.program->shader_hash : 0u,
 			    static_cast<uint32_t>(topology), attachment_samples, color_count,
-			    ctx.GetRenderTargetMask());
+			    ctx.GetRenderTargetMask(), primitive_restart_enable, static_params.provoking_vtx_last);
 			for (const auto& color: colors) {
 				const auto slot = color.target_slot;
 				const auto& rt = ctx.GetRenderTarget(slot);

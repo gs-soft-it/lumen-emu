@@ -147,7 +147,7 @@ public:
 	[[nodiscard]] uint64_t AccountedSize() const noexcept {
 		return backing.image == nullptr ? 0 : Common::AlignUp(info.data.size, 1024);
 	}
-	[[nodiscard]] uint64_t HashGuestEdges() const;
+	[[nodiscard]] uint64_t HashGuestEdges(uint64_t host_page_size) const;
 
 	ImageInfo        info;
 	VulkanImage      backing;
@@ -155,10 +155,10 @@ public:
 	ImageUsage       usage;
 	ImageBinding     binding;
 	bool             registered     = false;
-	mutable uint32_t query_epoch    = 0;
 	uint64_t         track_addr     = 0;
 	uint64_t         track_addr_end = 0;
 	ImageId          depth_id {};
+	std::vector<ImageId> stencil_ids;
 	// The current stencil plane's mapping into the depth image, also retained by its association.
 	ImageSubresourceRange stencil_subresources;
 	uint64_t         tick_accessed_last = 0;

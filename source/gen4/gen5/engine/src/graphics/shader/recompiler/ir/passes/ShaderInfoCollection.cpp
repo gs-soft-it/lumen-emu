@@ -141,7 +141,7 @@ void CollectComputeInputs(const ShaderComputeInputInfo* compute, ShaderInfo& inf
 	}
 }
 
-void AddBuiltinInput(ShaderInfo& info, StageInputKind kind) {
+void AddBuiltinInput(ShaderInfo& info, StageInputKind kind, bool single_sample) {
 	switch (kind) {
 		case StageInputKind::VertexIndex:
 			AddInput(info, kind, 0, 1, "gl_VertexIndex");
@@ -160,10 +160,13 @@ void AddBuiltinInput(ShaderInfo& info, StageInputKind kind) {
 		case StageInputKind::FrontFacing:
 			AddInput(info, kind, 0, 1, "gl_FrontFacing");
 			break;
+		case StageInputKind::HelperInvocation: AddInput(info, kind, 0, 1, "gl_HelperInvocation"); break;
 		case StageInputKind::Layer: AddInput(info, kind, 0, 1, "gl_Layer"); break;
 		case StageInputKind::SampleId: AddInput(info, kind, 0, 1, "gl_SampleID"); break;
 		case StageInputKind::BaryCoordSmoothSample:
-			AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
+			if (!single_sample) {
+				AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
+			}
 			[[fallthrough]];
 		case StageInputKind::BaryCoordSmooth:
 		case StageInputKind::BaryCoordSmoothCentroid:
@@ -332,11 +335,13 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 				return Fail("writable FLAT/GLOBAL addresses require GPU ownership tracking");
 			} else {
 				info.coherent_buffers |= memory.coherent;
+				info.uses_dma |= !memory.planning_only;
 			}
 		}
 		if (buffer_access != BufferAccess::None) {
-			if (kind == ResourceKind::IndirectBuffer && op != ValueOpcode::ReadConstBuffer) {
-				info.subgroup_local_invocation_id = true;
+			if (kind == ResourceKind::IndirectBuffer) {
+				info.uses_dma = true;
+				info.subgroup_local_invocation_id |= op != ValueOpcode::ReadConstBuffer;
 			}
 			if (kind == ResourceKind::Buffer) {
 				info.coherent_buffers |= memory.coherent;
@@ -432,6 +437,7 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 			switch (kind) {
 				case StageInputKind::PackedAncillary:
 					return Fail("packed pixel ancillary input has an unsupported live use");
+				case StageInputKind::HelperInvocation:
 				case StageInputKind::Layer:
 				case StageInputKind::SampleId:
 					if (program.stage != ShaderType::Pixel || component != 0u) {
@@ -509,7 +515,7 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 		case ValueOpcode::ReadConst: info.uses_flattened_srt = true; break;
 		case ValueOpcode::BitwiseXor32: info.has_bitwise_xor = true; break;
 		case ValueOpcode::StoreCompletion: info.subgroup_barrier = true; break;
-		case ValueOpcode::BvhIntersect: info.bvh = true; break;
+		case ValueOpcode::BvhIntersect: info.bvh = info.uses_dma = true; break;
 		case ValueOpcode::ConditionRef:
 			info.subgroup_vote |=
 			    inst.Flags<CFG::BranchCondition>() != CFG::BranchCondition::ScalarInstruction;
@@ -572,7 +578,7 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	info.user_data_registers.clear();
 	for (auto& buffer: info.buffers) buffer.live = false;
 	info.has_bitwise_xor = info.uses_lds = info.uses_gds = info.uses_flattened_srt =
-	    info.uses_dispatch_threads = info.uses_swizzle = false;
+	    info.uses_dispatch_threads = info.uses_swizzle = info.uses_dma = false;
 	info.bvh = info.subgroup_ballot = info.subgroup_vote = info.subgroup_barrier =
 	    info.subgroup_shuffle = info.subgroup_arithmetic =
 	    info.subgroup_local_invocation_id = info.compute_derivatives = info.image_gather_extended =
@@ -592,6 +598,8 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	};
 	info.uses_flattened_srt |= std::ranges::any_of(info.buffers, uses_mapping) ||
 	                           std::ranges::any_of(info.images, uses_mapping);
+	const bool single_sample = program.stage == ShaderType::Pixel &&
+	                           input_info.pixel->rasterization_samples == 1;
 	switch (program.stage) {
 		case ShaderType::Vertex:
 		case ShaderType::Local: CollectVertexInputs(input_info.vertex, info, inputs.components); break;
@@ -606,7 +614,7 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 				    })) {
 					return Fail("explicit MRT7 export overlaps automatic object/primitive ID");
 				}
-				AddBuiltinInput(info, StageInputKind::PrimitiveId);
+				AddBuiltinInput(info, StageInputKind::PrimitiveId, single_sample);
 				AddOutput(info, StageOutputKind::ObjectPrimitiveId, 0, 7, "out_object_primitive_id");
 			}
 			break;
@@ -614,7 +622,7 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 		default: return Fail("unsupported shader stage for info collection");
 	}
 	for (uint32_t i = 0; i < inputs.builtin_count; i++) {
-		AddBuiltinInput(info, inputs.builtins[i]);
+		AddBuiltinInput(info, inputs.builtins[i], single_sample);
 	}
 	program.shader_info_complete = true;
 }

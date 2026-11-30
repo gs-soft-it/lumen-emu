@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include "video_core/amdgpu/regs_texture.h"
 #include "video_core/amdgpu/resource.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -13,10 +14,25 @@ class Instance;
 
 namespace VideoCore {
 
+using BorderColorWords = std::array<u32, 4>;
+
+struct SamplerKey {
+    u64 raw0;
+    u64 raw1;
+    BorderColorWords border;
+
+    bool operator==(const SamplerKey&) const = default;
+};
+
+struct SamplerKeyHash {
+    size_t operator()(const SamplerKey& key) const noexcept;
+};
+
 class Sampler {
 public:
     explicit Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sampler,
-                     const AmdGpu::BorderColorBuffer border_color_base, bool is_compare);
+                     vk::BorderColor border_color, const BorderColorWords& border,
+                     bool is_compare, vk::SamplerMipmapMode mip_mode);
     ~Sampler();
 
     Sampler(const Sampler&) = delete;

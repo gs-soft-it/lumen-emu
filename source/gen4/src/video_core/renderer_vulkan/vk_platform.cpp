@@ -22,12 +22,17 @@
 #include "core/emulator_settings.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/vk_startup_error.h"
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
 #ifdef __ANDROID__
+#include <SDL3/SDL_system.h>
+#include <android/native_window_jni.h>
 #include "AndroidVulkanDriver.h"
+#include "common/scope_exit.h"
+#include "lumen/android_session_failure.h"
 #endif
 
 #if defined(LUMEN_GEN4_NATIVE_METAL)
@@ -36,6 +41,26 @@ extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInst
 #endif
 
 namespace Vulkan {
+
+void RequireVulkanVersion(std::string_view source, u32 version) {
+    if (version < TargetVulkanApiVersion) {
+        throw StartupError(fmt::format(
+            "{} reports Vulkan {}.{}. The PS4 renderer requires Vulkan {}.{}.",
+            source, VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version),
+            VK_VERSION_MAJOR(TargetVulkanApiVersion), VK_VERSION_MINOR(TargetVulkanApiVersion)));
+    }
+}
+
+void CheckVulkanStartupResult(vk::Result result, std::string_view operation) {
+    if (result == vk::Result::eSuccess) return;
+    if (result == vk::Result::eErrorOutOfHostMemory || result == vk::Result::eErrorOutOfDeviceMemory) {
+        throw StartupError(fmt::format(
+            "The Vulkan driver ran out of {} memory while trying to {} ({}).",
+            result == vk::Result::eErrorOutOfHostMemory ? "system" : "graphics",
+            operation, vk::to_string(result)));
+    }
+    throw StartupError(fmt::format("Vulkan could not {} ({}).", operation, vk::to_string(result)));
+}
 
 bool DebugObjectNamesEnabled() {
     // Debug names have no rendering semantics. Keep them within the explicit
@@ -80,19 +105,58 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL DebugUtilsCallback(
     return VK_FALSE;
 }
 
+#ifdef __ANDROID__
+void CheckAndroidPresentation(vk::Result result, const char* operation) {
+    if (result != vk::Result::eSuccess) {
+        const auto message = fmt::format("{} ({}).", operation, vk::to_string(result));
+        Lumen::Gen4::FailAndroidSession(message.c_str(), true);
+    }
+}
+
+vk::Result CreateAndroidWindowSurface(vk::Instance instance, vk::SurfaceKHR& surface) {
+    // SDL's window property is a borrowed pointer and can outlive surfaceDestroyed().
+    // Take an owned reference to the current Java Surface across the Vulkan call.
+    auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    if (!env) return vk::Result::eErrorInitializationFailed;
+    if (env->PushLocalFrame(4) < 0) {
+        env->ExceptionClear();
+        return vk::Result::eErrorOutOfHostMemory;
+    }
+    SCOPE_EXIT {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->PopLocalFrame(nullptr);
+    };
+    auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!activity) return vk::Result::eNotReady;
+    const auto cls = env->GetObjectClass(activity);
+    if (!cls) return vk::Result::eErrorInitializationFailed;
+    const auto get_surface = env->GetStaticMethodID(cls, "getNativeSurface", "()Landroid/view/Surface;");
+    if (!get_surface) return vk::Result::eErrorInitializationFailed;
+    const auto java_surface = env->CallStaticObjectMethod(cls, get_surface);
+    if (env->ExceptionCheck() || !java_surface) return vk::Result::eNotReady;
+    const auto surface_cls = env->GetObjectClass(java_surface);
+    if (!surface_cls) return vk::Result::eErrorInitializationFailed;
+    const auto is_valid = env->GetMethodID(surface_cls, "isValid", "()Z");
+    if (!is_valid) return vk::Result::eErrorInitializationFailed;
+    if (!env->CallBooleanMethod(java_surface, is_valid) || env->ExceptionCheck()) {
+        return vk::Result::eNotReady;
+    }
+    ANativeWindow* window = ANativeWindow_fromSurface(env, java_surface);
+    if (!window) return vk::Result::eNotReady;
+    SCOPE_EXIT { ANativeWindow_release(window); };
+    const vk::AndroidSurfaceCreateInfoKHR create_info{.window = window};
+    return instance.createAndroidSurfaceKHR(&create_info, nullptr, &surface);
+}
+#endif
+
 vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::WindowSDL& emu_window) {
     const auto& window_info = emu_window.GetWindowInfo();
     vk::SurfaceKHR surface{};
 
 #if defined(VK_USE_PLATFORM_ANDROID_KHR)
     if (window_info.type == Frontend::WindowSystemType::Android) {
-        const vk::AndroidSurfaceCreateInfoKHR android_ci = {
-            .window = static_cast<ANativeWindow*>(window_info.render_surface),
-        };
-        const auto result = instance.createAndroidSurfaceKHR(&android_ci, nullptr, &surface);
-        if (result != vk::Result::eSuccess) {
-            UNREACHABLE_MSG("Failed to initialize Android surface: {}", vk::to_string(result));
-        }
+        const auto result = CreateAndroidWindowSurface(instance, surface);
+        CheckVulkanStartupResult(result, "create the Android window surface");
     }
 #elif defined(VK_USE_PLATFORM_WIN32_KHR)
     if (window_info.type == Frontend::WindowSystemType::Windows) {
@@ -189,11 +253,7 @@ static auto GetLayerExtensions(std::vector<const char*>&& extensions,
 std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window_type,
                                                bool enable_debug_utils) {
     const auto [properties_result, properties] = vk::enumerateInstanceExtensionProperties();
-    if (properties_result != vk::Result::eSuccess || properties.empty()) {
-        LOG_ERROR(Render_Vulkan, "Failed to query extension properties: {}",
-                  vk::to_string(properties_result));
-        return {};
-    }
+    CheckVulkanStartupResult(properties_result, "enumerate graphics driver extensions");
 
     // Add the windowing system specific extension
     std::vector<const char*> extensions;
@@ -231,27 +291,25 @@ std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window
         extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
     }
 
-    if (EmulatorSettings.IsHdrAllowed()) {
+    const auto supports_extension = [&](const char* name) {
+        return std::ranges::any_of(properties, [name](const auto& prop) {
+            return std::strcmp(name, prop.extensionName) == 0;
+        });
+    };
+    for (const char* required : extensions) {
+        if (!supports_extension(required)) {
+            throw StartupError(fmt::format(
+                "The graphics driver lacks the required Vulkan window extension {}.", required));
+        }
+    }
+
+    if (EmulatorSettings.IsHdrAllowed() && supports_extension(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) {
         extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     }
 
-    if (enable_debug_utils) {
+    if (enable_debug_utils && supports_extension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
         extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     }
-
-    // Sanitize extension list
-    std::erase_if(extensions, [&](const char* extension) -> bool {
-        const auto it =
-            std::find_if(properties.begin(), properties.end(), [extension](const auto& prop) {
-                return std::strcmp(extension, prop.extensionName) == 0;
-            });
-
-        if (it == properties.end()) {
-            LOG_INFO(Render_Vulkan, "Candidate instance extension {} is not available", extension);
-            return true;
-        }
-        return false;
-    });
 
     return extensions;
 }
@@ -290,7 +348,7 @@ std::vector<const char*> GetInstanceLayers(bool enable_validation, bool enable_c
 }
 
 vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool enable_validation,
-                                  bool enable_crash_diagnostic) {
+                                  bool enable_crash_diagnostic, u32* loader_version) {
     LOG_INFO(Render_Vulkan, "Creating vulkan instance");
 
 #if defined(__APPLE__) && !defined(LUMEN_GEN4_NATIVE_METAL)
@@ -314,7 +372,7 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
     const auto get_instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
         LumenAndroidVulkanLoadFunction(vulkan_library, "vkGetInstanceProcAddr"));
     if (get_instance_proc == nullptr) {
-        UNREACHABLE_MSG("The configured Android Vulkan driver has no vkGetInstanceProcAddr");
+        throw StartupError("The selected graphics driver could not load Vulkan.");
     }
     VULKAN_HPP_DEFAULT_DISPATCHER.init(get_instance_proc);
 #else
@@ -327,15 +385,19 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
         VULKAN_HPP_DEFAULT_DISPATCHER.vkEnumerateInstanceVersion
             ? vk::enumerateInstanceVersion()
             : vk::ResultValue(vk::Result::eSuccess, VK_API_VERSION_1_0);
-    ASSERT_MSG(available_version_result == vk::Result::eSuccess,
-               "Failed to query Vulkan API version: {}", vk::to_string(available_version_result));
-    if (available_version < TargetVulkanApiVersion) {
-        UNREACHABLE_MSG("The graphics core requires Vulkan {}.{}, but the selected adapter "
-                        "provides {}.{}. Its capabilities cannot be enabled by configuration.",
-                        VK_VERSION_MAJOR(TargetVulkanApiVersion),
-                        VK_VERSION_MINOR(TargetVulkanApiVersion),
-                        VK_VERSION_MAJOR(available_version), VK_VERSION_MINOR(available_version));
+    CheckVulkanStartupResult(available_version_result, "read the graphics driver version");
+    if (loader_version) *loader_version = available_version;
+#ifdef __ANDROID__
+    if (loader_version && available_version < TargetVulkanApiVersion && LumenAndroidVulkanIsSystemDriver()) {
+        // The dashboard can still offer a compatible driver for the selected GPU.
+        // Query its identity using only Vulkan 1.0, before rejecting this loader.
+        auto [result, instance] = vk::createInstanceUnique(vk::InstanceCreateInfo{});
+        CheckVulkanStartupResult(result, "identify the GPU attached to the system graphics driver");
+        VULKAN_HPP_DEFAULT_DISPATCHER.init(*instance);
+        return std::move(instance);
     }
+#endif
+    RequireVulkanVersion("The selected graphics driver", available_version);
 
     const auto layers = GetInstanceLayers(enable_validation, enable_crash_diagnostic);
     const auto extensions = GetLayerExtensions(GetInstanceExtensions(window_type, true), layers);
@@ -465,9 +527,13 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
         },
     };
 
+    if (std::ranges::none_of(extensions, [](std::string_view name) {
+            return name == VK_EXT_LAYER_SETTINGS_EXTENSION_NAME;
+        })) {
+        instance_ci_chain.unlink<vk::LayerSettingsCreateInfoEXT>();
+    }
     auto [instance_result, instance] = vk::createInstanceUnique(instance_ci_chain.get());
-    ASSERT_MSG(instance_result == vk::Result::eSuccess, "Failed to create instance: {}",
-               vk::to_string(instance_result));
+    CheckVulkanStartupResult(instance_result, "initialize the graphics driver");
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*instance);
 
@@ -475,6 +541,9 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
 }
 
 vk::UniqueDebugUtilsMessengerEXT CreateDebugCallback(vk::Instance instance) {
+    if (!VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDebugUtilsMessengerEXT) {
+        throw StartupError("The graphics driver cannot create the requested Vulkan debug callback.");
+    }
     const vk::DebugUtilsMessengerCreateInfoEXT msg_ci = {
         .messageSeverity = vk::DebugUtilsMessageSeverityFlagBitsEXT::eInfo |
                            vk::DebugUtilsMessageSeverityFlagBitsEXT::eError |
@@ -486,8 +555,7 @@ vk::UniqueDebugUtilsMessengerEXT CreateDebugCallback(vk::Instance instance) {
         .pfnUserCallback = DebugUtilsCallback,
     };
     auto [messenger_result, messenger] = instance.createDebugUtilsMessengerEXTUnique(msg_ci);
-    ASSERT_MSG(messenger_result == vk::Result::eSuccess, "Failed to create debug callback: {}",
-               vk::to_string(messenger_result));
+    CheckVulkanStartupResult(messenger_result, "create the Vulkan debug callback");
     return std::move(messenger);
 }
 

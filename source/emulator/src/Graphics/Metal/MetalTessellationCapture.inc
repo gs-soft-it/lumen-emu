@@ -15,7 +15,7 @@ struct MetalTessellationCaptureParams
 static_assert(sizeof(MetalTessellationCaptureParams) == 16);
 
 VkResult CreateMetalTessellationCapture(id<MTLDevice> device, const std::string& original,
-	const std::string& entry, const std::string& outputType, bool triangles,
+	const std::string& entry, const std::string& outputType, bool triangles, MTLLanguageVersion languageVersion,
 	MetalTessellationCapture* result)
 {
 	if (result == nullptr || entry.empty() || outputType.empty()) return VK_ERROR_INVALID_SHADER_NV;
@@ -166,7 +166,7 @@ VkResult CreateMetalTessellationCapture(id<MTLDevice> device, const std::string&
 	if (@available(macOS 13.0, iOS 16.0, *))
 	{
 		MTLCompileOptions* options = [MTLCompileOptions new];
-		options.languageVersion = MTLLanguageVersion3_0;
+		options.languageVersion = std::max(MTLLanguageVersion3_0, languageVersion);
 		if (@available(macOS 15.0, iOS 18.0, *)) options.mathMode = MTLMathModeSafe;
 		else
 		{

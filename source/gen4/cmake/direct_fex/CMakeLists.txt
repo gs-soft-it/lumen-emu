@@ -69,9 +69,10 @@ set(BUILD_SHARED_LIBS OFF)
 set(BUILD_TESTING OFF)
 set(BUILD_STEAM_SUPPORT OFF)
 set(ARCHITECTURE_arm64 1)
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
     # rpmalloc reserves a 256 MiB span plus alignment space per thread and
-    # page class. Use the shared system heap for FEX objects on iOS.
+    # page class. Use the shared system heap for FEX objects on bounded mobile
+    # address spaces; keep the translator's explicit VM and JIT allocators.
     set(ENABLE_FEX_ALLOCATOR OFF)
 else()
     set(ENABLE_FEX_ALLOCATOR ON)
@@ -118,6 +119,13 @@ add_subdirectory("${gen4_fex_source}/CodeEmitter" code-emitter EXCLUDE_FROM_ALL)
 list(APPEND CMAKE_MODULE_PATH "${gen4_fex_source}/Data/CMake")
 include(LinkerGC)
 add_subdirectory("${gen4_fex_source}/FEXCore" core EXCLUDE_FROM_ALL)
+if(ANDROID)
+    # Keep upstream untouched: its system-heap wrapper uses the legacy valloc
+    # spelling, absent from Bionic's public headers. Scope the POSIX equivalent
+    # to the one production allocator unit, preserving the public FEX ABI.
+    target_compile_options(JemallocLibs PRIVATE
+        "-include" "${CMAKE_CURRENT_LIST_DIR}/LumenAndroidFexAllocatorCompat.h")
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     target_sources(FEXCore_Base PRIVATE "${CMAKE_CURRENT_LIST_DIR}/LumenDarwinJitWrite.cpp")
     target_include_directories(FEXCore_Base PUBLIC "${CMAKE_CURRENT_LIST_DIR}")
@@ -151,6 +159,16 @@ target_include_directories(lumen_gen4_fex_environment_contract_test PRIVATE
 target_link_libraries(lumen_gen4_fex_environment_contract_test PRIVATE
     lumen_gen4_fex_config FEXCore_Base JemallocLibs ${CMAKE_DL_LIBS})
 add_test(NAME lumen_gen4_fex_environment_contract COMMAND lumen_gen4_fex_environment_contract_test)
+if(NOT ENABLE_FEX_ALLOCATOR)
+    add_executable(lumen_gen4_fex_allocator_contract_test EXCLUDE_FROM_ALL
+        "${CMAKE_CURRENT_LIST_DIR}/../../tests/fex_allocator_contract_test.cpp")
+    target_link_libraries(lumen_gen4_fex_allocator_contract_test PRIVATE
+        FEXCore_Base JemallocLibs ${CMAKE_DL_LIBS})
+    add_test(NAME lumen_gen4_fex_allocator_contract COMMAND lumen_gen4_fex_allocator_contract_test)
+    if(ANDROID)
+        target_link_libraries(lumen_gen4_fex_allocator_contract_test PRIVATE log)
+    endif()
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     add_executable(lumen_ios_fex_jit_callback_test EXCLUDE_FROM_ALL
         "${CMAKE_CURRENT_LIST_DIR}/../../tests/darwin_jit_callback_test.cpp")

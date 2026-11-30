@@ -41,7 +41,7 @@ struct WindowRenderBuffers {
 
 // Vulkan data
 struct VkData {
-    const InitInfo init_info;
+    InitInfo init_info;
     vk::DeviceSize buffer_memory_alignment = 256;
     vk::PipelineCreateFlags pipeline_create_flags{};
     vk::DescriptorPool descriptor_pool{};
@@ -1101,8 +1101,12 @@ static void CreatePipeline(vk::Device device, const vk::AllocationCallbacks* all
         .pDynamicStates = dynamic_states,
     };
 
+    const vk::PipelineRenderingCreateInfo rendering_info{
+        .colorAttachmentCount = 1,
+        .pColorAttachmentFormats = &v.surface_format,
+    };
     vk::GraphicsPipelineCreateInfo info{
-        .pNext = &v.pipeline_rendering_create_info,
+        .pNext = &rendering_info,
         .flags = bd->pipeline_create_flags,
         .stageCount = 2,
         .pStages = stage,
@@ -1307,11 +1311,9 @@ void Shutdown() {
 
 void OnSurfaceFormatChange(vk::Format surface_format) {
     VkData* bd = GetBackendData();
-    const InitInfo& v = bd->init_info;
-    auto& pl_format = const_cast<vk::Format&>(
-        bd->init_info.pipeline_rendering_create_info.pColorAttachmentFormats[0]);
-    if (pl_format != surface_format) {
-        pl_format = surface_format;
+    InitInfo& v = bd->init_info;
+    if (v.surface_format != surface_format) {
+        v.surface_format = surface_format;
         if (bd->pipeline) {
             v.device.destroyPipeline(bd->pipeline, v.allocator);
             bd->pipeline = VK_NULL_HANDLE;

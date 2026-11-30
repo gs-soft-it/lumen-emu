@@ -142,7 +142,14 @@ without changing or rebuilding it. APK/AAB assets retain these records under
 Legal/Vulkan/turnip-banners. Independent reproduction and the complete
 transitive binary licence closure have not been verified; these records do
 not qualify the combined application for distribution. No driver binary is
-stored in Git. The A8xx package is distinct from the A6xx/A7xx package.
+stored in Git.
+
+Android also packages the Banners Standard build for Adreno 6xx and 7xx from
+the same release and Mesa and recipe revisions. Its distinct archive, driver
+and metadata hashes and attribution are in android/gpu-drivers/turnip-banners-standard.
+The package uses upstream Mesa. Its notices and source lock are installed to
+Legal/Vulkan/turnip-banners-standard alongside the shared licences and recipe
+in Legal/Vulkan/turnip-banners.
 
 These notices do not resolve the GPL-2.0-only / Apache-2.0 issue in the PS5
 SPIRV-Tools linkage or the Gen4 FDK AAC licence compatibility issue.

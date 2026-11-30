@@ -11,10 +11,13 @@
 #include "shader_recompiler/backend/spirv/emit_spirv_rect_list.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+#include "shader_recompiler/geometry_passthrough.h"
+#include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/depth_attachment_sampling.h"
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line=%d: %s\n", __LINE__, #x); std::abort(); } } while (0)
 #define SUCCESS(x) CHECK((x) == VK_SUCCESS)
@@ -218,7 +221,72 @@ struct Gpu {
         VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; ci.codeSize = words.size() * 4; ci.pCode = words.data();
         VkShaderModule module{}; SUCCESS(vkCreateShaderModule(device, &ci, nullptr, &module)); return module;
     }
-    std::vector<uint8_t> Render(const std::vector<u32>& vs) {
+    void CheckAttachmentlessPasses(VkGraphicsPipelineCreateInfo ci, const VkRect2D& area) {
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        rp.subpassCount = 1;
+        rp.pSubpasses = &subpass;
+        VkRenderPass legacyPass{};
+        SUCCESS(vkCreateRenderPass(device, &rp, nullptr, &legacyPass));
+        VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fb.renderPass = legacyPass;
+        fb.width = area.extent.width;
+        fb.height = area.extent.height;
+        fb.layers = 1;
+        VkFramebuffer framebuffer{};
+        SUCCESS(vkCreateFramebuffer(device, &fb, nullptr, &framebuffer));
+
+        const VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        const VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        VkPipelineMultisampleStateCreateInfo samples{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ci.pColorBlendState = &blend;
+        ci.pDepthStencilState = nullptr;
+        ci.pMultisampleState = &samples;
+        ci.stageCount = 1; // Vertex stage only, no fragment outputs.
+        for (bool dynamic : {true, false}) {
+            ci.pNext = dynamic ? &rendering : nullptr;
+            ci.renderPass = dynamic ? VK_NULL_HANDLE : legacyPass;
+            for (auto count : {VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_4_BIT}) {
+                samples.rasterizationSamples = count;
+                VkPipeline pipeline{};
+                SUCCESS(vkCreateGraphicsPipelines(device, nullptr, 1, &ci, nullptr, &pipeline));
+                SUCCESS(vkResetCommandBuffer(command, 0));
+                const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                SUCCESS(vkBeginCommandBuffer(command, &begin));
+                if (dynamic) {
+                    VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                    info.renderArea = area;
+                    info.layerCount = 1;
+                    vkCmdBeginRendering(command, &info);
+                } else {
+                    VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                    info.renderPass = legacyPass;
+                    info.framebuffer = framebuffer;
+                    info.renderArea = area;
+                    vkCmdBeginRenderPass(command, &info, VK_SUBPASS_CONTENTS_INLINE);
+                }
+                vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                Shader::PushData push{};
+                vkCmdPushConstants(command, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+                vkCmdDraw(command, 3, 1, 0, 3);
+                if (dynamic) vkCmdEndRendering(command);
+                else vkCmdEndRenderPass(command);
+                SUCCESS(vkEndCommandBuffer(command));
+                VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                submit.commandBufferCount = 1;
+                submit.pCommandBuffers = &command;
+                SUCCESS(vkQueueSubmit(queue, 1, &submit, nullptr));
+                SUCCESS(vkQueueWaitIdle(queue));
+                vkDestroyPipeline(device, pipeline, nullptr);
+            }
+        }
+        vkDestroyFramebuffer(device, framebuffer, nullptr);
+        vkDestroyRenderPass(device, legacyPass, nullptr);
+        std::puts("Attachmentless dynamic and legacy passes at one and four raster samples PASS");
+    }
+
+    std::vector<uint8_t> Render(const std::vector<u32>& vs, bool checkAttachmentless = false) {
         const auto vert = Module(vs), frag = Module(FragmentShader());
         const VkPipelineShaderStageCreateInfo stages[] = {
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vert, "main"},
@@ -241,6 +309,7 @@ struct Gpu {
         ci.stageCount = 2; ci.pStages = stages; ci.pVertexInputState = &vertex; ci.pInputAssemblyState = &assembly;
         ci.pViewportState = &viewport; ci.pRasterizationState = &raster; ci.pMultisampleState = &samples;
         ci.pDepthStencilState = &ds; ci.pColorBlendState = &blend; ci.layout = layout;
+        if (checkAttachmentless) CheckAttachmentlessPasses(ci, sc);
         VkPipeline pipeline{}; SUCCESS(vkCreateGraphicsPipelines(device, nullptr, 1, &ci, nullptr, &pipeline));
         SUCCESS(vkResetCommandBuffer(command, 0)); VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         SUCCESS(vkBeginCommandBuffer(command, &begin));
@@ -315,12 +384,156 @@ void CheckReplayPolicy() {
     block.AppendNewInst(IR::Opcode::StoreBufferU32, {IR::Value{0u}, IR::Value{0u}, IR::Value{1u}});
     CHECK(SPV::RectListReplayUnsupportedReason(program) != nullptr);
 }
+void CheckGeometryRingOffsets() {
+    // A synthetic GS exports four position components and one varying for
+    // each vertex. The copy shader reads one dword per 3 vertices * 64 lanes.
+    constexpr u32 header = 0xbeeb03ff;
+    constexpr u32 end = 0xbf810000;
+    std::vector<u32> copy = {header, 0, 0x340e0082, 0xc0800120};
+    for (u32 component = 0; component < 5; ++component) {
+        copy.push_back(0xe0305000 | component * 192);
+        copy.push_back(0x80400007 | ((4 + component) << 8));
+    }
+    copy.insert(copy.end(), {0xf80000cf, 0x07060504, 0xf8000201, 0x00000008, end});
+    Shader::GeometryRuntimeInfo gs{};
+    gs.vs_copy = copy;
+    gs.in_vertex_data_size = 5;
+    gs.out_vertex_data_size = 5;
+    std::vector<u32> geometry = {header, 0, 0xc0c2010c, 0x34200082, 0x34220282, 0x34240682};
+    for (u32 component = 1; component < 5; ++component) {
+        geometry.push_back(0xb0000000 | ((15 + component) << 16) | (component * 256));
+    }
+    const size_t first_load = geometry.size();
+    for (u32 vertex = 0; vertex < 3; ++vertex) {
+        for (u32 component = 0; component < 5; ++component) {
+            const u32 scalar = component == 0 ? 128 : 15 + component;
+            geometry.push_back(0xe0305000);
+            geometry.push_back((scalar << 24) | 0x00410000 | ((32 + component) << 8) | (16 + vertex));
+            geometry.push_back(0xe0704000 | (12 * component + 4 * vertex));
+            geometry.push_back(0x02420000 | ((32 + component) << 8));
+        }
+        geometry.push_back(0xbf900022);
+    }
+    geometry.insert(geometry.end(), {0xbf900003, end});
+    CHECK(Shader::IsTriangleForwardingCode(geometry, gs));
+    // v2 is primitive ID. It cannot be resolved to a single incoming vertex.
+    geometry[first_load + 1] = (geometry[first_load + 1] & ~255u) | 2u;
+    CHECK(!Shader::IsTriangleForwardingCode(geometry, gs));
+    geometry[first_load + 1] = (geometry[first_load + 1] & ~255u) | 16u;
+    // A different scalar offset can point at dynamic memory.
+    geometry[first_load + 1] = (geometry[first_load + 1] & 0x00ffffff) | (50u << 24);
+    CHECK(!Shader::IsTriangleForwardingCode(geometry, gs));
+    const std::array<u32, 7> single_component = {header, 0, 0xe0305000, 0x80400107,
+                                                  0xf8000201, 1, end};
+    CHECK(Shader::ParseCopyShader(single_component).output_vertices == 0);
+}
+
+void CheckGeometryForwarding() {
+    namespace IR = Shader::IR;
+    using Attr = IR::Attribute;
+    Common::ObjectPool<IR::Inst> pool{128};
+    Shader::Info geometry_info{};
+    IR::Program geometry{geometry_info};
+    IR::Block block{pool};
+    geometry.blocks.push_back(&block);
+    IR::IREmitter ir{block};
+    IR::Inst* last_layer = nullptr;
+    for (u32 vertex = 0; vertex < 3; ++vertex) {
+        for (u32 comp = 0; comp < 4; ++comp) {
+            ir.SetAttribute(Attr::Position0, ir.GetAttribute(Attr::Param0, comp, vertex), comp);
+        }
+        ir.SetAttribute(Attr::Param0, ir.GetAttribute(Attr::Position0, 1, vertex));
+        auto layer = ir.GetAttribute(Attr::Param1, 0, vertex);
+        ir.SetAttribute(Attr::RenderTargetIndex, layer);
+        last_layer = layer.Inst();
+        ir.EmitVertex();
+    }
+    const auto copies = Shader::FindTrianglePassthrough(geometry);
+    CHECK(copies && copies->size() == 6);
+    // A permutation of the input vertices changes the triangle and cannot be fused.
+    last_layer->SetArg(2, IR::Value{1u});
+    CHECK(!Shader::FindTrianglePassthrough(geometry));
+    last_layer->SetArg(2, IR::Value{2u});
+    ir.EmitVertex();
+    CHECK(!Shader::FindTrianglePassthrough(geometry));
+
+    Shader::Info vertex_info{};
+    IR::Program vertex{vertex_info};
+    IR::Block es_block{pool};
+    vertex.blocks.push_back(&es_block);
+    IR::IREmitter es{es_block};
+    es.SetAttribute(Attr::Position0, es.Imm32(9.5f), 1);
+    for (u32 comp = 0; comp < 4; ++comp) {
+        es.SetAttribute(Attr::Param0, es.Imm32(float(comp + 1)), comp);
+    }
+    const float layer_bits = std::bit_cast<float>(31u);
+    es.SetAttribute(Attr::Param1, es.Imm32(layer_bits));
+    es.SetAttribute(Attr::Param2, es.Imm32(13.0f));
+    Shader::FuseTrianglePassthrough(vertex, *copies);
+    CHECK(vertex_info.stores.Get(Attr::RenderTargetIndex));
+    CHECK(!vertex_info.stores.GetAny(Attr::Param1));
+    CHECK(!vertex_info.stores.GetAny(Attr::Param2));
+    unsigned stores = 0;
+    for (const auto& op : es_block.Instructions()) {
+        if (op.GetOpcode() != IR::Opcode::SetAttribute) {
+            continue;
+        }
+        ++stores;
+        const auto output = op.Arg(0).Attribute();
+        const float value = op.Arg(1).F32();
+        if (output == Attr::Position0) {
+            CHECK(value == float(op.Arg(2).U32() + 1));
+        } else if (output == Attr::Param0) {
+            CHECK(value == 9.5f);
+        } else {
+            CHECK(output == Attr::RenderTargetIndex && std::bit_cast<u32>(value) == 31);
+        }
+    }
+    CHECK(stores == 6);
+    std::puts("Geometry forwarding: clip position, varying and 32-layer index preserved PASS");
+}
+
+void CheckDepthStencilBinding() {
+    using A = vk::ImageAspectFlagBits;
+    AmdGpu::DepthBuffer buffer{};
+    buffer.z_info.format = AmdGpu::DepthBuffer::ZFormat::Z32Float;
+    buffer.stencil_info.format = AmdGpu::DepthBuffer::StencilFormat::Stencil8;
+    buffer.z_read_base = 1;
+    buffer.stencil_read_base = 2;
+    AmdGpu::DepthControl control{};
+    CHECK(!Vulkan::BoundDepthStencilAspects(buffer, control));
+    control.depth_enable = 1;
+    CHECK(Vulkan::BoundDepthStencilAspects(buffer, control) == (A::eDepth | A::eStencil));
+    control.depth_enable = 0;
+    control.stencil_enable = 1;
+    CHECK(Vulkan::BoundDepthStencilAspects(buffer, control) == (A::eDepth | A::eStencil));
+    buffer.z_read_base = 0;
+    CHECK(Vulkan::BoundDepthStencilAspects(buffer, control) == A::eStencil);
+    control.stencil_enable = 0;
+    control.depth_enable = 1;
+    CHECK(!Vulkan::BoundDepthStencilAspects(buffer, control));
+    buffer.z_read_base = 1;
+    buffer.stencil_read_base = 0;
+    CHECK(Vulkan::BoundDepthStencilAspects(buffer, control) == A::eDepth);
+}
+
 void CheckLineWidthPolicy() {
     using AmdGpu::PrimitiveType;
     using AmdGpu::PolygonMode;
     using Stages = AmdGpu::ShaderStageEnable;
     using Vulkan::LiverpoolToVK::RasterizationLineWidth;
-    for (const float width : {0.0f, 1.0f, 2.5f}) {
+    for (const float width : {0.0f, 1.0f, 1.25f, 2.5f}) {
+        using Output = AmdGpu::GsOutputPrimitiveType;
+        for (const auto stages : {Stages::EsGs, Stages::LsHsEsGs}) {
+            CHECK(RasterizationLineWidth(stages, PrimitiveType::LineList, PolygonMode::Fill,
+                                         width, Output::TriangleStrip) == 1.0f);
+            CHECK(RasterizationLineWidth(stages, PrimitiveType::TriangleList, PolygonMode::Line,
+                                         width, Output::TriangleStrip) == width);
+            CHECK(RasterizationLineWidth(stages, PrimitiveType::TriangleList, PolygonMode::Fill,
+                                         width, Output::LineStrip) == width);
+            CHECK(RasterizationLineWidth(stages, PrimitiveType::LineList, PolygonMode::Line,
+                                         width, Output::PointList) == 1.0f);
+        }
         for (const auto primitive : {PrimitiveType::TriangleList, PrimitiveType::TriangleStrip,
                                      PrimitiveType::TriangleFan, PrimitiveType::AdjTriangleList,
                                      PrimitiveType::AdjTriangleStrip, PrimitiveType::RectList,
@@ -346,12 +559,16 @@ void CheckLineWidthPolicy() {
 } // namespace
 
 int main() {
+    CheckGeometryRingOffsets();
+    CheckGeometryForwarding();
+    CheckDepthStencilBinding();
     CheckLineWidthPolicy();
     CheckReplayPolicy();
     Gpu gpu;
     for (bool transform : {false, true}) for (unsigned edge = 0; edge < 3; ++edge) for (bool last : {false, true}) {
         const auto inputs = Inputs(edge);
-        const auto expected = gpu.Render(VertexShader(Reference(inputs, edge, last), false, last, transform));
+        const auto expected = gpu.Render(VertexShader(Reference(inputs, edge, last), false, last, transform),
+                                         !transform && edge == 0 && !last);
         const auto actual = gpu.Render(VertexShader(inputs, true, last, transform));
         unsigned colored = 0;
         for (unsigned i = 0; i < Bytes; ++i) {

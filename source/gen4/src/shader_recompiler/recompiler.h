@@ -22,8 +22,9 @@ struct Pools {
     explicit Pools() : inst_pool{InstPoolSize}, block_pool{BlockPoolSize} {}
 
     void ReleaseContents() {
-        inst_pool.ReleaseContents();
+        // Blocks unlink their intrusive instruction lists before instructions die.
         block_pool.ReleaseContents();
+        inst_pool.ReleaseContents();
     }
 };
 

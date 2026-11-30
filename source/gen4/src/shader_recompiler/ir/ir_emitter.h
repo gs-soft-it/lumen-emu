@@ -371,7 +371,8 @@ public:
 
     void SetImageTableIndex(const U32& handle, const U32& index);
 
-    [[nodiscard]] Value ImageHandle(const Value& tsharp_low, const Value& tsharp_high);
+    [[nodiscard]] Value ImageHandle(const Value& tsharp_low, const Value& tsharp_high,
+                                    const Value& sampler = {});
 
     [[nodiscard]] Value ImageSampleRaw(const Value& handle, const Value& sampler_handle,
                                        const Value& address1, const Value& address2,

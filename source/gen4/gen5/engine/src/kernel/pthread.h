@@ -6,10 +6,6 @@
 
 // IWYU pragma: no_include <pthread.h>
 
-extern "C" {
-struct sched_param;
-}
-
 namespace Loader {
 struct Program;
 } // namespace Loader
@@ -55,12 +51,16 @@ struct KernelTimesec {
 	uint32_t dst_sec;
 };
 
+struct KernelSchedParam {
+	int32_t sched_priority;
+};
+static_assert(sizeof(KernelSchedParam) == 4);
+
 using PthreadAttr       = PthreadAttrPrivate*;
 using Pthread           = PthreadPrivate*;
 using KernelCpumask     = uint64_t;
 using PthreadMutex      = PthreadMutexPrivate*;
 using PthreadMutexattr  = PthreadMutexattrPrivate*;
-using KernelSchedParam  = struct sched_param;
 using PthreadRwlock     = PthreadRwlockPrivate*;
 using PthreadRwlockattr = PthreadRwlockattrPrivate*;
 using KernelUseconds    = unsigned int;

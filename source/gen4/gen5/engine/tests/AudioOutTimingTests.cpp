@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace {
@@ -26,6 +27,7 @@ struct Stream {
 	uint64_t      updated;
 	std::vector<uint8_t> pcm;
 	uint64_t      next_drain = 0;
+	float         gain = 1.0f;
 };
 
 uint64_t                             now       = 1000000;
@@ -68,6 +70,10 @@ bool InitSubSystem(SDL_InitFlags) {
 	return true;
 }
 void QuitSubSystem(SDL_InitFlags) {}
+bool SetAudioStreamGain(SDL_AudioStream* stream, float gain) {
+	GetStream(stream).gain = gain;
+	return true;
+}
 bool ResumeAudioStreamDevice(SDL_AudioStream*) {
 	return true;
 }
@@ -137,6 +143,7 @@ public:
 #define SDL_InitSubSystem           Fake::InitSubSystem
 #define SDL_QuitSubSystem           Fake::QuitSubSystem
 #define SDL_OpenAudioDeviceStream   Fake::OpenAudioDeviceStream
+#define SDL_SetAudioStreamGain      Fake::SetAudioStreamGain
 #define SDL_ResumeAudioStreamDevice Fake::ResumeAudioStreamDevice
 #define SDL_DestroyAudioStream      Fake::DestroyAudioStream
 #define SDL_GetAudioStreamQueued    Fake::GetAudioStreamQueued
@@ -147,6 +154,7 @@ public:
 #undef SDL_InitSubSystem
 #undef SDL_QuitSubSystem
 #undef SDL_OpenAudioDeviceStream
+#undef SDL_SetAudioStreamGain
 #undef SDL_ResumeAudioStreamDevice
 #undef SDL_DestroyAudioStream
 #undef SDL_GetAudioStreamQueued
@@ -495,9 +503,29 @@ void TestChannelGains() {
 	f.audio.AudioOutOutputs(&output, 1, false);
 	Check(queued_pad_pcm == pcm.data(), "connected controller did not receive original PCM");
 }
+void TestGameAudio() {
+	const char* previous = std::getenv("LUMEN_GAME_AUDIO_MUTED");
+	const bool had_setting = previous != nullptr;
+	const std::string saved_value = had_setting ? previous : "";
+	for (bool muted : {true, false}) {
+		SDL_setenv_unsafe("LUMEN_GAME_AUDIO_MUTED", muted ? "1" : "0", 1);
+		Fixture fixture;
+		const auto port = fixture.Open();
+		Check(streams.size() == 1 && streams.front()->gain == (muted ? 0.0f : 1.0f),
+		      "game audio setting did not reach the playback stream");
+		fixture.Prime(port);
+	}
+	if (had_setting) SDL_setenv_unsafe("LUMEN_GAME_AUDIO_MUTED", saved_value.c_str(), 1);
+	else SDL_unsetenv_unsafe("LUMEN_GAME_AUDIO_MUTED");
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+	TestGameAudio();
+	if (argc == 2 && std::strcmp(argv[1], "--game-audio") == 0) {
+		std::puts("AudioOutTimingTests: game audio gain and pacing passed");
+		return 0;
+	}
 	TestPrimingAndSteadyCadence();
 	TestBurstConsumerRecoversFromLateFirstPull();
 	TestUnderrunAndStalledQueueRecovery();

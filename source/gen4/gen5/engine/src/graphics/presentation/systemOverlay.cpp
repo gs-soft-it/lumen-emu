@@ -1,3 +1,4 @@
+#include "shared/audio/GameAudio.h"
 #include "graphics/presentation/systemOverlay.h"
 
 #include "common/assert.h"
@@ -691,9 +692,18 @@ void InitializeSplashScreen(const std::filesystem::path& sce_sys) {
 	                      std::memory_order_release);
 }
 
+const char* GetSplashTraceState() noexcept {
+	if (!g_splash_active.load(std::memory_order_acquire)) return "hidden";
+	return g_splash_hidden_at.load(std::memory_order_acquire) == 0 ? "visible" : "fading";
+}
+
 void HideSplashScreen() {
 	Clock::duration::rep expected = 0;
-	g_splash_hidden_at.compare_exchange_strong(expected, Clock::now().time_since_epoch().count());
+	if (g_splash_hidden_at.compare_exchange_strong(expected, Clock::now().time_since_epoch().count()) &&
+	    GuestFlipTraceDirectory() != nullptr) {
+		std::fprintf(stderr, "[GEN5_FLIP] splash-hide-request guest_presents=%llu\n",
+		             static_cast<unsigned long long>(GetPresentedGuestFrameCount()));
+	}
 }
 
 bool GetSystemImeHostSnapshot(ImeCommon::HostSnapshot* snapshot) {
@@ -1005,6 +1015,7 @@ struct SystemOverlay::Impl {
 	}
 
 	void PlayTrophySound() {
+		if (Lumen::Audio::IsGameAudioMuted()) return;
 		if (!trophy_sound_attempted) {
 			trophy_sound_attempted   = true;
 			trophy_sound_initialized = SDL_InitSubSystem(SDL_INIT_AUDIO);

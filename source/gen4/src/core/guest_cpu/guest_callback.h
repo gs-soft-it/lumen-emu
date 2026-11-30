@@ -16,6 +16,11 @@
 
 namespace Core::GuestCpu {
 
+#if defined(__ANDROID__) && defined(LUMEN_GEN4_DIRECT_FEX) && defined(LUMEN_GEN4_HOST_RUNTIME)
+[[noreturn]] void FailAndroidGuestExecution(std::string_view operation,
+                                            const GuestExecutionFailure& failure);
+#endif
+
 template <typename T>
 u64 EncodeGuestCallbackArgument(T value) {
     using Value = std::remove_cvref_t<T>;
@@ -49,6 +54,9 @@ inline u64 RunGuestFunctionOrAbort(const void* function, std::span<const u64> ar
 #endif
                                                   );
     if (const auto* failure = std::get_if<GuestExecutionFailure>(&result)) {
+#if defined(__ANDROID__) && defined(LUMEN_GEN4_DIRECT_FEX) && defined(LUMEN_GEN4_HOST_RUNTIME)
+        FailAndroidGuestExecution(label, *failure);
+#else
 #ifdef LUMEN_GEN4_DIRECT_FEX
         LOG_CRITICAL(Core_Linker, "FEX guest callback {} failed at stage {}: {}", label,
                      static_cast<int>(failure->Stage), failure->Error);
@@ -59,6 +67,7 @@ inline u64 RunGuestFunctionOrAbort(const void* function, std::span<const u64> ar
 #endif
         Common::Log::Flush();
         std::abort();
+#endif
     }
     return std::get<u64>(result);
 }

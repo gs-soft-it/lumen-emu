@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise the direct runtime's CLI admission without running guest code."""
 
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -23,6 +24,12 @@ def main() -> None:
         # This deliberately is not an executable. Accepted argument tests use
         # --help; rejected requests must exit before opening the guest loader.
         (root / "eboot.bin").write_bytes(b"not guest code")
+        (root / "sce_sys").mkdir()
+        (root / "sce_sys/param.json").write_text("{}")
+        eboot_sha = hashlib.sha256((root / "eboot.bin").read_bytes()).hexdigest()
+        param_sha = hashlib.sha256(b"{}").hexdigest()
+        managed = ["--event-token", "cli-fixture-01", "--eboot-sha256", eboot_sha,
+                   "--param-sha256", param_sha]
         empty = work / "empty"
         empty.mkdir()
         cases = [
@@ -49,6 +56,21 @@ def main() -> None:
             (["--screen-width", "0", "--help"], 1, "invalid screen width", {}),
             (["--console-language", "30", "--help"], 1, "invalid console language", {}),
             (["--not-an-option", "value"], 1, "unknown option", {}),
+        ]
+        cases += [
+            (["--game", str(root), *managed, "--help"], 0, "extracted-root", {}),
+            (["--game", str(root), "--event-token", "cli-fixture-01"],
+             1, "requires both SHA-256 digests", {}),
+            (["--game", str(root), *managed, "--event-token", "second-token"],
+             1, "invalid or repeated managed launch option", {}),
+            (["--game", str(root), "--event-token", "bad token\nstate=STARTING"],
+             1, "invalid or repeated managed launch option", {}),
+            (["--game", str(root), "--event-token", "cli-fixture-01",
+              "--eboot-sha256", "0" * 64, "--param-sha256", param_sha],
+             1, "token=cli-fixture-01 state=PREFLIGHT_FAILED", {}),
+            (["--game", str(root), "--event-token", "cli-fixture-01",
+              "--eboot-sha256", eboot_sha, "--param-sha256", "0" * 64],
+             1, "token=cli-fixture-01 state=PREFLIGHT_FAILED", {}),
         ]
         if native_metal:
             cases += [

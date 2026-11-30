@@ -36,6 +36,7 @@ s32 PS4_SYSV_ABI posix_sem_init(PthreadSem**, s32, u32);
 s32 PS4_SYSV_ABI posix_sem_destroy(PthreadSem**);
 s32 PS4_SYSV_ABI posix_sem_timedwait(PthreadSem**, const OrbisKernelTimespec*);
 s32 PS4_SYSV_ABI posix_sem_post(PthreadSem**);
+s32 PS4_SYSV_ABI posix_sigaction(s32, Sigaction*, Sigaction*);
 }
 
 namespace Core {
@@ -284,7 +285,65 @@ void CheckSemTimedWaitCarry() {
     CHECK(posix_sem_destroy(&sem) == 0);
 }
 
-enum class CancelAt { BeforeWait, DuringWait, ChainUnlock };
+unsigned polled_signal_count{};
+unsigned polled_signal_depth{};
+void PS4_SYSV_ABI PolledSignal(int signal) {
+    CHECK(signal == POSIX_SIGUSR1);
+    CHECK(++polled_signal_depth == 1);
+    ++polled_signal_count;
+    // NODEFER permits this signal, so only the poller's recursion guard keeps
+    // a second queued instance from entering while this handler is running.
+    FexProcessPendingSignals();
+    CHECK(polled_signal_depth-- == 1);
+}
+
+void CheckSignalPolling() {
+    auto& thread = *g_curthread;
+    Sigaction action{}, previous{};
+    action.__sigaction_handler.handler = PolledSignal;
+    action.sa_flags = POSIX_SA_NODEFER;
+    CHECK(posix_sigaction(POSIX_SIGUSR1, &action, &previous) == 0);
+    Sigset mask{}, original_mask{};
+    thread.GetGuestSigmask(original_mask);
+    thread.SetGuestSigmask(mask);
+    for (unsigned i = 0; i < 64; ++i) FexProcessPendingSignals();
+    CHECK(polled_signal_count == 0 && thread.pending_signal_total == 0);
+
+    CHECK(posix_sigaddset(&mask, POSIX_SIGUSR1) == 0);
+    thread.SetGuestSigmask(mask);
+    thread.QueueSignal(POSIX_SIGUSR1);
+    FexProcessPendingSignals();
+    CHECK(polled_signal_count == 0 && thread.pending_signal_total == 1);
+    thread.SetGuestSigmask({});
+    thread.sigwait_set = mask;
+    thread.in_sigwait = true;
+    FexProcessPendingSignals();
+    CHECK(polled_signal_count == 0 && thread.pending_signal_total == 1);
+    thread.in_sigwait = false;
+    thread.QueueSignal(POSIX_SIGUSR1);
+    FexProcessPendingSignals();
+    CHECK(polled_signal_count == 1 && thread.pending_signal_total == 1);
+    FexProcessPendingSignals();
+    CHECK(polled_signal_count == 2 && thread.pending_signal_total == 0);
+
+    // Exercise release/acquire publication while the target repeatedly takes
+    // the empty path. One poll consumes one signal; no arrival may be lost.
+    std::atomic_bool start{};
+    std::thread sender([&] {
+        start.wait(false);
+        for (unsigned i = 0; i < 64; ++i) thread.QueueSignal(POSIX_SIGUSR1);
+    });
+    start = true;
+    start.notify_one();
+    Await([&] { FexProcessPendingSignals(); return polled_signal_count == 66; });
+    sender.join();
+    CHECK(thread.pending_signal_total == 0 && polled_signal_depth == 0);
+    thread.sigwait_set = {};
+    thread.SetGuestSigmask(original_mask);
+    CHECK(posix_sigaction(POSIX_SIGUSR1, &previous, nullptr) == 0);
+}
+
+enum class CancelAt { BeforeWait, DuringWait, ChainUnlock, SignalPoll };
 struct CancelContext {
     ThreadRecord record;
     Mutex mutex{PthreadMutexType::Recursive};
@@ -325,7 +384,29 @@ void* CancelWorker(void* opaque) {
     CHECK(context.mutex.value->Lock(nullptr) == 0);
     CHECK(context.mutex.value->Lock(nullptr) == 0);
     if (context.at == CancelAt::BeforeWait) thread.cancel_pending = true;
-    if (context.at == CancelAt::ChainUnlock) {
+    if (context.at == CancelAt::SignalPoll) {
+        thread.cancel_async = true;
+        thread.cancel_pending = true;
+        // There are no pending signals. Polling must retain all cancellation
+        // guards, then deliver cancellation as soon as they permit it.
+        thread.cancel_point = true;
+        FexProcessPendingSignals();
+        CHECK(!context.cleaned && !thread.cancelling);
+        thread.cancel_point = false;
+        thread.cancel_enable = false;
+        FexProcessPendingSignals();
+        CHECK(!context.cleaned && !thread.cancelling);
+        thread.cancel_enable = true;
+        thread.no_cancel = true;
+        FexProcessPendingSignals();
+        CHECK(!context.cleaned && !thread.cancelling);
+        thread.no_cancel = false;
+        thread.critical_count = 1;
+        FexProcessPendingSignals();
+        CHECK(!context.cleaned && !thread.cancelling);
+        thread.critical_count = 0;
+        FexProcessPendingSignals();
+    } else if (context.at == CancelAt::ChainUnlock) {
         SleepqLock(&context.condition);
         CHECK(thread.locklevel == 1);
         thread.cancel_async = true;
@@ -371,6 +452,7 @@ int main() {
     Common::Log::Setup("thread-sync-contract.log");
     Core::PthreadWaitContractTest::InitializeBootMetadata();
     Common::Singleton<Core::Linker>::Instance();
+    FexProcessPendingSignals(); // A native thread without guest metadata is valid.
     ThreadRecord main_record;
     CurrentThread current(main_record);
     CheckMutexAndTimeoutPrecedence();
@@ -379,8 +461,10 @@ int main() {
     CheckFifoAndSignals();
     CheckRelativeRetryDeadline();
     CheckSemTimedWaitCarry();
-    for (const auto at : {CancelAt::BeforeWait, CancelAt::DuringWait, CancelAt::ChainUnlock})
+    CheckSignalPolling();
+    for (const auto at : {CancelAt::BeforeWait, CancelAt::DuringWait, CancelAt::ChainUnlock,
+                          CancelAt::SignalPoll})
         CheckCancellation(at);
     alarm(0);
-    std::puts("direct-thread-sync=PASS production clock/FIFO/broadcast/deferred-wake/relative-retry/semaphore-deadline/mutex/cancel-relock/chain-guard; target registry, guest exit, native signal delivery, translated execution and GC excluded");
+    std::puts("direct-thread-sync=PASS production clock/FIFO/broadcast/deferred-wake/relative-retry/semaphore-deadline/mutex/cancel-relock/chain-guard/signal-poll-empty-blocked-sigwait-recursion-publication/async-cancel-poll; target registry, guest exit, native signal delivery, translated execution and GC excluded");
 }

@@ -3,7 +3,10 @@
 
 #include <boost/container/small_vector.hpp>
 #include <xxhash.h>
+#include <cstdlib>
 #include <mutex>
+#include <new>
+#include <type_traits>
 #include <unordered_map>
 #include "video_core/image_cpu_readback.h"
 #include "common/assert.h"
@@ -92,6 +95,30 @@ struct PageManager::Impl {
     static constexpr size_t ADDRESS_BITS = 40;
     static constexpr size_t NUM_ADDRESS_PAGES = 1ULL << (40 - PM_PAGE_BITS);
     static constexpr size_t NUM_ADDRESS_LOCKS = NUM_ADDRESS_PAGES / PAGES_PER_LOCK;
+
+    struct FreePageStates {
+        void operator()(PageState* states) const noexcept {
+            std::free(states);
+        }
+    };
+    using PageStates = std::unique_ptr<PageState[], FreePageStates>;
+
+    static PageStates AllocatePageStates() {
+        static_assert(sizeof(PageState) == 1);
+        static_assert(std::is_trivially_default_constructible_v<PageState>);
+        static_assert(std::is_trivially_copyable_v<PageState>);
+        static_assert(std::is_trivially_destructible_v<PageState>);
+        // calloc starts the lifetime of these implicit-lifetime objects in
+        // C++20. Their unsigned bitfields have the same zero state as before,
+        // while untouched pages can remain demand-zero instead of writing the
+        // entire 256 MiB table during construction. Indexing and locks stay flat.
+        auto* states = static_cast<PageState*>(std::calloc(NUM_ADDRESS_PAGES, sizeof(PageState)));
+        if (!states) {
+            throw std::bad_alloc{};
+        }
+        return PageStates{states};
+    }
+
     inline static Vulkan::Rasterizer* rasterizer;
 #ifdef ENABLE_USERFAULTFD
     Impl(Vulkan::Rasterizer* rasterizer_) {
@@ -413,7 +440,7 @@ struct PageManager::Impl {
 
     std::mutex extra_read_mutex;
     std::unordered_map<size_t, u32> extra_read_watchers;
-    std::array<PageState, NUM_ADDRESS_PAGES> cached_pages{};
+    PageStates cached_pages{AllocatePageStates()};
 #ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
     using LockType = Common::AdaptiveMutex;
 #else

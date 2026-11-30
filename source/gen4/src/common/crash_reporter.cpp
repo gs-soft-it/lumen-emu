@@ -3,6 +3,7 @@
 
 #include "common/arch.h"
 #include "common/crash_reporter.h"
+#include "common/read_self_memory.h"
 #ifndef _WIN32
 #include <fcntl.h>
 #include <signal.h>
@@ -15,10 +16,6 @@
 #include <cstring>
 #ifdef __APPLE__
 #include <TargetConditionals.h>
-#include <mach/mach.h>
-#if !TARGET_OS_IPHONE
-#include <mach/mach_vm.h>
-#endif
 #include <mach-o/dyld.h>
 #include <pthread.h>
 #include <sys/ucontext.h>
@@ -93,31 +90,8 @@ void report_candidate_memory_words(int fd, const char* label, std::uint64_t addr
         safe_write_str(fd, " invalid_offset=1\n");
         return;
     }
-#if defined(__APPLE__)
-#if TARGET_OS_IPHONE
-    vm_size_t copied = 0;
-    const kern_return_t result = vm_read_overwrite(
-        mach_task_self(), address, sizeof(words), reinterpret_cast<vm_address_t>(words), &copied);
-#else
-    mach_vm_size_t copied = 0;
-    const kern_return_t result = mach_vm_read_overwrite(
-        mach_task_self(), address, sizeof(words), reinterpret_cast<mach_vm_address_t>(words), &copied);
-#endif
-    const ssize_t bytes = result == KERN_SUCCESS ? static_cast<ssize_t>(copied) : -1;
-    const int error = result;
-#else
-    const int memory_fd = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
-    if (memory_fd < 0) {
-        const int error = errno;
-        safe_write_str(fd, " open_errno=");
-        safe_write_dec(fd, error);
-        safe_write_str(fd, "\n");
-        return;
-    }
-    const ssize_t bytes = pread(memory_fd, words, sizeof(words), static_cast<off_t>(address));
-    const int error = bytes < 0 ? errno : 0;
-    close(memory_fd);
-#endif
+    int error{};
+    const auto bytes = ReadSelfMemory(address, words, sizeof(words), error);
     safe_write_str(fd, " bytes=");
     safe_write_dec(fd, static_cast<int>(bytes));
     if (bytes < 0) {
@@ -319,6 +293,7 @@ void ReportCrash(void* raw_context, int signum, void* siginfo_ptr) {
     reg(" fp=", arm_thread_state64_get_fp(state));
     reg(" lr=", arm_thread_state64_get_lr(state));
     reg(" cpsr=", state.__cpsr);
+    reg(" esr=", ctx->uc_mcontext->__es.__esr);
     for (int index = 0; index < 29; ++index) {
         safe_write_str(fd, " x");
         safe_write_dec(fd, index);

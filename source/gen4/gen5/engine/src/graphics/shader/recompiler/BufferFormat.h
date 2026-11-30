@@ -3,7 +3,38 @@
 
 #include "graphics/guest_gpu/gpu_defs.h"
 
+#include <array>
+#include <cstddef>
+
 namespace Libs::Graphics::ShaderRecompiler::Format {
+
+enum class VertexInputScalarKind { Float, Sint, Uint };
+
+constexpr VertexInputScalarKind VertexInputKind(Prospero::BufferFormat format) {
+	switch (format) {
+		case Prospero::BufferFormat::k8UInt:
+		case Prospero::BufferFormat::k16UInt:
+		case Prospero::BufferFormat::k8_8UInt:
+		case Prospero::BufferFormat::k32UInt:
+		case Prospero::BufferFormat::k16_16UInt:
+		case Prospero::BufferFormat::k8_8_8_8UInt:
+		case Prospero::BufferFormat::k32_32UInt:
+		case Prospero::BufferFormat::k16_16_16_16UInt:
+		case Prospero::BufferFormat::k32_32_32UInt:
+		case Prospero::BufferFormat::k32_32_32_32UInt: return VertexInputScalarKind::Uint;
+		case Prospero::BufferFormat::k8SInt:
+		case Prospero::BufferFormat::k16SInt:
+		case Prospero::BufferFormat::k8_8SInt:
+		case Prospero::BufferFormat::k32SInt:
+		case Prospero::BufferFormat::k16_16SInt:
+		case Prospero::BufferFormat::k8_8_8_8SInt:
+		case Prospero::BufferFormat::k32_32SInt:
+		case Prospero::BufferFormat::k16_16_16_16SInt:
+		case Prospero::BufferFormat::k32_32_32SInt:
+		case Prospero::BufferFormat::k32_32_32_32SInt: return VertexInputScalarKind::Sint;
+		default: return VertexInputScalarKind::Float;
+	}
+}
 
 enum class ComponentType {
 	Unknown,
@@ -237,6 +268,19 @@ constexpr BufferFormatInfo GetFormatInfo(Prospero::BufferFormat format) {
 		default: return {};
 	}
 }
+
+// The module depends on fetch swizzles, channel count, the type of constant one,
+// and its SPIR-V interface scalar type. The graphics pipeline keeps the raw format.
+inline constexpr auto VertexFetchFormatKeys = [] {
+	std::array<uint32_t, 128> keys {};
+	for (std::size_t raw = 0; raw < keys.size(); ++raw) {
+		const auto format = static_cast<Prospero::BufferFormat>(raw);
+		const auto info = GetFormatInfo(format);
+		keys[raw] = info.component_count | (static_cast<uint32_t>(VertexInputKind(format)) << 3u) |
+		            (FormattedConstantBits(info, FormattedSourceKind::One) == 1u ? 1u << 5u : 0u);
+	}
+	return keys;
+}();
 
 constexpr uint32_t GetFormatComponentByteOffset(const BufferFormatInfo& info, uint32_t component) {
 	if (component >= info.component_count) {

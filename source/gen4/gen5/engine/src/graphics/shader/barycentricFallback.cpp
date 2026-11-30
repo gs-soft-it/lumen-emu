@@ -4,7 +4,7 @@
 #include "graphics/host_gpu/spirvModuleAdmission.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvBuilder.h"
 
-#if defined(LUMEN_PS5_IOS_SPIRV_READER)
+#if defined(LUMEN_PS5_IOS_SPIRV_READER) || defined(LUMEN_ANDROID_SPIRV_PROGRAMS)
 #include "graphics/shader/spirvBinary/reader.h"
 #else
 #include <spirv-tools/libspirv.h>
@@ -787,7 +787,7 @@ MeshResult PrepareMeshFragment(const FragmentPlan& fragment, const Limits& limit
             return metadata || read || derived;
         }
     } uses{pointers};
-#if defined(LUMEN_PS5_IOS_SPIRV_READER)
+#if defined(LUMEN_PS5_IOS_SPIRV_READER) || defined(LUMEN_ANDROID_SPIRV_PROGRAMS)
     const auto issue = SpirvBinary::Inspect(words,
         [](void* opaque, std::span<const uint32_t> instruction, size_t offset) {
             return static_cast<const Uses*>(opaque)->Allows(instruction, offset);

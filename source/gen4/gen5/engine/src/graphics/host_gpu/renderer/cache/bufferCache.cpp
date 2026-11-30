@@ -498,7 +498,10 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		    copies.emplace_back(total_size, buffer.Offset(address), bytes);
 		    total_size += bytes;
 	    },
-	    [&]() noexcept { source = UploadCopies(buffer, copies, total_size); });
+	    [&]() noexcept {
+		    const BufferUpload upload {&buffer, copies.size()};
+		    source = UploadCopies(std::span {&upload, 1}, copies, total_size);
+	    });
 	if (source) {
 		auto& command = m_scheduler.Current();
 		command.EndRendering();
@@ -537,8 +540,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	return false;
 }
 
-vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
-                                     uint64_t total_size) {
+vk::Buffer BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
+                                     std::span<vk::BufferCopy> copies, uint64_t total_size) {
 	if (copies.empty()) {
 		return nullptr;
 	}
@@ -546,15 +549,17 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 
 	const auto source = UploadMemory(m_graphics, m_scheduler, m_staging_buffer, total_size, 4,
 	    vk::BufferUsageFlagBits::eTransferSrc, [&](uint8_t* mapped, uint64_t base_offset) {
-		for (auto& copy: copies) {
-			const auto address = buffer.CpuAddress() + copy.dstOffset;
-			{
+		size_t first = 0;
+		for (const auto& upload: uploads) {
+			for (auto& copy: copies.subspan(first, upload.end - first)) {
+				const auto address = upload.buffer->CpuAddress() + copy.dstOffset;
 				Common::VideoUploadProbe::SnapshotScope video_snapshot(address, copy.size);
 				if (!LibKernel::Memory::CopySparseMemory(address, mapped + copy.srcOffset, copy.size)) {
 					EXIT("BufferCache: failed to read sparse guest buffer memory\n");
 				}
+				copy.srcOffset += base_offset;
 			}
-			copy.srcOffset += base_offset;
+			first = upload.end;
 		}
 	});
 	return source.first->Handle();
@@ -883,27 +888,57 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	ClearUniformMetadata();
 	// Take before walking: writes queued during synchronization remain pending.
 	const auto pending = m_memory_tracker.TakeBdaSync();
+	std::vector<BufferUpload> uploads;
+	std::vector<vk::BufferCopy> copies;
+	uint64_t total_size = 0;
 	pending.ForEach([&](uint64_t begin, uint64_t end) {
-		mapped.ForEachInRange(begin, end - begin, [this](uint64_t start, uint64_t finish) {
-			SynchronizeBuffersInRange(start, finish - start);
+		mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
+			auto it = m_buffers.upper_bound(start);
+			if (it != m_buffers.begin()) --it;
+			for (; it != m_buffers.end() && it->first < finish; ++it) {
+				auto& buffer = m_slot_buffers[it->second];
+				const auto first = std::max(buffer.CpuAddress(), start);
+				const auto last = std::min(buffer.CpuAddress() + buffer.Size(), finish);
+				if (first >= last) continue;
+				m_memory_tracker.ForEachUploadRange(
+				    first, last - first, false,
+				    [&](uint64_t address, uint64_t bytes) noexcept {
+					    if (uploads.empty() || uploads.back().buffer != &buffer) {
+						    uploads.push_back({&buffer, 0});
+					    }
+					    copies.emplace_back(total_size, buffer.Offset(address), bytes);
+					    uploads.back().end = copies.size();
+					    total_size += bytes;
+				    }, []() noexcept {});
+#if defined(LUMEN_PS5_NATIVE_METAL)
+				if (buffer.read_only_snapshot_end != 0 && first <= buffer.read_only_snapshot_begin &&
+				    last >= buffer.read_only_snapshot_end) {
+					buffer.read_only_snapshot_end = 0;
+				}
+#endif
+			}
 		});
 	});
-}
-
-void BufferCache::SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size) {
-	const auto end = vaddr + size;
-	auto       it  = m_buffers.upper_bound(vaddr);
-	if (it != m_buffers.begin()) {
-		--it;
+	const auto source = UploadCopies(uploads, copies, total_size);
+	if (!source) return;
+	m_scheduler.EndRendering();
+	const auto native = m_scheduler.Current().Handle();
+	const vk::MemoryBarrier before {
+	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+	    .dstAccessMask = vk::AccessFlagBits::eTransferWrite};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer,
+	                       vk::DependencyFlagBits::eByRegion, 1, &before, 0, nullptr, 0, nullptr);
+	size_t first = 0;
+	for (const auto& upload: uploads) {
+		native.copyBuffer(source, upload.buffer->Handle(), static_cast<uint32_t>(upload.end - first),
+		                  copies.data() + first);
+		first = upload.end;
 	}
-	for (; it != m_buffers.end() && it->first < end; ++it) {
-		auto&      buffer = m_slot_buffers[it->second];
-		const auto start  = std::max(buffer.CpuAddress(), vaddr);
-		const auto finish = std::min(buffer.CpuAddress() + buffer.Size(), end);
-		if (start < finish) {
-			(void)SynchronizeBuffer(buffer, start, finish - start, false, false);
-		}
-	}
+	const vk::MemoryBarrier after {
+	    .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	    .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::DependencyFlagBits::eByRegion, 1, &after, 0, nullptr, 0, nullptr);
 }
 
 } // namespace Libs::Graphics

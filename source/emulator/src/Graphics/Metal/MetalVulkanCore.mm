@@ -18,8 +18,12 @@
 namespace {
 
 constexpr uint32_t kApiVersion = VK_API_VERSION_1_2;
+// Metal's 16 KiB mesh output cap is below the minimum required by EXT.
+constexpr char kMeshExtensionName[] = "VK_LUMEN_mesh_shader";
 constexpr uint32_t kQueueFamilyIndex = 0;
 constexpr uint32_t kMaximumQueues = 11;
+constexpr uint32_t kMaximumOutputComponents = 124;
+constexpr uint32_t kMaximumFramebufferLayers = 2048;
 constexpr uint32_t kDefaultSwapchainImageCount = 3;
 constexpr VkDeviceSize kResourceAlignment = 256;
 
@@ -78,6 +82,13 @@ bool SupportsFragmentBarycentric(id<MTLDevice> device)
 	return device != nil && device.supportsShaderBarycentricCoordinates;
 }
 
+bool IsMeshDrawEntry(const char* name)
+{
+	return name && (std::strcmp(name, "vkCmdDrawMeshTasksEXT") == 0 ||
+	                std::strcmp(name, "vkCmdDrawMeshTasksIndirectEXT") == 0 ||
+	                std::strcmp(name, "vkCmdDrawMeshTasksIndirectCountEXT") == 0);
+}
+
 bool DeviceExtensionSupported(const char* name, id<MTLDevice> device)
 {
 	return name != nullptr &&
@@ -90,6 +101,7 @@ bool DeviceExtensionSupported(const char* name, id<MTLDevice> device)
 	        std::strcmp(name, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME) == 0 ||
 	        std::strcmp(name, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) == 0 ||
 	        std::strcmp(name, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME) == 0 ||
+	        (std::strcmp(name, kMeshExtensionName) == 0 && Lumen::MetalVulkan::SupportsMeshShaders(device)) ||
 	        (std::strcmp(name, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME) == 0 &&
 	         SupportsFragmentBarycentric(device)));
 }
@@ -462,6 +474,13 @@ std::vector<VkExtensionProperties> DeviceExtensions(id<MTLDevice> device)
 		extension.specVersion = 1;
 		extensions.push_back(extension);
 	}
+	if (Lumen::MetalVulkan::SupportsMeshShaders(device))
+	{
+		VkExtensionProperties extension {};
+		std::strncpy(extension.extensionName, kMeshExtensionName, sizeof(extension.extensionName) - 1);
+		extension.specVersion = 1;
+		extensions.push_back(extension);
+	}
 	if (SupportsFragmentBarycentric(device))
 	{
 		VkExtensionProperties extension {};
@@ -620,7 +639,16 @@ void ObserveMetalCompletion(VkQueue queue, id<MTLCommandBuffer> commandBuffer, c
 		{
 			NSError* error = commandBuffer.error;
 			LogMetalMemory(device, phase, queue, static_cast<long>(error.code));
-			NSLog(@"Lumen Metal command buffer failed: %@", error);
+			// Encoder-status errors may embed every encoder and signpost in
+			// userInfo. Only the bounded detailed trace should print that data.
+			if (Lumen::MetalVulkan::MetalEncoderTraceEnabled()) {
+				NSError* underlying = error.userInfo[NSUnderlyingErrorKey];
+				std::fprintf(stderr, "Lumen Metal command buffer failed: %.128s %ld %.512s underlying=%.128s/%ld\n",
+				    error.domain.UTF8String ?: "", static_cast<long>(error.code), error.localizedDescription.UTF8String ?: "",
+				    underlying.domain.UTF8String ?: "", static_cast<long>(underlying.code));
+			}
+			else
+				NSLog(@"Lumen Metal command buffer failed: %@", error);
 		}
 	}
 	Lumen::MetalVulkan::MarkDeviceLost(device);
@@ -652,6 +680,64 @@ bool IsGlobalFunction(const char* name)
 } // namespace
 
 namespace Lumen::MetalVulkan {
+
+bool MetalEncoderTraceEnabled()
+{
+	static const bool enabled = [] {
+		const char* value = std::getenv("LUMEN_METAL_ENCODER_TRACE");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return enabled;
+}
+
+static void TraceEncodedCommandBuffer(const EncodingContext& context, size_t operations, double cpuMs)
+{
+	const auto traceId = context.traceId, commands = context.tracedCommands;
+	const auto groups = context.traceGroups, largest = context.traceLargestGroups;
+	NSString* largestWork = context.traceLargestWork;
+	NSString* lastWork = context.traceLastWork;
+	[context.commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+		@autoreleasepool {
+			const bool failed = completed.status == MTLCommandBufferStatusError;
+			const double gpuMs = completed.GPUStartTime > 0 && completed.GPUEndTime >= completed.GPUStartTime
+			    ? (completed.GPUEndTime - completed.GPUStartTime) * 1000.0 : -1.0;
+			if (!failed && traceId > 4 && traceId % 256 != 0 && cpuMs < 200 && gpuMs < 200) return;
+			std::fprintf(stderr, "[METAL_ENCODER_TRACE] cb=%llu status=%ld ops=%zu draws_dispatches=%llu groups=%llu "
+			    "largest_groups=%llu encode_ms=%.3f gpu_ms=%.3f\n", static_cast<unsigned long long>(traceId),
+			    static_cast<long>(completed.status), operations, static_cast<unsigned long long>(commands),
+			    static_cast<unsigned long long>(groups), static_cast<unsigned long long>(largest), cpuMs, gpuMs);
+			if (!failed) return;
+			std::fprintf(stderr, "[METAL_ENCODER_WORK] cb=%llu largest=%.256s last=%.256s\n",
+			    static_cast<unsigned long long>(traceId), largestWork.UTF8String ?: "", lastWork.UTF8String ?: "");
+			if (@available(macOS 11.0, iOS 14.0, *)) {
+				NSArray<id<MTLCommandBufferEncoderInfo>>* encoders = completed.error.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+				unsigned reported[5] {};
+				for (NSUInteger index = 0; index < encoders.count; ++index) {
+					id<MTLCommandBufferEncoderInfo> encoder = encoders[index];
+					const auto state = encoder.errorState;
+					if (state != MTLCommandEncoderErrorStateFaulted && state != MTLCommandEncoderErrorStatePending &&
+					    state != MTLCommandEncoderErrorStateAffected) continue;
+					if (++reported[state] > 4) continue;
+					NSArray<NSString*>* marks = encoder.debugSignposts;
+					std::fprintf(stderr, "[METAL_ENCODER_FAULT] cb=%llu encoder=%lu/%lu state=%ld label=%.192s marks=%lu\n",
+					    static_cast<unsigned long long>(traceId), static_cast<unsigned long>(index),
+					    static_cast<unsigned long>(encoders.count), static_cast<long>(state),
+					    encoder.label.UTF8String ?: "", static_cast<unsigned long>(marks.count));
+					if (state == MTLCommandEncoderErrorStatePending) continue;
+					const NSUInteger first = marks.count > 4 ? marks.count - 4 : 0;
+					for (NSUInteger mark = first; mark < marks.count; ++mark)
+						std::fprintf(stderr, "[METAL_ENCODER_MARK] cb=%llu encoder=%lu mark=%lu %.256s\n",
+						    static_cast<unsigned long long>(traceId), static_cast<unsigned long>(index),
+						    static_cast<unsigned long>(mark), marks[mark].UTF8String ?: "");
+				}
+				std::fprintf(stderr, "[METAL_ENCODER_STATES] cb=%llu encoders=%lu affected=%u pending=%u faulted=%u\n",
+				    static_cast<unsigned long long>(traceId), static_cast<unsigned long>(encoders.count),
+				    reported[MTLCommandEncoderErrorStateAffected], reported[MTLCommandEncoderErrorStatePending],
+				    reported[MTLCommandEncoderErrorStateFaulted]);
+			}
+		}
+	}];
+}
 
 VkDeviceAddress QueryBufferAddressFromShader(VkDevice device, VkBuffer buffer)
 {
@@ -797,6 +883,49 @@ MTLTextureType ToMTLTextureType(VkImageType imageType, VkImageViewType viewType,
 	return arrayLayers > 1 ? MTLTextureType2DArray : MTLTextureType2D;
 }
 
+bool SupportsMeshShaders(id<MTLDevice> device)
+{
+	if (@available(macOS 13.0, iOS 16.0, *))
+	{
+		return [device supportsFamily:MTLGPUFamilyApple7];
+	}
+	return false;
+}
+
+void GetMeshShaderProperties(id<MTLDevice> device, VkPhysicalDeviceMeshShaderPropertiesEXT& properties)
+{
+	properties = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT, properties.pNext};
+	if (!SupportsMeshShaders(device)) return;
+	// No object shader. This direct grid is independent of the 1024 groups
+	// that a single Apple7 object threadgroup may emit. With 16 KiB of
+	// output per group it is also below Apple7's 4 GiB geometry-per-draw cap.
+	properties.maxMeshWorkGroupTotalCount = Lumen::MetalVulkan::MaxMeshWorkGroups;
+	std::fill_n(properties.maxMeshWorkGroupCount, 3, properties.maxMeshWorkGroupTotalCount);
+	properties.maxMeshWorkGroupInvocations = 256;
+	std::fill_n(properties.maxMeshWorkGroupSize, 3, properties.maxMeshWorkGroupInvocations);
+	properties.maxMeshWorkGroupSize[2] = 64;
+	properties.maxMeshSharedMemorySize = uint32_t(std::min<NSUInteger>(
+	    32 * 1024, device.maxThreadgroupMemoryLength));
+	properties.maxMeshPayloadAndSharedMemorySize = properties.maxMeshSharedMemorySize;
+	properties.maxMeshOutputMemorySize = 16 * 1024;
+	properties.maxMeshPayloadAndOutputMemorySize = properties.maxMeshOutputMemorySize;
+	properties.maxMeshOutputComponents = kMaximumOutputComponents;
+	properties.maxMeshOutputVertices = 256;
+	properties.maxMeshOutputPrimitives = 256;
+	properties.maxMeshOutputLayers = kMaximumFramebufferLayers;
+	properties.maxMeshMultiviewViewCount = 1;
+	properties.meshOutputPerVertexGranularity = 1;
+	properties.meshOutputPerPrimitiveGranularity = 1;
+	properties.maxPreferredMeshWorkGroupInvocations = 32;
+}
+
+bool SupportsNativeTextureAtomics(id<MTLDevice> device)
+{
+    if (@available(macOS 14.0, iOS 17.0, *))
+        return [device supportsFamily:MTLGPUFamilyApple6];
+    return false;
+}
+
 MTLTextureUsage ToMTLTextureUsage(VkImageUsageFlags usage)
 {
 	MTLTextureUsage result = MTLTextureUsageUnknown;
@@ -938,14 +1067,23 @@ constexpr bool IsVertexBufferFormat(VkFormat format)
 {
 	switch (format)
 	{
+		case VK_FORMAT_R32_UINT:
+		case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+		case VK_FORMAT_A2B10G10R10_SNORM_PACK32:
 		case VK_FORMAT_R32_SFLOAT:
 		case VK_FORMAT_R32G32_SFLOAT:
 		case VK_FORMAT_R32G32B32_SFLOAT:
 		case VK_FORMAT_R32G32B32A32_SFLOAT:
 		case VK_FORMAT_R8G8B8A8_UNORM:
 		case VK_FORMAT_R8G8B8A8_SNORM:
+		case VK_FORMAT_R8G8B8A8_UINT:
+		case VK_FORMAT_R16_UINT:
 		case VK_FORMAT_R16G16_UNORM:
+		case VK_FORMAT_R16G16_UINT:
+		case VK_FORMAT_R16G16B16A16_UINT:
+		case VK_FORMAT_R16G16_SFLOAT:
 		case VK_FORMAT_R16G16B16A16_SFLOAT:
+		case VK_FORMAT_R16G16B16A16_SNORM:
 		case VK_FORMAT_R16G16_SINT: return true;
 		case VK_FORMAT_R16G16B16A16_SINT: return true;
 		default: return false;
@@ -953,6 +1091,14 @@ constexpr bool IsVertexBufferFormat(VkFormat format)
 }
 
 static_assert(IsVertexBufferFormat(VK_FORMAT_R16G16_UNORM));
+static_assert(IsVertexBufferFormat(VK_FORMAT_R16_UINT));
+static_assert(IsVertexBufferFormat(VK_FORMAT_R32_UINT));
+static_assert(IsVertexBufferFormat(VK_FORMAT_A2B10G10R10_UNORM_PACK32));
+static_assert(IsVertexBufferFormat(VK_FORMAT_A2B10G10R10_SNORM_PACK32));
+static_assert(!IsVertexBufferFormat(VK_FORMAT_A2R10G10B10_UNORM_PACK32));
+static_assert(IsVertexBufferFormat(VK_FORMAT_R16G16_UINT));
+static_assert(IsVertexBufferFormat(VK_FORMAT_R16G16B16A16_UINT));
+static_assert(IsVertexBufferFormat(VK_FORMAT_R16G16_SFLOAT));
 static_assert(IsVertexBufferFormat(VK_FORMAT_R16G16B16A16_SFLOAT));
 static_assert(IsVertexBufferFormat(VK_FORMAT_R16G16_SINT));
 static_assert(IsVertexBufferFormat(VK_FORMAT_R16G16B16A16_SINT));
@@ -960,7 +1106,7 @@ static_assert(IsVertexBufferFormat(VK_FORMAT_R32G32B32_SFLOAT));
 static_assert(IsVertexBufferFormat(VK_FORMAT_R8G8B8A8_SNORM));
 static_assert(!IsVertexBufferFormat(VK_FORMAT_R16G16_SNORM));
 static_assert(!IsVertexBufferFormat(VK_FORMAT_R16G16_SSCALED));
-static_assert(!IsVertexBufferFormat(VK_FORMAT_R16G16B16A16_SNORM));
+static_assert(IsVertexBufferFormat(VK_FORMAT_R16G16B16A16_SNORM));
 static_assert(!IsVertexBufferFormat(VK_FORMAT_R16G16B16A16_SSCALED));
 
 VkResult BeginRenderEncoding(EncodingContext& context, MTLRenderPassDescriptor* descriptor)
@@ -969,16 +1115,34 @@ VkResult BeginRenderEncoding(EncodingContext& context, MTLRenderPassDescriptor* 
 	// A counted indirect draw can interrupt this logical pass for GPU argument
 	// preparation. Metal only permits choosing a preserving store at that point
 	// if the encoder was created with an unknown store action.
-	MTLRenderPassDescriptor* deferred = [descriptor copy];
-	for (NSUInteger index = 0; index < 8; ++index)
+	// The descriptor belongs to this replay. Metal consumes it when opening
+	// the encoder, so only its store actions need saving across the call.
+	struct DeferredStore
 	{
-		if (deferred.colorAttachments[index].texture != nil)
-			deferred.colorAttachments[index].storeAction = MTLStoreActionUnknown;
-	}
-	if (deferred.depthAttachment.texture != nil) deferred.depthAttachment.storeAction = MTLStoreActionUnknown;
-	if (deferred.stencilAttachment.texture != nil) deferred.stencilAttachment.storeAction = MTLStoreActionUnknown;
-	context.renderEncoder = [context.commandBuffer renderCommandEncoderWithDescriptor:deferred];
+		__unsafe_unretained MTLRenderPassAttachmentDescriptor* attachment;
+		MTLStoreAction action;
+	};
+	std::array<DeferredStore, 10> stores;
+	size_t storeCount = 0;
+	const auto deferStore = [&](MTLRenderPassAttachmentDescriptor* attachment) {
+		if (attachment.texture != nil)
+		{
+			stores[storeCount++] = {attachment, attachment.storeAction};
+			attachment.storeAction = MTLStoreActionUnknown;
+		}
+	};
+	for (NSUInteger index = 0; index < 8; ++index) deferStore(descriptor.colorAttachments[index]);
+	deferStore(descriptor.depthAttachment);
+	deferStore(descriptor.stencilAttachment);
+	// Metal cannot infer raster samples without attachments. Start with one
+	// until the draw supplies the Vulkan pipeline's rasterization sample count.
+	if (storeCount == 0 && descriptor.defaultRasterSampleCount == 0)
+		descriptor.defaultRasterSampleCount = 1;
+	context.renderEncoder = [context.commandBuffer renderCommandEncoderWithDescriptor:descriptor];
+	for (size_t index = 0; index < storeCount; ++index)
+		stores[index].attachment.storeAction = stores[index].action;
 	if (context.renderEncoder == nil) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+	context.addressRenderStages = 0;
 	context.retainedRenderDescriptor = descriptor;
 	return VK_SUCCESS;
 }
@@ -1163,7 +1327,18 @@ VkResult EncodeCommandBuffer(VkCommandBuffer commandBuffer, id<MTLCommandQueue> 
 	}
 
 	EncodingContext context;
-	context.commandBuffer = [queue commandBuffer];
+	std::chrono::steady_clock::time_point traceStart;
+	if (MetalEncoderTraceEnabled()) {
+		static std::atomic_uint64_t nextTraceId{1};
+		context.traceId = nextTraceId.fetch_add(1, std::memory_order_relaxed);
+		traceStart = std::chrono::steady_clock::now();
+		if (@available(macOS 11.0, iOS 14.0, *)) {
+			auto* descriptor = [[MTLCommandBufferDescriptor alloc] init];
+			descriptor.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+			context.commandBuffer = [queue commandBufferWithDescriptor:descriptor];
+		}
+	}
+	if (context.commandBuffer == nil) context.commandBuffer = [queue commandBuffer];
 	if (context.commandBuffer == nil)
 	{
 		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -1186,6 +1361,10 @@ VkResult EncodeCommandBuffer(VkCommandBuffer commandBuffer, id<MTLCommandQueue> 
 	}
 	EndEncoding(context);
 	ObserveCompletionPassReuse(context);
+	if (context.traceId != 0) {
+		const double cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - traceStart).count();
+		TraceEncodedCommandBuffer(context, commandBuffer->operations.size(), cpuMs);
+	}
 	commandBuffer->state = CommandBufferState::Pending;
 	++commandBuffer->pendingCount;
 	*encodedCommandBuffer = context.commandBuffer;
@@ -1534,6 +1713,12 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(VkPhysicalDevice physica
 				// are discarded. This does not imply robust buffer pointer access.
 				feature->robustImageAccess = [physicalDevice->metalDevice supportsFamily:MTLGPUFamilyApple1];
 			}
+			else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT)
+			{
+				auto* mesh = reinterpret_cast<VkPhysicalDeviceMeshShaderFeaturesEXT*>(next);
+				*mesh = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT, mesh->pNext};
+				mesh->meshShader = Lumen::MetalVulkan::SupportsMeshShaders(physicalDevice->metalDevice);
+			}
 			else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR)
 				reinterpret_cast<VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR*>(next)->fragmentShaderBarycentric =
 				    SupportsFragmentBarycentric(physicalDevice->metalDevice);
@@ -1617,7 +1802,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
 	limits.maxVertexInputBindings = 31;
 	limits.maxVertexInputAttributeOffset = 2047;
 	limits.maxVertexInputBindingStride = 2048;
-	limits.maxVertexOutputComponents = 124;
+	limits.maxVertexOutputComponents = kMaximumOutputComponents;
 	limits.maxTessellationGenerationLevel = 64;
 	limits.maxTessellationPatchSize = 32;
 	limits.maxTessellationControlPerVertexInputComponents = 128;
@@ -1629,7 +1814,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
 	limits.maxClipDistances = 8;
 	limits.maxCullDistances = 8;
 	limits.maxCombinedClipAndCullDistances = 8;
-	limits.maxFragmentInputComponents = 124;
+	limits.maxFragmentInputComponents = kMaximumOutputComponents;
 	limits.maxFragmentOutputAttachments = 8;
 	limits.maxFragmentDualSrcAttachments = 1;
 	limits.maxFragmentCombinedOutputResources = 128;
@@ -1652,7 +1837,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
 	limits.minUniformBufferOffsetAlignment = kResourceAlignment;
 	limits.minStorageBufferOffsetAlignment = 16;
 	limits.maxFramebufferWidth = limits.maxFramebufferHeight = 16384;
-	limits.maxFramebufferLayers = 2048;
+	limits.maxFramebufferLayers = kMaximumFramebufferLayers;
 	limits.framebufferColorSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
 	limits.framebufferDepthSampleCounts = limits.framebufferColorSampleCounts;
 	limits.framebufferStencilSampleCounts = limits.framebufferColorSampleCounts;
@@ -1731,6 +1916,9 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice 
 	}
 	properties->linearTilingFeatures = Lumen::MetalVulkan::FormatFeatures(format, VK_IMAGE_TILING_LINEAR);
 	properties->optimalTilingFeatures = Lumen::MetalVulkan::FormatFeatures(format, VK_IMAGE_TILING_OPTIMAL);
+    if ((format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT) &&
+        Lumen::MetalVulkan::SupportsNativeTextureAtomics(physicalDevice->metalDevice))
+        properties->optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
 	if (BytesPerCompressedBlock(format) != 0 &&
 	    SupportedFeatures(physicalDevice->metalDevice).textureCompressionBC == VK_FALSE)
 	{
@@ -1751,7 +1939,6 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties(VkPhysic
 	    ((flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0 && type != VK_IMAGE_TYPE_3D) ||
 	    (type == VK_IMAGE_TYPE_3D && (Lumen::MetalVulkan::FormatFeatures(format, tiling) &
 	                              VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0) ||
-	    (BytesPerCompressedBlock(format) != 0 && type != VK_IMAGE_TYPE_2D) ||
 	    !Lumen::MetalVulkan::ImageCreateFlagsSupported(format, flags) ||
 	    !Lumen::MetalVulkan::ImageUsageSupported(
         (flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) && format == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM :
@@ -1759,10 +1946,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties(VkPhysic
 	{
 		return VK_ERROR_FORMAT_NOT_SUPPORTED;
 	}
-	if (BytesPerCompressedBlock(format) != 0 &&
-	    SupportedFeatures(physicalDevice->metalDevice).textureCompressionBC == VK_FALSE)
+	if (BytesPerCompressedBlock(format) != 0)
 	{
-		return VK_ERROR_FORMAT_NOT_SUPPORTED;
+		// Metal supports native block-compressed volumes on Mac GPUs and
+		// Apple family 3 or newer, provided the device also supports BC.
+		if (SupportedFeatures(physicalDevice->metalDevice).textureCompressionBC == VK_FALSE ||
+		    type == VK_IMAGE_TYPE_1D ||
+		    (type == VK_IMAGE_TYPE_3D && !TARGET_OS_OSX && ![physicalDevice->metalDevice supportsFamily:MTLGPUFamilyApple3]))
+			return VK_ERROR_FORMAT_NOT_SUPPORTED;
 	}
 	*properties = {};
 	properties->maxExtent = type == VK_IMAGE_TYPE_3D ? VkExtent3D {2048, 2048, 2048} : VkExtent3D {16384, 16384, 1};
@@ -1787,7 +1978,9 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice physi
 	    VK_SUBGROUP_FEATURE_VOTE_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
 	    VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
 	    VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
-	const VkShaderStageFlags subgroupStages = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+	const bool meshSupported = Lumen::MetalVulkan::SupportsMeshShaders(physicalDevice->metalDevice);
+	const VkShaderStageFlags subgroupStages = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+	    (meshSupported ? VK_SHADER_STAGE_MESH_BIT_EXT : 0);
 	for (auto* next = static_cast<VkBaseOutStructure*>(properties->pNext); next != nullptr; next = next->pNext)
 	{
 		if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES)
@@ -1796,6 +1989,10 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice physi
 			reinterpret_cast<VkPhysicalDevicePushDescriptorPropertiesKHR*>(next)->maxPushDescriptors = 128;
 		else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_PROPERTIES_KHR)
 			reinterpret_cast<VkPhysicalDeviceFragmentShaderBarycentricPropertiesKHR*>(next)->triStripVertexOrderIndependentOfProvokingVertex = VK_FALSE;
+		else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT) {
+			Lumen::MetalVulkan::GetMeshShaderProperties(
+			    physicalDevice->metalDevice, *reinterpret_cast<VkPhysicalDeviceMeshShaderPropertiesEXT*>(next));
+		}
 		else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) {
 			auto* extended = reinterpret_cast<VkPhysicalDeviceVulkan11Properties*>(next);
 			extended->subgroupSize = subgroupSize;
@@ -1888,6 +2085,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
 		return VK_ERROR_LAYER_NOT_PRESENT;
 	}
 	bool fragmentBarycentricExtensionEnabled = false;
+	bool meshExtensionEnabled = false;
 	for (uint32_t index = 0; index < createInfo->enabledExtensionCount; ++index)
 	{
 		if (createInfo->ppEnabledExtensionNames == nullptr ||
@@ -1895,6 +2093,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
 		{
 			return VK_ERROR_EXTENSION_NOT_PRESENT;
 		}
+		meshExtensionEnabled |= std::strcmp(createInfo->ppEnabledExtensionNames[index], kMeshExtensionName) == 0;
 		fragmentBarycentricExtensionEnabled |=
 		    std::strcmp(createInfo->ppEnabledExtensionNames[index], VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME) == 0;
 	}
@@ -1906,6 +2105,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
 	}
 
 	bool fragmentShaderBarycentricEnabled = false;
+	bool meshShaderEnabled = false;
     for (auto* next = static_cast<const VkBaseInStructure*>(createInfo->pNext); next != nullptr; next = next->pNext) {
         if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
             if (!RequestedFeaturesSupported(&reinterpret_cast<const VkPhysicalDeviceFeatures2*>(next)->features,
@@ -1931,6 +2131,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
         } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT) {
             const auto* requested = reinterpret_cast<const VkPhysicalDeviceExtendedDynamicState2FeaturesEXT*>(next);
             if (requested->extendedDynamicState2LogicOp || requested->extendedDynamicState2PatchControlPoints) return VK_ERROR_FEATURE_NOT_PRESENT;
+		} else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT) {
+			const auto* requested = reinterpret_cast<const VkPhysicalDeviceMeshShaderFeaturesEXT*>(next);
+			if ((requested->meshShader && !meshExtensionEnabled) || requested->taskShader ||
+			    requested->multiviewMeshShader || requested->primitiveFragmentShadingRateMeshShader ||
+			    requested->meshShaderQueries) return VK_ERROR_FEATURE_NOT_PRESENT;
+			meshShaderEnabled = requested->meshShader != VK_FALSE;
 		} else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR) {
 			const auto* requested = reinterpret_cast<const VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR*>(next);
 			if (requested->fragmentShaderBarycentric &&
@@ -1973,6 +2179,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
 	created->physicalDevice = physicalDevice;
 	created->metalDevice = physicalDevice->metalDevice;
 	created->fragmentShaderBarycentricEnabled = fragmentShaderBarycentricEnabled;
+	created->meshExtensionEnabled = meshExtensionEnabled;
+	created->meshShaderEnabled = meshShaderEnabled;
 	for (uint32_t index = 0; index < queueCount; ++index)
 	{
 		auto queue = std::unique_ptr<VkQueue_T>(new (std::nothrow) VkQueue_T);
@@ -2033,7 +2241,8 @@ VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue(VkDevice device, uint32_t queueFamil
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* name)
 {
-	return device == VK_NULL_HANDLE || !device->alive.load(std::memory_order_acquire) ? nullptr : ResolveFunction(name);
+	return device == VK_NULL_HANDLE || !device->alive.load(std::memory_order_acquire) ||
+	       (IsMeshDrawEntry(name) && !device->meshExtensionEnabled) ? nullptr : ResolveFunction(name);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineCache(VkDevice device, const VkPipelineCacheCreateInfo* createInfo,
@@ -2526,7 +2735,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice device, VkSwapchai
 	}
 	swapchain->drawableRequest.reset();
 	swapchain->drawableRequestImageIndex = UINT32_MAX;
-	if (drawable == nil || swapchain->retired || swapchain->destroying ||
+	// UIKit can reset the Metal view's drawable size during layout. A drawable
+	// with different geometry cannot serve as the image described by this swapchain.
+	if (drawable == nil || drawable.texture.width != swapchain->extent.width ||
+	    drawable.texture.height != swapchain->extent.height || swapchain->retired || swapchain->destroying ||
 	    !swapchain->surface->alive.load(std::memory_order_acquire))
 	{
 		swapchain->states[selected] = Lumen::MetalVulkan::SwapchainImageState::Available;
@@ -2862,7 +3074,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice device, VkBuffer buffer, con
 	}
 	{
 		std::lock_guard lock(device->mutex);
-		device->deviceAddressBuffers.erase(buffer);
+		if (device->deviceAddressBuffers.erase(buffer)) ++device->deviceAddressGeneration;
 	}
 	buffer->alive.store(false, std::memory_order_release);
 	buffer->metalBuffer = nil;
@@ -2930,7 +3142,17 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL vkGetBufferDeviceAddress(VkDevice device,
 	{
 		buffer->gpuAddress = Lumen::MetalVulkan::QueryBufferAddressFromShader(device, buffer);
 	}
-	if (buffer->gpuAddress != 0) device->deviceAddressBuffers.insert(buffer);
+	if (buffer->gpuAddress != 0)
+	{
+		if (device->deviceAddressBuffers.insert(buffer).second) ++device->deviceAddressGeneration;
+		std::lock_guard bufferLock(buffer->mutex);
+		// Initialize once, before returning the first usable address. An epoch
+		// published after this load is observed by the next shadow access; an
+		// earlier operation cannot use an address that has not yet been exposed.
+		// Repeated address queries above must not reset a stale generation.
+		buffer->deviceAddressShadowEpoch = device->deviceAddressShadowEpoch.load(std::memory_order_acquire);
+		buffer->deviceAddressShadowRegistered = true;
+	}
 	return buffer->gpuAddress;
 }
 
@@ -3062,6 +3284,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory(VkDevice device, VkImage image,
 	descriptor.arrayLength = image->arrayLayers;
 	descriptor.sampleCount = static_cast<NSUInteger>(image->samples);
 	descriptor.usage = Lumen::MetalVulkan::ToMTLTextureUsage(image->usage) | MTLTextureUsagePixelFormatView;
+    if (@available(macOS 14.0, iOS 17.0, *)) {
+        if ((image->usage & VK_IMAGE_USAGE_STORAGE_BIT) && image->samples == VK_SAMPLE_COUNT_1_BIT &&
+            (descriptor.pixelFormat == MTLPixelFormatR32Sint || descriptor.pixelFormat == MTLPixelFormatR32Uint) &&
+            Lumen::MetalVulkan::SupportsNativeTextureAtomics(device->metalDevice))
+            descriptor.usage |= MTLTextureUsageShaderAtomic;
+    }
 	// Vulkan transfer clears use Metal attachment load actions, even for an
 	// image which is never bound as a Vulkan framebuffer. Compressed formats
 	// are deliberately excluded because Metal cannot render into them.
@@ -3089,7 +3317,10 @@ VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements2(VkDevice device, const 
 	for (auto* next = static_cast<VkBaseOutStructure*>(requirements->pNext); next != nullptr; next = next->pNext)
 		if (next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
 			auto* dedicated = reinterpret_cast<VkMemoryDedicatedRequirements*>(next);
-			dedicated->prefersDedicatedAllocation = VK_FALSE; dedicated->requiresDedicatedAllocation = VK_FALSE;
+			// A native texture owns its storage. Keeping its range out of a
+			// buffer allocation avoids backing those bytes again in an MTLBuffer.
+			dedicated->prefersDedicatedAllocation = VK_TRUE;
+			dedicated->requiresDedicatedAllocation = VK_FALSE;
 		}
 }
 
@@ -4022,6 +4253,8 @@ PFN_vkVoidFunction ResolveFunction(const char* name)
 	    LUMEN_VK_ENTRY(vkCmdSetPrimitiveTopology), LUMEN_VK_ENTRY(vkCmdSetDepthBoundsTestEnable),
 	    LUMEN_VK_ENTRY(vkCmdFillBuffer), LUMEN_VK_ENTRY(vkCmdDispatchIndirect),
 	    LUMEN_VK_ENTRY(vkCmdDrawIndirect), LUMEN_VK_ENTRY(vkCmdDrawIndexedIndirect),
+	    LUMEN_VK_ENTRY(vkCmdDrawMeshTasksEXT), LUMEN_VK_ENTRY(vkCmdDrawMeshTasksIndirectEXT),
+	    LUMEN_VK_ENTRY(vkCmdDrawMeshTasksIndirectCountEXT),
         LUMEN_VK_ENTRY(vkCmdDrawIndirectCount), LUMEN_VK_ENTRY(vkCmdDrawIndexedIndirectCount),
 	    LUMEN_VK_ENTRY(vkCmdBindPipeline), LUMEN_VK_ENTRY(vkCmdBindDescriptorSets),
 	    LUMEN_VK_ENTRY(vkCmdPushDescriptorSetKHR),
@@ -4089,6 +4322,11 @@ extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInst
 		return IsGlobalFunction(name) ? ResolveFunction(name) : nullptr;
 	}
 	if (instance != VK_NULL_HANDLE && !instance->alive.load(std::memory_order_acquire))
+	{
+		return nullptr;
+	}
+	if (IsMeshDrawEntry(name) && std::none_of(instance->physicalDevices.begin(), instance->physicalDevices.end(),
+	    [](const auto& physical) { return Lumen::MetalVulkan::SupportsMeshShaders(physical->metalDevice); }))
 	{
 		return nullptr;
 	}

@@ -64,6 +64,7 @@ struct TessCompile
 	uint32_t controlPoints = 0;
 	bool triangles = true;
 	bool deferNative = false;
+	MTLLanguageVersion languageVersion = MTLLanguageVersion2_3;
 	spirv_cross::CompilerMSL::Options::IndexType indexType = spirv_cross::CompilerMSL::Options::IndexType::None;
 	TessInterface input, output, patchInput, patchOutput;
 	std::string source, entry, outputType;
@@ -73,12 +74,13 @@ struct TessCompile
 #include "MetalSoftwareTessellatorSource.inc"
 
 // The native Metal interface supports one center-interpolated barycentric
-// builtin. The pinned MSL translator cannot represent PerVertexKHR, both
-// coordinate modes in one shader, or explicit interpolation of barycentrics.
+// builtin. Raw vertex inputs use a paired raster producer. The pinned MSL
+// translator cannot represent both coordinate modes or explicit interpolation.
 // Reject those forms before its no-exception error handler can abort. This is
 // a bounded backend contract, not a claim of complete Vulkan extension support.
 VkResult AdmitMetalShaderModule(VkDevice device, const uint32_t* words, size_t wordCount,
-                               bool& usesPhysicalAddresses)
+                               bool& usesPhysicalAddresses, bool& usesImageAtomics, bool& usesRawVertices,
+                               bool& usesMemoryBarrier)
 {
 	if (wordCount < 5 || words[0] != spv::MagicNumber) return VK_ERROR_INITIALIZATION_FAILED;
 	bool required = false, perVertex = false, memberBuiltin = false, groups = false, memberFragCoord = false;
@@ -98,6 +100,8 @@ VkResult AdmitMetalShaderModule(VkDevice device, const uint32_t* words, size_t w
 		const auto op = static_cast<spv::Op>(words[offset] & 0xffffu);
 		if (count == 0 || count > wordCount - offset) return VK_ERROR_INITIALIZATION_FAILED;
 		const auto* instruction = words + offset;
+        usesImageAtomics |= op == spv::OpImageTexelPointer;
+        usesMemoryBarrier |= op == spv::OpMemoryBarrier;
 		if (op == spv::OpCapability && count >= 2)
 		{
 			required |= instruction[1] == spv::CapabilityFragmentBarycentricKHR;
@@ -135,10 +139,11 @@ VkResult AdmitMetalShaderModule(VkDevice device, const uint32_t* words, size_t w
 		offset += count;
 	}
 	required |= perVertex;
+	usesRawVertices = perVertex;
 	if (!required) return VK_SUCCESS;
 	const char* reason = nullptr;
 	if (!device->fragmentShaderBarycentricEnabled) reason = "feature-not-enabled";
-	else if (perVertex) reason = "PerVertexKHR";
+	else if (perVertex && !Lumen::MetalVulkan::MetalCullDistanceSupported(device->metalDevice)) reason = "PerVertexKHR";
 	else if (memberBuiltin || groups) reason = "structured-or-grouped-interface";
 	else if (memberFragCoord && (coordinateModes & 1u) != 0) reason = "structured-reciprocal-W-input";
 	else if (barycentricVariables.size() > 1 || coordinateModes == 3) reason = "multiple-coordinate-inputs";
@@ -351,9 +356,16 @@ bool VertexSubgroupLaneRequested([[maybe_unused]] id<MTLDevice> device)
 	// older GPUs on the existing unsupported path.
 	return device != nil && [device supportsFamily:MTLGPUFamilyApple7];
 #elif TARGET_OS_OSX
+	// Gen5 uses this path for raster vertex shaders with SubgroupLocalInvocationId.
+#if defined(__aarch64__) && defined(LUMEN_PS5_NATIVE_METAL)
+	if (device == nil || ![device supportsFamily:MTLGPUFamilyApple7]) return false;
+	constexpr bool enabledByDefault = true;
+#else
+	constexpr bool enabledByDefault = false;
+#endif
 	static const bool requested = [] {
 		const char* value = std::getenv("LUMEN_METAL_VERTEX_SUBGROUP");
-		return value != nullptr && value[0] == '1' && value[1] == '\0';
+		return value == nullptr ? enabledByDefault : value[0] == '1' && value[1] == '\0';
 	}();
 	return requested;
 #else
@@ -410,12 +422,9 @@ void PrintCompletionPassReuseCounters(const char* phase)
 	std::fflush(stderr);
 }
 
-#if defined(__APPLE__) && defined(__aarch64__) && TARGET_OS_OSX && \
-    !TARGET_OS_IPHONE && defined(NDEBUG)
+// Setters only update the recording state; execution consumes draw/dispatch
+// snapshots on every native Metal target and in every build configuration.
 #define LUMEN_A64_METAL_STATE_ONLY_RECORD_ELISION_COMPILED 1
-#else
-#define LUMEN_A64_METAL_STATE_ONLY_RECORD_ELISION_COMPILED 0
-#endif
 
 struct DescriptorValue
 {
@@ -479,6 +488,7 @@ struct ReplayState
 	VkDeviceSize indexOffset = 0;
 	VkIndexType indexType = VK_INDEX_TYPE_UINT16;
 	std::vector<uint8_t> vertexPushConstants;
+	std::vector<uint8_t> meshPushConstants;
 	std::vector<uint8_t> fragmentPushConstants;
 	std::vector<uint8_t> computePushConstants;
 	std::vector<uint8_t> tessControlPushConstants;
@@ -521,12 +531,12 @@ MetalStateOnlyRecordElisionTelemetry gMetalStateOnlyRecordElisionTelemetry;
 bool MetalStateOnlyRecordElisionSelectorRequested()
 {
 #if LUMEN_A64_METAL_STATE_ONLY_RECORD_ELISION_COMPILED
-	// Freeze the exact-one selector before the first command-buffer mutation.
-	// Absent, empty, zero and malformed values retain the legacy replay path.
+	// Freeze before the first command-buffer mutation. Absent or exact one
+	// enables; zero, empty and malformed values retain the old recording path.
 	static const bool requested = []()
 	{
 		const char* value = std::getenv("LUMEN_A64_METAL_STATE_ONLY_RECORD_ELISION");
-		return value != nullptr && value[0] == '1' && value[1] == '\0';
+		return value == nullptr || (value[0] == '1' && value[1] == '\0');
 	}();
 	return requested;
 #else
@@ -637,13 +647,22 @@ constexpr MTLVertexFormat ToMTLVertexFormat(VkFormat format)
 	switch (format)
 	{
 		case VK_FORMAT_R32_SFLOAT: return MTLVertexFormatFloat;
+		case VK_FORMAT_R32_UINT: return MTLVertexFormatUInt;
 		case VK_FORMAT_R32G32_SFLOAT: return MTLVertexFormatFloat2;
 		case VK_FORMAT_R32G32B32_SFLOAT: return MTLVertexFormatFloat3;
 		case VK_FORMAT_R32G32B32A32_SFLOAT: return MTLVertexFormatFloat4;
 		case VK_FORMAT_R8G8B8A8_UNORM: return MTLVertexFormatUChar4Normalized;
 		case VK_FORMAT_R8G8B8A8_SNORM: return MTLVertexFormatChar4Normalized;
+		case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return MTLVertexFormatUInt1010102Normalized;
+		case VK_FORMAT_A2B10G10R10_SNORM_PACK32: return MTLVertexFormatInt1010102Normalized;
+		case VK_FORMAT_R8G8B8A8_UINT: return MTLVertexFormatUChar4;
+		case VK_FORMAT_R16_UINT: return MTLVertexFormatUShort;
 		case VK_FORMAT_R16G16_UNORM: return MTLVertexFormatUShort2Normalized;
+		case VK_FORMAT_R16G16_UINT: return MTLVertexFormatUShort2;
+		case VK_FORMAT_R16G16B16A16_UINT: return MTLVertexFormatUShort4;
+		case VK_FORMAT_R16G16_SFLOAT: return MTLVertexFormatHalf2;
 		case VK_FORMAT_R16G16B16A16_SFLOAT: return MTLVertexFormatHalf4;
+		case VK_FORMAT_R16G16B16A16_SNORM: return MTLVertexFormatShort4Normalized;
 		case VK_FORMAT_R16G16_SINT: return MTLVertexFormatShort2;
 		case VK_FORMAT_R16G16B16A16_SINT: return MTLVertexFormatShort4;
 		default: return MTLVertexFormatInvalid;
@@ -651,16 +670,25 @@ constexpr MTLVertexFormat ToMTLVertexFormat(VkFormat format)
 }
 
 static_assert(ToMTLVertexFormat(VK_FORMAT_R16G16_UNORM) == MTLVertexFormatUShort2Normalized);
+static_assert(ToMTLVertexFormat(VK_FORMAT_R32_UINT) == MTLVertexFormatUInt);
+static_assert(ToMTLVertexFormat(VK_FORMAT_R16_UINT) == MTLVertexFormatUShort);
+static_assert(ToMTLVertexFormat(VK_FORMAT_R16G16_UINT) == MTLVertexFormatUShort2);
+static_assert(ToMTLVertexFormat(VK_FORMAT_R16G16B16A16_UINT) == MTLVertexFormatUShort4);
+static_assert(ToMTLVertexFormat(VK_FORMAT_R16G16_SFLOAT) == MTLVertexFormatHalf2);
 static_assert(ToMTLVertexFormat(VK_FORMAT_R16G16B16A16_SFLOAT) == MTLVertexFormatHalf4);
 static_assert(ToMTLVertexFormat(VK_FORMAT_R16G16_SINT) == MTLVertexFormatShort2);
 static_assert(ToMTLVertexFormat(VK_FORMAT_R16G16B16A16_SINT) == MTLVertexFormatShort4);
 static_assert(ToMTLVertexFormat(VK_FORMAT_R16G16_SNORM) == MTLVertexFormatInvalid);
 static_assert(ToMTLVertexFormat(VK_FORMAT_R16G16_SSCALED) == MTLVertexFormatInvalid);
-static_assert(ToMTLVertexFormat(VK_FORMAT_R16G16B16A16_SNORM) == MTLVertexFormatInvalid);
+static_assert(ToMTLVertexFormat(VK_FORMAT_R16G16B16A16_SNORM) == MTLVertexFormatShort4Normalized);
 static_assert(ToMTLVertexFormat(VK_FORMAT_R16G16B16A16_SSCALED) == MTLVertexFormatInvalid);
 static_assert(ToMTLVertexFormat(VK_FORMAT_R32G32_SFLOAT) == MTLVertexFormatFloat2);
 static_assert(ToMTLVertexFormat(VK_FORMAT_R8G8B8A8_UNORM) == MTLVertexFormatUChar4Normalized);
 static_assert(ToMTLVertexFormat(VK_FORMAT_R8G8B8A8_SNORM) == MTLVertexFormatChar4Normalized);
+static_assert(ToMTLVertexFormat(VK_FORMAT_R8G8B8A8_UINT) == MTLVertexFormatUChar4);
+static_assert(ToMTLVertexFormat(VK_FORMAT_A2B10G10R10_UNORM_PACK32) == MTLVertexFormatUInt1010102Normalized);
+static_assert(ToMTLVertexFormat(VK_FORMAT_A2B10G10R10_SNORM_PACK32) == MTLVertexFormatInt1010102Normalized);
+static_assert(ToMTLVertexFormat(VK_FORMAT_A2R10G10B10_UNORM_PACK32) == MTLVertexFormatInvalid);
 
 MTLPrimitiveType ToMTLPrimitiveType(VkPrimitiveTopology topology)
 {
@@ -672,6 +700,17 @@ MTLPrimitiveType ToMTLPrimitiveType(VkPrimitiveTopology topology)
 		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: return MTLPrimitiveTypeTriangle;
 		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return MTLPrimitiveTypeTriangleStrip;
 		default: return MTLPrimitiveTypeTriangle;
+	}
+}
+
+MTLPrimitiveTopologyClass ToMTLTopologyClass(VkPrimitiveTopology topology)
+{
+	switch (ToMTLPrimitiveType(topology))
+	{
+		case MTLPrimitiveTypePoint: return MTLPrimitiveTopologyClassPoint;
+		case MTLPrimitiveTypeLine:
+		case MTLPrimitiveTypeLineStrip: return MTLPrimitiveTopologyClassLine;
+		default: return MTLPrimitiveTopologyClassTriangle;
 	}
 }
 
@@ -745,6 +784,7 @@ uint32_t BytesPerPixel(VkFormat format)
 		case VK_FORMAT_R32G32B32A32_UINT: return 16;
 		case VK_FORMAT_R32G32B32A32_SINT: return 16;
 		case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return 4;
+		case VK_FORMAT_A2B10G10R10_SNORM_PACK32: return 4;
 		case VK_FORMAT_A2B10G10R10_UINT_PACK32: return 4;
 		case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return 4;
 		case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return 4;
@@ -774,6 +814,23 @@ uint32_t BytesPerBlock(VkFormat format)
 		case VK_FORMAT_BC7_UNORM_BLOCK:
 		case VK_FORMAT_BC7_SRGB_BLOCK: return 16;
 		default: return 0;
+	}
+}
+
+// A Vulkan image copy preserves the encoded bytes. Metal's texture blit
+// requires equal pixel formats even for views that differ only in sRGB encoding.
+VkFormat LinearCopyFormat(VkFormat format)
+{
+	switch (format)
+	{
+		case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
+		case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+		case VK_FORMAT_BC1_RGB_SRGB_BLOCK: return VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+		case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+		case VK_FORMAT_BC2_SRGB_BLOCK: return VK_FORMAT_BC2_UNORM_BLOCK;
+		case VK_FORMAT_BC3_SRGB_BLOCK: return VK_FORMAT_BC3_UNORM_BLOCK;
+		case VK_FORMAT_BC7_SRGB_BLOCK: return VK_FORMAT_BC7_UNORM_BLOCK;
+		default: return format;
 	}
 }
 
@@ -912,6 +969,14 @@ VkExtent3D MipExtent(VkImage image, uint32_t mipLevel)
 	return {dimension(image->extent.width), dimension(image->extent.height), dimension(image->extent.depth)};
 }
 
+// Call after checking that the offset and extent fit in the selected mip.
+bool ValidCompressedRegion(VkOffset3D origin, VkExtent3D size, VkExtent3D mip)
+{
+	return (origin.x % 4 == 0 && origin.y % 4 == 0) &&
+	       (size.width % 4 == 0 || size.width == mip.width - static_cast<uint32_t>(origin.x)) &&
+	       (size.height % 4 == 0 || size.height == mip.height - static_cast<uint32_t>(origin.y));
+}
+
 VkResult ValidateBufferImageCopy(VkBuffer buffer, VkImage image, const VkBufferImageCopy& copy,
 	                             BufferImageTransfer* transfer, LinearLayout* layout)
 {
@@ -939,13 +1004,7 @@ VkResult ValidateBufferImageCopy(VkBuffer buffer, VkImage image, const VkBufferI
 		return VK_ERROR_INITIALIZATION_FAILED;
 
 	const uint32_t blockBytes = BytesPerBlock(image->format);
-	if (blockBytes != 0 &&
-	    ((static_cast<uint32_t>(copy.imageOffset.x) % 4u) != 0 ||
-	     (static_cast<uint32_t>(copy.imageOffset.y) % 4u) != 0 ||
-	     (copy.imageExtent.width % 4u != 0 &&
-	      static_cast<uint64_t>(copy.imageOffset.x) + copy.imageExtent.width != mipExtent.width) ||
-	     (copy.imageExtent.height % 4u != 0 &&
-	      static_cast<uint64_t>(copy.imageOffset.y) + copy.imageExtent.height != mipExtent.height)))
+	if (blockBytes != 0 && !ValidCompressedRegion(copy.imageOffset, copy.imageExtent, mipExtent))
 		return VK_ERROR_INITIALIZATION_FAILED;
 
 	const BufferImageTransfer resolvedTransfer =
@@ -1083,6 +1142,7 @@ bool BufferIsHostVisible(VkBuffer buffer)
 
 void InvalidateShadowRangeLocked(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size)
 {
+	Lumen::MetalVulkan::SynchronizeDeviceAddressShadowLocked(buffer);
 	if (size == 0)
 	{
 		return;
@@ -1105,6 +1165,7 @@ VkResult InvalidateGpuBufferWrite(VkBuffer buffer, VkDeviceSize offset, VkDevice
 		return VK_ERROR_INITIALIZATION_FAILED;
 	}
 	std::lock_guard lock(buffer->mutex);
+	Lumen::MetalVulkan::SynchronizeDeviceAddressShadowLocked(buffer);
 	if (BufferIsHostVisible(buffer))
 	{
 		buffer->hostGpuWriteSeen = true;
@@ -1118,6 +1179,7 @@ VkResult InvalidateGpuBufferWrite(VkBuffer buffer, VkDeviceSize offset, VkDevice
 
 VkResult ReplaceShadowRangeLocked(VkBuffer buffer, VkDeviceSize offset, const std::vector<uint8_t>& bytes)
 {
+	Lumen::MetalVulkan::SynchronizeDeviceAddressShadowLocked(buffer);
 	if (bytes.empty())
 	{
 		return VK_SUCCESS;
@@ -1170,6 +1232,7 @@ VkResult ReadBufferBytes(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size
 		return VK_ERROR_INITIALIZATION_FAILED;
 	}
 	std::lock_guard lock(buffer->mutex);
+	Lumen::MetalVulkan::SynchronizeDeviceAddressShadowLocked(buffer);
 	if (size == 0)
 	{
 		bytes->clear();
@@ -1241,6 +1304,7 @@ VkResult MirrorBufferCopy(VkBuffer source, VkBuffer destination, const VkBufferC
 {
 	{
 		std::lock_guard destinationLock(destination->mutex);
+		Lumen::MetalVulkan::SynchronizeDeviceAddressShadowLocked(destination);
 		if (BufferIsHostVisible(destination))
 		{
 			// This destination discards CPU shadows regardless of the source.
@@ -1253,6 +1317,7 @@ VkResult MirrorBufferCopy(VkBuffer source, VkBuffer destination, const VkBufferC
 	std::vector<uint8_t> bytes;
 	const VkResult readResult = ReadBufferBytes(source, copy.srcOffset, copy.size, &bytes);
 	std::lock_guard destinationLock(destination->mutex);
+	Lumen::MetalVulkan::SynchronizeDeviceAddressShadowLocked(destination);
 	if (BufferIsHostVisible(destination))
 	{
 		destination->hostGpuWriteSeen = true;
@@ -1393,6 +1458,7 @@ spv::ExecutionModel ToExecutionModel(VkShaderStageFlagBits stage)
 		case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT: return spv::ExecutionModelTessellationEvaluation;
 		case VK_SHADER_STAGE_FRAGMENT_BIT: return spv::ExecutionModelFragment;
 		case VK_SHADER_STAGE_COMPUTE_BIT: return spv::ExecutionModelGLCompute;
+		case VK_SHADER_STAGE_MESH_BIT_EXT: return spv::ExecutionModelMeshEXT;
 		default: return spv::ExecutionModelMax;
 	}
 }
@@ -1408,9 +1474,13 @@ void PrintMetalError(const char* operation, NSError* error)
 
 struct VkShaderModule_T
 {
+	uint64_t traceHash = 0;
 	VkDevice device = VK_NULL_HANDLE;
 	std::vector<uint32_t> words;
+	std::vector<Lumen::MetalVulkan::MetalRawVertexInput> rawVertexInputs;
 	bool usesPhysicalAddresses = false;
+    bool usesImageAtomics = false;
+    bool usesMemoryBarrier = false;
 	std::atomic<bool> alive {true};
 };
 
@@ -1477,7 +1547,17 @@ struct VkFramebuffer_T
 
 struct VkPipeline_T
 {
-	struct Tessellation
+	uint64_t traceProducer = 0, traceFragment = 0, traceCompute = 0;
+	struct VertexCapture
+	{
+		__strong id<MTLComputePipelineState> vertex[3] = {nil, nil, nil};
+		__strong MTLComputePipelineDescriptor* vertexDescriptors[3] = {nil, nil, nil};
+		std::vector<uint32_t> vertexBindings;
+		uint32_t vertexBufferBase = 0;
+		struct VertexVariant { __strong id<MTLComputePipelineState> state = nil; };
+		std::map<std::array<uint64_t, 17>, VertexVariant> vertexVariants;
+	};
+	struct Tessellation : VertexCapture
 	{
 		uint32_t inputPoints = 0, outputPoints = 0;
 		uint32_t vertexStride = 0, controlInputStride = 0, controlStride = 0, evaluationStride = 0;
@@ -1488,26 +1568,24 @@ struct VkPipeline_T
 		bool triangles = true;
 		std::string evaluationSource, evaluationEntry, evaluationOutputType;
 		TessInterface evaluationOutput;
-		__strong id<MTLComputePipelineState> vertex[3] = {nil, nil, nil};
-		__strong MTLComputePipelineDescriptor* vertexDescriptors[3] = {nil, nil, nil};
-		std::vector<uint32_t> vertexBindings;
-		uint32_t vertexBufferBase = 0;
-		struct VertexVariant { __strong id<MTLComputePipelineState> state = nil; };
-		std::map<std::array<uint64_t, 17>, VertexVariant> vertexVariants;
 		__strong id<MTLComputePipelineState> control = nil;
 		__strong id<MTLComputePipelineState> vertexBridge = nil, controlBridge = nil, patchBridge = nil;
 	};
 	std::unique_ptr<Tessellation> tessellation;
-	struct Cull
+	struct Cull : VertexCapture
 	{
-		__strong id<MTLComputePipelineState> vertex[3] = {nil, nil, nil};
 		uint32_t outputStride = 0;
 		bool negativeOneToOne = false;
+		bool canBatchInstances = false;
+		uint32_t groupSize = 1, noColorGroupSize = 1;
 		Lumen::MetalVulkan::MetalCullMeshShader mesh;
 		MetalTessellationCapture evaluation;
 		__strong id<MTLComputePipelineState> domain = nil, expandFactors = nil;
 	};
 	std::unique_ptr<Cull> cull;
+	bool guestMesh = false;
+	MTLSize meshThreads {1, 1, 1};
+	uint32_t meshPushConstantSize = 0;
 	VkDevice device = VK_NULL_HANDLE;
 	VkPipelineLayout layout = VK_NULL_HANDLE;
 	VkRenderPass renderPass = VK_NULL_HANDLE;
@@ -1521,7 +1599,7 @@ struct VkPipeline_T
 	__strong id meshDescriptor = nil;
 	__strong id<MTLFunction> vertexFunctionFlipped = nil;
 	std::unordered_set<VkDynamicState> dynamicStates;
-	struct RenderVariant { __strong id<MTLRenderPipelineState> state = nil; };
+	struct RenderVariant { __strong id<MTLRenderPipelineState> state = nil; uint32_t cullGroupSize = 1; };
 	std::map<std::array<uint64_t, 17>, RenderVariant> renderVariants;
 	std::mutex renderVariantMutex;
 	__strong id<MTLComputePipelineState> computeState = nil;
@@ -1555,11 +1633,48 @@ struct VkPipeline_T
 	bool passReuseResourcesReadOnly = false;
 	uint32_t vertexBufferBase = 0;
 	std::array<bool, 16> vertexBindingUsed {};
+	std::array<bool, 16> vertexBindingPerInstance {};
+	std::array<VkDeviceSize, 16> constantVertexStrides {};
 	MTLSize computeThreads {1, 1, 1};
 	std::atomic<bool> alive {true};
 };
 
 namespace {
+
+// Vulkan pipelines do not carry the guest shader name. Hashing the original
+// binary lets a diagnostic capture resolve the shader against its SPIR-V dump.
+uint64_t ShaderTraceHash(const uint32_t* words, size_t byteCount)
+{
+	const auto* bytes = reinterpret_cast<const uint8_t*>(words);
+	uint64_t hash = 14695981039346656037ull;
+	for (size_t i = 0; i < byteCount; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+	return hash;
+}
+
+void TraceGpuWork(Lumen::MetalVulkan::EncodingContext& context, id<MTLCommandEncoder> encoder,
+                  VkPipeline pipeline, const char* operation, uint64_t x, uint64_t y, uint64_t z,
+                  uint64_t groups = 0)
+{
+	if (context.traceId == 0) return;
+	++context.tracedCommands;
+	context.traceGroups += std::min(groups, UINT64_MAX - context.traceGroups);
+	NSString* marker = [NSString stringWithFormat:@"#%llu %s p=%p vs=%016llx ps=%016llx cs=%016llx n=%llu,%llu,%llu groups=%llu",
+	    context.tracedCommands, operation, pipeline, pipeline->traceProducer, pipeline->traceFragment,
+	    pipeline->traceCompute, x, y, z, groups];
+	context.traceLastWork = marker;
+	if (groups > context.traceLargestGroups) {
+		context.traceLargestGroups = groups;
+		context.traceLargestWork = marker;
+	}
+	if (encoder.label == nil) encoder.label = marker;
+	[encoder insertDebugSignpost:marker];
+}
+
+uint64_t TraceGridGroupCount(uint32_t x, uint32_t y, uint32_t z)
+{
+	const uint64_t xy = uint64_t(x) * y;
+	return z != 0 && xy > UINT64_MAX / z ? UINT64_MAX : xy * z;
+}
 
 bool RenderPassAllowsReuse(const VkRenderPassCreateInfo& info)
 {
@@ -1807,6 +1922,7 @@ struct CachedMetalDepthStencilState
 
 struct MetalDepthStencilStateCache
 {
+	static constexpr size_t kMaximumEntries = 4096;
 	std::mutex mutex;
 	std::unordered_map<MetalDepthStencilStateKey,
 	                   CachedMetalDepthStencilState,
@@ -1829,13 +1945,13 @@ MetalDepthStencilStateCacheTelemetry gMetalDepthStencilStateCacheTelemetry;
 
 bool MetalDepthStencilStateCacheSelectorRequested()
 {
-	// Cache identity and ownership are a process contract. Latch only the
-	// exact value "1" before the first lookup; every other value stays inert.
+	// Cache identity and ownership are a process contract. Absent or exact one
+	// enables; zero, empty and malformed values select uncached state creation.
 	static const bool requested = []()
 	{
 		const char* value =
 		    std::getenv("LUMEN_A64_METAL_DEPTH_STENCIL_STATE_CACHE");
-		return value != nullptr && value[0] == '1' && value[1] == '\0';
+		return value == nullptr || (value[0] == '1' && value[1] == '\0');
 	}();
 	return requested;
 }
@@ -1891,7 +2007,7 @@ MetalDepthStencilStateKey BuildMetalDepthStencilStateKey(
 	key.depthCompareFunction = static_cast<uint32_t>(
 	    source.depthTestEnable ? ToMTLCompareFunction(source.depthCompareOp)
 	                           : MTLCompareFunctionAlways);
-	key.depthWriteEnabled = source.depthWriteEnable == VK_TRUE;
+	key.depthWriteEnabled = source.depthTestEnable && source.depthWriteEnable;
 	key.stencilEnabled = source.stencilTestEnable == VK_TRUE;
 	if (key.stencilEnabled)
 	{
@@ -2195,12 +2311,42 @@ uint32_t MetalBufferCount(const std::vector<StageBinding>& bindings)
 	return count;
 }
 
+// Limit the Metal mesh payload to user varyings that can feed this fragment
+// entry point. Keep builtins, and leave complex location spans untouched.
+void LinkMeshOutputs(MetalSpirvCompiler& mesh, const VkPipelineShaderStageCreateInfo& fragmentStage)
+{
+	if (!fragmentStage.module || !fragmentStage.pName || mesh.get_execution_mode_bitset().get(spv::ExecutionModeXfb)) return;
+	spirv_cross::Compiler fragment(fragmentStage.module->words);
+	fragment.set_entry_point(fragmentStage.pName, spv::ExecutionModelFragment);
+	const auto inputs = fragment.get_shader_resources(fragment.get_active_interface_variables()).stage_inputs;
+	std::unordered_set<uint32_t> consumed;
+	for (const auto& input : inputs) {
+		const auto& type = fragment.get_type(input.type_id);
+		if (!fragment.has_decoration(input.id, spv::DecorationLocation) ||
+		    type.basetype == spirv_cross::SPIRType::Struct || type.width > 32 ||
+		    type.columns != 1 || !type.array.empty()) return;
+		consumed.insert(fragment.get_decoration(input.id, spv::DecorationLocation));
+	}
+	for (const auto& output : mesh.get_shader_resources().stage_outputs) {
+		const auto& type = mesh.get_type(output.type_id);
+		if (!mesh.has_decoration(output.id, spv::DecorationLocation) ||
+		    mesh.has_decoration(output.id, spv::DecorationBuiltIn) ||
+		    type.basetype == spirv_cross::SPIRType::Struct || type.width > 32 ||
+		    type.columns != 1 || type.array.size() != 1) continue;
+		const auto location = mesh.get_decoration(output.id, spv::DecorationLocation);
+		if (consumed.count(location) == 0)
+			mesh.mask_stage_output_by_location(location, mesh.get_decoration(output.id, spv::DecorationComponent));
+	}
+}
+
 VkResult CompileMetalFunction(VkDevice device, VkShaderModule module, VkPipelineLayout layout,
 	                          const VkPipelineShaderStageCreateInfo& stageInfo,
 	                          id<MTLFunction>* function, std::vector<StageBinding>* bindings,
 	                          MTLSize* localSize, uint32_t* pushConstantSize, uint32_t vertexInputFourComponentMask,
 	                          bool flipVertexY, bool sampleRateShading = false, uint32_t sampleMask = UINT32_MAX,
-	                          bool negativeOneToOne = false, TessCompile* tess = nullptr)
+	                          bool negativeOneToOne = false, TessCompile* tess = nullptr,
+	                          VkPrimitiveTopology* meshTopology = nullptr,
+	                          const VkPipelineShaderStageCreateInfo* meshFragment = nullptr)
 {
 	if (device == VK_NULL_HANDLE || module == VK_NULL_HANDLE || function == nullptr || bindings == nullptr ||
 	    !module->alive.load(std::memory_order_acquire) || module->device != device || stageInfo.pName == nullptr)
@@ -2224,7 +2370,7 @@ VkResult CompileMetalFunction(VkDevice device, VkShaderModule module, VkPipeline
 	// The Gen4 cache key predates specialization and multisample lowering.
 	// Keep its proven contract for ordinary shaders; compile these variants
 	// independently until their complete inputs are represented in the key.
-	const bool cacheRequested = tess == nullptr && MetalShaderFunctionCacheSelectorRequested() &&
+	const bool cacheRequested = tess == nullptr && stage != VK_SHADER_STAGE_MESH_BIT_EXT && MetalShaderFunctionCacheSelectorRequested() &&
 	                            stageInfo.pSpecializationInfo == nullptr && !sampleRateShading && sampleMask == UINT32_MAX && !negativeOneToOne;
 	const bool safeMath = cacheRequested && MetalSafeMathAvailable();
 	std::shared_ptr<MetalShaderFunctionCache> cache;
@@ -2255,6 +2401,7 @@ VkResult CompileMetalFunction(VkDevice device, VkShaderModule module, VkPipeline
 	MetalSpirvCompiler compiler(module->words);
 	compiler.vertexSubgroupLane = VertexSubgroupLaneRequested(device->metalDevice);
 	compiler.set_entry_point(stageInfo.pName, model);
+	if (stage == VK_SHADER_STAGE_MESH_BIT_EXT && meshFragment) LinkMeshOutputs(compiler, *meshFragment);
 	if (tess != nullptr && tess->mode != TessCompile::Mode::Vertex)
 	{
 		compiler.set_execution_mode(tess->triangles ? spv::ExecutionModeTriangles : spv::ExecutionModeQuads);
@@ -2294,7 +2441,8 @@ VkResult CompileMetalFunction(VkDevice device, VkShaderModule module, VkPipeline
 		compiledPushConstantSize = std::max(compiledPushConstantSize, static_cast<uint32_t>(size));
 	}
 	auto commonOptions = compiler.get_common_options();
-	const bool rasterVertex = stage == VK_SHADER_STAGE_VERTEX_BIT || stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+	const bool rasterVertex = stage == VK_SHADER_STAGE_VERTEX_BIT || stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT ||
+	                          stage == VK_SHADER_STAGE_MESH_BIT_EXT;
 	commonOptions.vertex.flip_vert_y = rasterVertex && flipVertexY;
 	commonOptions.vertex.fixup_clipspace = rasterVertex && negativeOneToOne;
 	compiler.set_common_options(commonOptions);
@@ -2302,7 +2450,59 @@ VkResult CompileMetalFunction(VkDevice device, VkShaderModule module, VkPipeline
 	mslOptions.platform = TARGET_OS_IPHONE ? spirv_cross::CompilerMSL::Options::iOS
 	                                      : spirv_cross::CompilerMSL::Options::macOS;
 	mslOptions.msl_version = spirv_cross::CompilerMSL::Options::make_msl_version(2, 3);
+	MTLLanguageVersion languageVersion = MTLLanguageVersion2_3;
+	if (stage == VK_SHADER_STAGE_MESH_BIT_EXT)
+	{
+		if (@available(macOS 13.0, iOS 16.0, *))
+		{
+			if (!device->meshShaderEnabled) return VK_ERROR_FEATURE_NOT_PRESENT;
+			VkPhysicalDeviceMeshShaderPropertiesEXT limits {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
+			Lumen::MetalVulkan::GetMeshShaderProperties(device->metalDevice, limits);
+			const auto vertices = compiler.get_execution_mode_argument(spv::ExecutionModeOutputVertices);
+			const auto primitives = compiler.get_execution_mode_argument(spv::ExecutionModeOutputPrimitivesEXT);
+			if (vertices == 0 || vertices > limits.maxMeshOutputVertices ||
+			    primitives == 0 || primitives > limits.maxMeshOutputPrimitives) return VK_ERROR_FEATURE_NOT_PRESENT;
+			for (auto* next = static_cast<const VkBaseInStructure*>(stageInfo.pNext); next; next = next->pNext)
+			{
+				if (next->sType != VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO ||
+				    reinterpret_cast<const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo*>(next)->requiredSubgroupSize != 32)
+					return VK_ERROR_FEATURE_NOT_PRESENT;
+			}
+			mslOptions.msl_version = spirv_cross::CompilerMSL::Options::make_msl_version(3, 0);
+			// The Metal mesh entry point cannot declare [[thread_execution_width]].
+			// Pipeline creation verifies the width used for subgroup operations.
+			mslOptions.fixed_subgroup_size = 32;
+			languageVersion = MTLLanguageVersion3_0;
+			if (meshTopology != nullptr)
+			{
+				const auto& modes = compiler.get_execution_mode_bitset();
+				*meshTopology = modes.get(spv::ExecutionModeOutputTrianglesEXT) ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST :
+				                modes.get(spv::ExecutionModeOutputLinesEXT) ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST :
+				                VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+			}
+		} else return VK_ERROR_FEATURE_NOT_PRESENT;
+	}
+	if (@available(macOS 14.0, iOS 17.0, *))
+	{
+		if (module->usesImageAtomics && Lumen::MetalVulkan::SupportsNativeTextureAtomics(device->metalDevice))
+		{
+			mslOptions.msl_version = spirv_cross::CompilerMSL::Options::make_msl_version(3, 1);
+			languageVersion = MTLLanguageVersion3_1;
+		}
+	}
 	mslOptions.enable_decoration_binding = false;
+	// MSL 3.2 distinguishes a per-invocation memory fence from a workgroup
+	// rendezvous. An OpMemoryBarrier may be reached by only some lanes.
+	if (@available(macOS 15.0, iOS 18.0, *))
+	{
+		if (module->usesMemoryBarrier && (stage == VK_SHADER_STAGE_COMPUTE_BIT || stage == VK_SHADER_STAGE_FRAGMENT_BIT) &&
+		    [device->metalDevice supportsFamily:MTLGPUFamilyApple1] &&
+		    (!module->usesImageAtomics || Lumen::MetalVulkan::SupportsNativeTextureAtomics(device->metalDevice)))
+		{
+			mslOptions.set_msl_version(3, 2);
+			languageVersion = MTLLanguageVersion3_2;
+		}
+	}
 	mslOptions.force_native_arrays = true;
 	mslOptions.buffer_size_buffer_index = kBufferSizeBufferIndex;
 	mslOptions.force_sample_rate_shading = stage == VK_SHADER_STAGE_FRAGMENT_BIT && sampleRateShading;
@@ -2328,7 +2528,7 @@ VkResult CompileMetalFunction(VkDevice device, VkShaderModule module, VkPipeline
 	compiler.set_msl_options(mslOptions);
 	if (stage == VK_SHADER_STAGE_VERTEX_BIT)
 	{
-		// Metal Char4Normalized must enter the stage as float4. SPIRV-Cross
+		// These four-channel normalized layouts enter the Metal stage as float4. SPIRV-Cross
 		// keeps the Vulkan/SPIR-V input at its logical width and narrows XYZ.
 		for (uint32_t location = 0; location < 31; ++location)
 		{
@@ -2361,7 +2561,7 @@ VkResult CompileMetalFunction(VkDevice device, VkShaderModule module, VkPipeline
 	compiler.add_msl_resource_binding(pushConstants);
 
 	MTLSize compiledLocalSize {1, 1, 1};
-	if (stage == VK_SHADER_STAGE_COMPUTE_BIT)
+	if (stage == VK_SHADER_STAGE_COMPUTE_BIT || stage == VK_SHADER_STAGE_MESH_BIT_EXT)
 	{
 		compiledLocalSize.width = std::max(1u, compiler.get_execution_mode_argument(spv::ExecutionModeLocalSize, 0));
 		compiledLocalSize.height = std::max(1u, compiler.get_execution_mode_argument(spv::ExecutionModeLocalSize, 1));
@@ -2405,6 +2605,7 @@ VkResult CompileMetalFunction(VkDevice device, VkShaderModule module, VkPipeline
 	const std::string entry = compiler.get_cleansed_entry_point_name(stageInfo.pName, model);
 	if (tess != nullptr)
 	{
+		tess->languageVersion = languageVersion;
 		tess->source = source;
 		tess->entry = entry;
 		tess->outputType = compiler.TessOutputType();
@@ -2432,7 +2633,7 @@ VkResult CompileMetalFunction(VkDevice device, VkShaderModule module, VkPipeline
 		return VK_ERROR_INVALID_SHADER_NV;
 	}
 	MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
-	options.languageVersion = MTLLanguageVersion2_3;
+	options.languageVersion = languageVersion;
 	if (@available(macOS 15.0, iOS 18.0, *))
 	{
 		options.mathMode = MTLMathModeSafe;
@@ -2523,14 +2724,85 @@ VkResult CreateTessBridge(VkDevice device, const TessInterface& producer, const 
 	return VK_SUCCESS;
 }
 
-void SetTessellationVertexLayout(MTLBufferLayoutDescriptor* layout, uint64_t stride, uint32_t indexVariant)
+void SetVertexLayout(MTLVertexBufferLayoutDescriptor* layout, VkDeviceSize stride, VkDeviceSize constantStride,
+                     bool perInstance)
 {
-	// Constant stage-in reads ignore stride, but Metal requires a nonzero
-	// descriptor stride and a zero step rate for that step function.
-	layout.stride = stride == 0 ? 4 : stride;
+	layout.stride = stride == 0 ? constantStride : stride;
+	layout.stepRate = stride == 0 ? 0 : 1;
+	layout.stepFunction = stride == 0 ? MTLVertexStepFunctionConstant :
+	    perInstance ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+}
+
+void SetTessellationVertexLayout(MTLBufferLayoutDescriptor* layout, VkDeviceSize stride,
+                                 VkDeviceSize constantStride, bool perInstance, uint32_t indexVariant)
+{
+	layout.stride = stride == 0 ? constantStride : stride;
 	layout.stepRate = stride == 0 ? 0 : 1;
 	layout.stepFunction = stride == 0 ? MTLStepFunctionConstant :
+	    perInstance ? MTLStepFunctionThreadPositionInGridY :
 	    indexVariant == 0 ? MTLStepFunctionThreadPositionInGridX : MTLStepFunctionThreadPositionInGridXIndexed;
+}
+
+VkResult CreateVertexCaptureState(VkPipeline pipeline, VkPipeline_T::VertexCapture& capture,
+                                 const VkPipelineVertexInputStateCreateInfo& vertexInput, uint32_t indexType,
+                                 id<MTLFunction> function, const std::vector<StageBinding>& bindings)
+{
+	NSError* error = nil;
+	const uint32_t vertexBufferBase = MetalBufferCount(bindings);
+	if (vertexBufferBase > kTessIndexBuffer) return VK_ERROR_FEATURE_NOT_PRESENT;
+	if (vertexInput.vertexAttributeDescriptionCount != 0)
+	{
+		if (indexType == 0) capture.vertexBufferBase = vertexBufferBase;
+		else if (vertexBufferBase != capture.vertexBufferBase) return VK_ERROR_FEATURE_NOT_PRESENT;
+
+		MTLStageInputOutputDescriptor* stageInput = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
+		stageInput.indexBufferIndex = kTessIndexBuffer;
+		stageInput.indexType = indexType == 2 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
+		std::array<bool, 16> bindingsUsed {};
+		for (uint32_t i = 0; i < vertexInput.vertexBindingDescriptionCount; ++i)
+		{
+			const auto& binding = vertexInput.pVertexBindingDescriptions[i];
+			const uint32_t metalIndex = vertexBufferBase + binding.binding;
+			if (binding.binding >= bindingsUsed.size() || bindingsUsed[binding.binding] ||
+			    (binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX && binding.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE) ||
+			    metalIndex >= kTessIndexBuffer)
+			{
+				std::fprintf(stderr,
+				    "[LUMEN_METAL] primitive vertex input rejected: binding=%u rate=%d Metal index=%u\n",
+				    binding.binding, static_cast<int>(binding.inputRate), metalIndex);
+				return VK_ERROR_FEATURE_NOT_PRESENT;
+			}
+			bindingsUsed[binding.binding] = true;
+			pipeline->vertexBindingPerInstance[binding.binding] = binding.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
+			if (indexType == 0) capture.vertexBindings.push_back(binding.binding);
+			SetTessellationVertexLayout(stageInput.layouts[metalIndex], binding.stride,
+			                            pipeline->constantVertexStrides[binding.binding],
+			                            pipeline->vertexBindingPerInstance[binding.binding], indexType);
+		}
+		for (uint32_t i = 0; i < vertexInput.vertexAttributeDescriptionCount; ++i)
+		{
+			const auto& attribute = vertexInput.pVertexAttributeDescriptions[i];
+			if (attribute.binding >= bindingsUsed.size() || !bindingsUsed[attribute.binding] || attribute.location >= 31) return VK_ERROR_INITIALIZATION_FAILED;
+			auto* native = stageInput.attributes[attribute.location];
+			// The Metal SDK assigns the same values to corresponding
+			// render vertex and compute stage-in attribute formats.
+			native.format = static_cast<MTLAttributeFormat>(ToMTLVertexFormat(attribute.format));
+			native.offset = attribute.offset;
+			native.bufferIndex = vertexBufferBase + attribute.binding;
+		}
+		MTLComputePipelineDescriptor* descriptor = [MTLComputePipelineDescriptor new];
+		descriptor.computeFunction = function;
+		descriptor.stageInputDescriptor = stageInput;
+		capture.vertex[indexType] = [pipeline->device->metalDevice newComputePipelineStateWithDescriptor:descriptor
+		    options:MTLPipelineOptionNone reflection:nil error:&error];
+		if (pipeline->dynamicStates.count(VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE)) capture.vertexDescriptors[indexType] = descriptor;
+	}
+	else
+	{
+		capture.vertex[indexType] = [pipeline->device->metalDevice newComputePipelineStateWithFunction:function error:&error];
+	}
+	if (capture.vertex[indexType] == nil) { PrintMetalError("primitive vertex capture", error); return VK_ERROR_INVALID_SHADER_NV; }
+	return VK_SUCCESS;
 }
 
 VkResult CompileTessellation(VkPipeline pipeline, const VkGraphicsPipelineCreateInfo& info, bool flipY,
@@ -2578,8 +2850,6 @@ VkResult CompileTessellation(VkPipeline pipeline, const VkGraphicsPipelineCreate
 	    modes.get(spv::ExecutionModeSpacingFractionalEven) ? MTLTessellationPartitionModeFractionalEven : MTLTessellationPartitionModeInteger;
 	tess->winding = modes.get(spv::ExecutionModeVertexOrderCw) ? MTLWindingClockwise : MTLWindingCounterClockwise;
 	const auto& vertexInput = *info.pVertexInputState;
-	const bool hasVertexInput = vertexInput.vertexAttributeDescriptionCount != 0;
-	const bool dynamicStride = pipeline->dynamicStates.count(VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE) != 0;
 	TessCompile vertexCompile, controlCompile, evalCompile;
 	controlCompile.mode = TessCompile::Mode::Control;
 	evalCompile.mode = TessCompile::Mode::Evaluation;
@@ -2597,56 +2867,8 @@ VkResult CompileTessellation(VkPipeline pipeline, const VkGraphicsPipelineCreate
 		    &bindings, nullptr, &pipeline->vertexPushConstantSize, vertexInputFourComponentMask,
 		    false, false, UINT32_MAX, false, &vertexCompile);
 		if (result != VK_SUCCESS) return result;
-		const uint32_t vertexBufferBase = MetalBufferCount(bindings);
-		if (vertexBufferBase > kTessIndexBuffer) return VK_ERROR_FEATURE_NOT_PRESENT;
-		if (hasVertexInput)
-		{
-			if (indexType == 0) tess->vertexBufferBase = vertexBufferBase;
-			else if (vertexBufferBase != tess->vertexBufferBase) return VK_ERROR_FEATURE_NOT_PRESENT;
-
-			MTLStageInputOutputDescriptor* stageInput = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
-			stageInput.indexBufferIndex = kTessIndexBuffer;
-			stageInput.indexType = indexType == 2 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
-			std::array<bool, 16> bindingsUsed {};
-			for (uint32_t i = 0; i < vertexInput.vertexBindingDescriptionCount; ++i)
-			{
-				const auto& binding = vertexInput.pVertexBindingDescriptions[i];
-				const uint32_t metalIndex = vertexBufferBase + binding.binding;
-				if (binding.binding >= bindingsUsed.size() || bindingsUsed[binding.binding] ||
-				    binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX || metalIndex >= kTessIndexBuffer)
-				{
-					std::fprintf(stderr,
-					    "[LUMEN_METAL] tessellation vertex input rejected: binding=%u rate=%d Metal index=%u\n",
-					    binding.binding, static_cast<int>(binding.inputRate), metalIndex);
-					return VK_ERROR_FEATURE_NOT_PRESENT;
-				}
-				bindingsUsed[binding.binding] = true;
-				if (indexType == 0) tess->vertexBindings.push_back(binding.binding);
-				SetTessellationVertexLayout(stageInput.layouts[metalIndex], binding.stride, indexType);
-			}
-			for (uint32_t i = 0; i < vertexInput.vertexAttributeDescriptionCount; ++i)
-			{
-				const auto& attribute = vertexInput.pVertexAttributeDescriptions[i];
-				if (!bindingsUsed[attribute.binding]) return VK_ERROR_INITIALIZATION_FAILED;
-				auto* native = stageInput.attributes[attribute.location];
-				// The Metal SDK assigns the same values to corresponding
-				// render vertex and compute stage-in attribute formats.
-				native.format = static_cast<MTLAttributeFormat>(ToMTLVertexFormat(attribute.format));
-				native.offset = attribute.offset;
-				native.bufferIndex = vertexBufferBase + attribute.binding;
-			}
-			MTLComputePipelineDescriptor* descriptor = [MTLComputePipelineDescriptor new];
-			descriptor.computeFunction = function;
-			descriptor.stageInputDescriptor = stageInput;
-			tess->vertex[indexType] = [pipeline->device->metalDevice newComputePipelineStateWithDescriptor:descriptor
-			    options:MTLPipelineOptionNone reflection:nil error:&error];
-			if (dynamicStride) tess->vertexDescriptors[indexType] = descriptor;
-		}
-		else
-		{
-			tess->vertex[indexType] = [pipeline->device->metalDevice newComputePipelineStateWithFunction:function error:&error];
-		}
-		if (tess->vertex[indexType] == nil) { PrintMetalError("tessellation vertex capture", error); return VK_ERROR_INVALID_SHADER_NV; }
+		const auto native = CreateVertexCaptureState(pipeline, *tess, vertexInput, indexType, function, bindings);
+		if (native != VK_SUCCESS) return native;
 		if (indexType == 0) allBindings->insert(allBindings->end(), bindings.begin(), bindings.end());
 	}
 	id<MTLFunction> controlFunction = nil;
@@ -2686,7 +2908,8 @@ VkResult CompileTessellation(VkPipeline pipeline, const VkGraphicsPipelineCreate
 		pipeline->cull = std::make_unique<VkPipeline_T::Cull>();
 		pipeline->cull->negativeOneToOne = negativeOneToOne;
 		result = CreateMetalTessellationCapture(pipeline->device->metalDevice, tess->evaluationSource,
-		    tess->evaluationEntry, tess->evaluationOutputType, tess->triangles, &pipeline->cull->evaluation);
+		    tess->evaluationEntry, tess->evaluationOutputType, tess->triangles, evalCompile.languageVersion,
+		    &pipeline->cull->evaluation);
 		if (result != VK_SUCCESS) return result;
 		pipeline->cull->outputStride = pipeline->cull->evaluation.outputStride;
 		if (pipeline->cull->outputStride != tess->evaluationOutput.stride) return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -2722,22 +2945,16 @@ VkResult CompileTessellation(VkPipeline pipeline, const VkGraphicsPipelineCreate
 	return VK_SUCCESS;
 }
 
-bool ShaderWritesCullDistance(const VkPipelineShaderStageCreateInfo& stage)
-{
-	spirv_cross::Compiler compiler(stage.module->words);
-	compiler.set_entry_point(stage.pName, ToExecutionModel(static_cast<VkShaderStageFlagBits>(stage.stage)));
-	compiler.update_active_builtins();
-	return compiler.has_active_builtin(spv::BuiltInCullDistance, spv::StorageClassOutput);
-}
-
 VkResult CompileCullVertex(VkPipeline pipeline, const VkPipelineShaderStageCreateInfo& stage,
-                           bool negativeOneToOne, std::vector<StageBinding>* bindings)
+                           bool negativeOneToOne, std::vector<StageBinding>* bindings,
+                           const std::vector<Lumen::MetalVulkan::MetalRawVertexInput>& rawInputs,
+                           const VkPipelineVertexInputStateCreateInfo& vertexInput,
+                           uint32_t vertexInputFourComponentMask)
 {
 	if (!Lumen::MetalVulkan::MetalCullDistanceSupported(pipeline->device->metalDevice)) return VK_ERROR_FEATURE_NOT_PRESENT;
 	pipeline->cull = std::make_unique<VkPipeline_T::Cull>();
 	pipeline->cull->negativeOneToOne = negativeOneToOne;
 	TessCompile capture;
-	NSError* error = nil;
 	for (uint32_t index = 0; index < 3; ++index)
 	{
 		capture.indexType = index == 0 ? spirv_cross::CompilerMSL::Options::IndexType::None :
@@ -2745,19 +2962,21 @@ VkResult CompileCullVertex(VkPipeline pipeline, const VkPipelineShaderStageCreat
 		id<MTLFunction> function = nil;
 		std::vector<StageBinding> stageBindings;
 		const auto result = CompileMetalFunction(pipeline->device, stage.module, pipeline->layout, stage, &function,
-		    &stageBindings, nullptr, &pipeline->vertexPushConstantSize, 0, false, false, UINT32_MAX, false, &capture);
+		    &stageBindings, nullptr, &pipeline->vertexPushConstantSize, vertexInputFourComponentMask, false, false, UINT32_MAX, false, &capture);
 		if (result != VK_SUCCESS) return result;
-		if (MetalBufferCount(stageBindings) > kTessIndexBuffer) return VK_ERROR_FEATURE_NOT_PRESENT;
-		pipeline->cull->vertex[index] = [pipeline->device->metalDevice newComputePipelineStateWithFunction:function error:&error];
-		if (pipeline->cull->vertex[index] == nil) { PrintMetalError("cull vertex capture", error); return VK_ERROR_INVALID_SHADER_NV; }
+		const auto native = CreateVertexCaptureState(pipeline, *pipeline->cull, vertexInput, index, function, stageBindings);
+		if (native != VK_SUCCESS) return native;
 		if (index == 0) *bindings = std::move(stageBindings);
 	}
 	pipeline->cull->outputStride = capture.output.stride;
 	std::vector<Lumen::MetalVulkan::MetalCullOutputField> fields;
 	for (const auto& field: capture.output.fields) fields.push_back({field.name, field.key, field.interpolationFlags});
 	std::string diagnostic;
+	VkPhysicalDeviceMeshShaderPropertiesEXT limits {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
+	Lumen::MetalVulkan::GetMeshShaderProperties(pipeline->device->metalDevice, limits);
+	const bool allowBatch = Lumen::MetalVulkan::CanBatchMetalCull(pipeline->topology, capture.output.stride, rawInputs.size(), limits);
 	const auto result = Lumen::MetalVulkan::CreateMetalCullMeshShader(pipeline->device->metalDevice, capture.source,
-	    capture.outputType, fields, pipeline->topology, &pipeline->cull->mesh, &diagnostic);
+	    capture.outputType, fields, pipeline->topology, &pipeline->cull->mesh, &diagnostic, rawInputs, allowBatch);
 	if (result != VK_SUCCESS) std::fprintf(stderr, "[LUMEN_METAL] cull mesh: %s\n", diagnostic.c_str());
 	return result;
 }
@@ -2799,7 +3018,8 @@ id<MTLDepthStencilState> CreateDepthStencilStateUncached(
 }
 
 id<MTLDepthStencilState> GetDepthStencilState(
-	VkPipeline pipeline, const ResolvedStencilState& resolved)
+	VkPipeline pipeline, const ResolvedStencilState& resolved,
+	const VkPipelineDepthStencilStateCreateInfo* dynamicSource = nullptr)
 {
 #if LUMEN_A64_METAL_DEPTH_STENCIL_STATE_CACHE_COMPILED
 	if (MetalDepthStencilStateCacheSelectorRequested())
@@ -2813,7 +3033,7 @@ id<MTLDepthStencilState> GetDepthStencilState(
 			return nil;
 		}
 		const MetalDepthStencilStateKey key = BuildMetalDepthStencilStateKey(
-		    pipeline->depthStencil, resolved);
+		    dynamicSource ? *dynamicSource : pipeline->depthStencil, resolved);
 		std::lock_guard cacheLock(cache->mutex);
 		const auto found = cache->entries.find(key);
 		if (found != cache->entries.end())
@@ -2824,20 +3044,25 @@ id<MTLDepthStencilState> GetDepthStencilState(
 
 		telemetry.miss.fetch_add(1, std::memory_order_relaxed);
 		id<MTLDepthStencilState> created =
-		    CreateDepthStencilStateUncached(pipeline, resolved);
+		    CreateDepthStencilStateUncached(pipeline, resolved, dynamicSource);
 		if (created == nil)
 		{
 			telemetry.error.fetch_add(1, std::memory_order_relaxed);
 			return nil;
 		}
-		CachedMetalDepthStencilState entry;
-		entry.state = created;
-		cache->entries.emplace(key, std::move(entry));
+		// Bound device-owned state without evicting entries used by an active
+		// encoder. Above the cap, preserve the ordinary uncached Metal lifetime.
+		if (cache->entries.size() < MetalDepthStencilStateCache::kMaximumEntries)
+		{
+			CachedMetalDepthStencilState entry;
+			entry.state = created;
+			cache->entries.emplace(key, std::move(entry));
+		}
 		telemetry.create.fetch_add(1, std::memory_order_relaxed);
 		return created;
 	}
 #endif
-	return CreateDepthStencilStateUncached(pipeline, resolved);
+	return CreateDepthStencilStateUncached(pipeline, resolved, dynamicSource);
 }
 
 VkResult BindDescriptorResources(Lumen::MetalVulkan::EncodingContext& context, const std::shared_ptr<ReplayState>& state,
@@ -2852,66 +3077,158 @@ void DeclareDeviceAddressResources(VkPipeline pipeline, Lumen::MetalVulkan::Enco
 		stages |= MTLRenderStageVertex;
 	if (addressStages & VK_SHADER_STAGE_FRAGMENT_BIT)
 		stages |= MTLRenderStageFragment;
+	if (@available(macOS 13.0, iOS 16.0, *))
+		if (addressStages & VK_SHADER_STAGE_MESH_BIT_EXT) stages |= MTLRenderStageMesh;
 
 	// Physical pointers can reach buffers absent from the descriptor set. Metal
 	// needs explicit residency/hazard declarations for every such allocation.
 	const auto device = pipeline->device;
+	static const bool lazyShadows = [] {
+		const char* value = std::getenv("LUMEN_METAL_LAZY_BDA_SHADOW_INVALIDATION");
+		return value == nullptr || std::strcmp(value, "1") == 0;
+	}();
+	// Serialize first address registration with this publication. The common
+	// non-physical path takes one constant-time lock, without a registry scan.
 	std::lock_guard lock(device->mutex);
-	for (const auto buffer : device->deviceAddressBuffers)
+	if (lazyShadows)
 	{
-		if (buffer->metalBuffer == nil) continue;
-		if (context.renderEncoder != nil && stages != 0)
-			[context.renderEncoder useResource:buffer->metalBuffer usage:MTLResourceUsageRead | MTLResourceUsageWrite
-			                          stages:stages];
-		if (context.computeEncoder != nil && addressStages != 0)
-			[context.computeEncoder useResource:buffer->metalBuffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
-		// Replay also uses this path to discard CPU shadows. Keep its
-		// conservative invalidation independent of Metal residency.
-		std::lock_guard bufferLock(buffer->mutex);
-		buffer->hostGpuWriteSeen = true;
-		buffer->cpuShadowRanges.clear();
+		// Preserve conservative invalidation even for shaders whose module has
+		// no physical-address capability. Residency still uses the exact stage
+		// mask below. Shadow readers/writers observe this without scanning all
+		// registered allocations or taking their mutexes on every draw.
+		device->deviceAddressShadowEpoch.fetch_add(1, std::memory_order_acq_rel);
+		if (addressStages == 0) return;
 	}
+	if (context.addressRenderGeneration != device->deviceAddressGeneration)
+	{
+		context.addressRenderGeneration = device->deviceAddressGeneration;
+		context.addressRenderStages = 0;
+	}
+	const MTLRenderStages missingStages = stages & ~context.addressRenderStages;
+	const bool declareRender = context.renderEncoder != nil && missingStages != 0;
+	const bool declareCompute = context.computeEncoder != nil && addressStages != 0 &&
+	    context.addressComputeGeneration != device->deviceAddressGeneration;
+	if (!declareRender && !declareCompute && lazyShadows) return;
+
+	if (declareRender || declareCompute)
+	{
+		// Encoders declare the same native allocations until an address is
+		// registered or retired. Build the deduplicated list once per change.
+		auto& allocations = device->deviceAddressAllocations;
+		if (device->deviceAddressAllocationGeneration != device->deviceAddressGeneration)
+		{
+			allocations.clear();
+			std::unordered_set<void*> unique;
+			for (const auto buffer : device->deviceAddressBuffers)
+			{
+				id<MTLBuffer> resource = buffer->metalBuffer;
+				if (resource != nil && unique.insert((__bridge void*)resource).second)
+					allocations.push_back(resource);
+			}
+			device->deviceAddressAllocationGeneration = device->deviceAddressGeneration;
+		}
+		const auto usage = MTLResourceUsageRead | MTLResourceUsageWrite;
+		for (size_t offset = 0; offset < allocations.size(); offset += 128)
+		{
+			const auto count = std::min<size_t>(128, allocations.size() - offset);
+			auto* batch = allocations.data() + offset;
+			if (declareRender) [context.renderEncoder useResources:batch count:count usage:usage stages:missingStages];
+			if (declareCompute) [context.computeEncoder useResources:batch count:count usage:usage];
+		}
+	}
+	if (!lazyShadows)
+	{
+		for (const auto buffer : device->deviceAddressBuffers)
+		{
+			if (buffer->metalBuffer == nil) continue;
+			std::lock_guard bufferLock(buffer->mutex);
+			buffer->hostGpuWriteSeen = true;
+			buffer->cpuShadowRanges.clear();
+		}
+	}
+	if (declareRender) context.addressRenderStages |= missingStages;
+	if (declareCompute) context.addressComputeGeneration = device->deviceAddressGeneration;
 }
 
-id<MTLRenderPipelineState> ResolveRenderState(VkPipeline pipeline, const ReplayState& state)
+id<MTLRenderPipelineState> CreateMeshRenderState(VkPipeline pipeline, MTLMeshRenderPipelineDescriptor* descriptor,
+                                                uint32_t& groupSize, NSError** error) API_AVAILABLE(macos(13.0), ios(16.0))
 {
-	const bool dynamicStride = pipeline->dynamicStates.count(VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE) != 0;
+	groupSize = 1;
+	if (pipeline->cull && pipeline->cull->mesh.batchedFunction != nil)
+	{
+		constexpr uint32_t width = Lumen::MetalVulkan::kCullPrimitivesPerGroup;
+		descriptor.meshFunction = pipeline->cull->mesh.batchedFunction;
+		descriptor.maxTotalThreadsPerMeshThreadgroup = width;
+		id<MTLRenderPipelineState> batched = [pipeline->device->metalDevice newRenderPipelineStateWithMeshDescriptor:descriptor
+		    options:MTLPipelineOptionNone reflection:nil error:nil];
+		// Prefix compaction is confined to one SIMD group, including the final partial batch.
+		if (batched != nil && batched.meshThreadExecutionWidth >= width && batched.maxTotalThreadsPerMeshThreadgroup >= width)
+		{
+			groupSize = width;
+			return batched;
+		}
+		descriptor.meshFunction = pipeline->cull->mesh.function;
+		descriptor.maxTotalThreadsPerMeshThreadgroup = 1;
+	}
+	return [pipeline->device->metalDevice newRenderPipelineStateWithMeshDescriptor:descriptor
+	    options:MTLPipelineOptionNone reflection:nil error:error];
+}
+
+id<MTLRenderPipelineState> ResolveRenderState(VkPipeline pipeline, const ReplayState& state, uint32_t* cullGroupSize)
+{
+	const bool dynamicStride = !pipeline->guestMesh && pipeline->dynamicStates.count(VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE) != 0;
 	const bool dynamicDiscard = pipeline->dynamicStates.count(VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE) != 0;
 	const bool dynamicCull = pipeline->dynamicStates.count(VK_DYNAMIC_STATE_CULL_MODE) != 0;
-	if (!pipeline->viewportDynamic && !dynamicStride && !dynamicDiscard && !dynamicCull)
+	const bool dynamicTopology = !pipeline->guestMesh && pipeline->dynamicStates.count(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY) != 0;
+	const auto topology = dynamicTopology ? state.topology : pipeline->topology;
+	const bool changeTopologyClass = dynamicTopology && !pipeline->tessellation && !pipeline->cull &&
+	                                 ToMTLTopologyClass(topology) != ToMTLTopologyClass(pipeline->topology);
+	if (!pipeline->viewportDynamic && !dynamicStride && !dynamicDiscard && !dynamicCull && !changeTopologyClass)
+	{
+		if (cullGroupSize && pipeline->cull)
+			*cullGroupSize = state.colorWriteEnabled ? pipeline->cull->groupSize : pipeline->cull->noColorGroupSize;
 		return state.colorWriteEnabled ? pipeline->renderState : pipeline->renderStateNoColor;
+	}
 	std::array<uint64_t, 17> key{};
 	if (dynamicStride)
 		for (size_t i = 0; i < state.vertexStrides.size(); ++i)
 			if (pipeline->vertexBindingUsed[i]) key[i] = state.vertexStrides[i];
 	const bool flipY = pipeline->viewportDynamic && (pipeline->viewportArrayMode || state.viewport.height >= 0);
-	const auto topology = pipeline->dynamicStates.count(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY) ? state.topology : pipeline->topology;
     const bool triangles = topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP || topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
                            (topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST && pipeline->tessellation != nullptr);
     const bool discard = (dynamicDiscard && state.rasterizerDiscard) ||
                          (dynamicCull && triangles && state.cullMode == VK_CULL_MODE_FRONT_AND_BACK);
 	key[16] = (state.colorWriteEnabled ? 1 : 0) | (flipY ? 2 : 0) | (discard ? 4 : 0);
+	if (changeTopologyClass) key[16] |= static_cast<uint64_t>(ToMTLTopologyClass(topology)) << 3;
 	std::lock_guard lock(pipeline->renderVariantMutex);
 	const auto found = pipeline->renderVariants.find(key);
-	if (found != pipeline->renderVariants.end()) return found->second.state;
-	if (pipeline->cull)
+	if (found != pipeline->renderVariants.end())
+	{
+		if (cullGroupSize) *cullGroupSize = found->second.cullGroupSize;
+		return found->second.state;
+	}
+	if (pipeline->cull || pipeline->guestMesh)
 	{
 		if (@available(macOS 13.0, iOS 16.0, *))
 		{
 			MTLMeshRenderPipelineDescriptor* descriptor = [pipeline->meshDescriptor copy];
+			if (pipeline->guestMesh && flipY) descriptor.meshFunction = pipeline->vertexFunctionFlipped;
 			if (discard) descriptor.rasterizationEnabled = NO;
 			if (!state.colorWriteEnabled)
 				for (size_t i = 0; i < 8; ++i) descriptor.colorAttachments[i].writeMask = MTLColorWriteMaskNone;
 			NSError* error = nil;
-			id<MTLRenderPipelineState> native = [pipeline->device->metalDevice newRenderPipelineStateWithMeshDescriptor:descriptor
-			    options:MTLPipelineOptionNone reflection:nil error:&error];
-			if (native == nil) { PrintMetalError("dynamic cull mesh pipeline", error); return nil; }
-			pipeline->renderVariants.emplace(key, VkPipeline_T::RenderVariant{native});
+			uint32_t groupSize;
+			id<MTLRenderPipelineState> native = CreateMeshRenderState(pipeline, descriptor, groupSize, &error);
+			if (native == nil) { PrintMetalError("dynamic mesh pipeline", error); return nil; }
+			if (pipeline->guestMesh && native.meshThreadExecutionWidth != 32) return nil;
+			pipeline->renderVariants.emplace(key, VkPipeline_T::RenderVariant{native, groupSize});
+			if (cullGroupSize) *cullGroupSize = groupSize;
 			return native;
 		}
 		return nil;
 	}
 	MTLRenderPipelineDescriptor* descriptor = [pipeline->renderDescriptor copy];
+	if (changeTopologyClass) descriptor.inputPrimitiveTopology = ToMTLTopologyClass(topology);
 	if (flipY) descriptor.vertexFunction = pipeline->vertexFunctionFlipped;
 	if (discard) descriptor.rasterizationEnabled = NO;
 	if (dynamicStride)
@@ -2921,9 +3238,8 @@ id<MTLRenderPipelineState> ResolveRenderState(VkPipeline pipeline, const ReplayS
 		{
 			if (!pipeline->vertexBindingUsed[i]) continue;
 			auto* layout = descriptor.vertexDescriptor.layouts[pipeline->vertexBufferBase + i];
-			layout.stride = state.vertexStrides[i];
-			if (state.vertexStrides[i] == 0) layout.stepFunction = MTLVertexStepFunctionConstant;
-			else if (layout.stepFunction == MTLVertexStepFunctionConstant) layout.stepFunction = MTLVertexStepFunctionPerVertex;
+			SetVertexLayout(layout, state.vertexStrides[i], pipeline->constantVertexStrides[i],
+			                pipeline->vertexBindingPerInstance[i]);
 		}
 	}
 	if (!state.colorWriteEnabled)
@@ -2956,8 +3272,10 @@ VkResult BindPushConstants(const std::vector<uint8_t>& constants, uint32_t decla
 	return VK_SUCCESS;
 }
 
+#include "MetalColorAttachmentAlias.inc"
+
 VkResult ApplyGraphicsState(Lumen::MetalVulkan::EncodingContext& context, const std::shared_ptr<ReplayState>& state,
-	                       bool drawConsumer = false)
+	                       bool drawConsumer = false, uint32_t* cullGroupSize = nullptr)
 {
 	// Vulkan setters may precede every other required state/resource binding.
 	// Preserve their recorded snapshots, but consume native state only at a
@@ -2973,15 +3291,33 @@ VkResult ApplyGraphicsState(Lumen::MetalVulkan::EncodingContext& context, const 
 	{
 		return VK_ERROR_DEVICE_LOST;
 	}
+	if (context.colorAlias.view)
+		if (const auto result = TrackColorAliasDraw(context,*state); result != VK_SUCCESS) return result;
+	// A pass without attachments takes its raster sample count from the
+	// pipeline, which Vulkan allows the application to bind after beginning it.
+	auto* pass = context.retainedRenderDescriptor;
+	NSUInteger samples = pipeline->renderDescriptor.rasterSampleCount;
+	if (@available(macOS 13.0, iOS 16.0, *))
+		if (pipeline->guestMesh) samples = ((MTLMeshRenderPipelineDescriptor*)pipeline->meshDescriptor).rasterSampleCount;
+	if (pass.defaultRasterSampleCount != 0 && pass.defaultRasterSampleCount != samples)
+	{
+		Lumen::MetalVulkan::EndRenderEncoding(context);
+		pass.defaultRasterSampleCount = samples;
+		if (const auto result = Lumen::MetalVulkan::BeginRenderEncoding(context, pass); result != VK_SUCCESS)
+			return result;
+		++context.physicalRenderEncoders;
+	}
 	if (pipeline->viewportDynamic && !state->viewportSet) return drawConsumer ? VK_ERROR_INITIALIZATION_FAILED : VK_SUCCESS;
-	id<MTLRenderPipelineState> renderState = ResolveRenderState(pipeline, *state);
+	id<MTLRenderPipelineState> renderState = ResolveRenderState(pipeline, *state, cullGroupSize);
 	if (renderState == nil)
 	{
 		return VK_ERROR_FEATURE_NOT_PRESENT;
 	}
 	[context.renderEncoder setRenderPipelineState:renderState];
 	VkShaderStageFlags executingStages = VK_SHADER_STAGE_FRAGMENT_BIT;
-	if (!pipeline->cull)
+	if (pipeline->guestMesh)
+		executingStages |= VK_SHADER_STAGE_MESH_BIT_EXT;
+	else if (!pipeline->cull)
 		executingStages |= pipeline->tessellation ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT;
 	DeclareDeviceAddressResources(pipeline, context, executingStages);
 	const auto dynamic = [&](VkDynamicState value) { return pipeline->dynamicStates.count(value) != 0; };
@@ -3057,8 +3393,7 @@ VkResult ApplyGraphicsState(Lumen::MetalVulkan::EncodingContext& context, const 
 		if (dynamic(VK_DYNAMIC_STATE_DEPTH_COMPARE_OP)) depth.depthCompareOp = state->depthCompare;
 		if (dynamic(VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE)) depth.stencilTestEnable = state->stencilTest;
 		if (dynamic(VK_DYNAMIC_STATE_STENCIL_OP)) { depth.front = state->frontStencil; depth.back = state->backStencil; }
-		id<MTLDepthStencilState> depthState = dynamicDepth ? CreateDepthStencilStateUncached(pipeline, resolved, &depth)
-		                                                : GetDepthStencilState(pipeline, resolved);
+		id<MTLDepthStencilState> depthState = GetDepthStencilState(pipeline, resolved, dynamicDepth ? &depth : nullptr);
 		if (depthState == nil)
 		{
 			return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -3083,7 +3418,19 @@ VkResult ApplyGraphicsState(Lumen::MetalVulkan::EncodingContext& context, const 
 			                               atIndex:metalIndex];
 		}
 	}
-	const auto vertexPushResult = pipeline->cull ? VK_SUCCESS : BindPushConstants(pipeline->tessellation ? state->tessEvaluationPushConstants : state->vertexPushConstants,
+	if (pipeline->guestMesh)
+	{
+		if (@available(macOS 13.0, iOS 16.0, *))
+		{
+			const auto result = BindPushConstants(state->meshPushConstants, pipeline->meshPushConstantSize,
+			    [&](const void* data, size_t size) {
+				    [context.renderEncoder setMeshBytes:data length:size atIndex:kPushConstantBufferIndex];
+			    });
+			if (result != VK_SUCCESS) return result;
+		}
+		else return VK_ERROR_FEATURE_NOT_PRESENT;
+	}
+	const auto vertexPushResult = (pipeline->cull || pipeline->guestMesh) ? VK_SUCCESS : BindPushConstants(pipeline->tessellation ? state->tessEvaluationPushConstants : state->vertexPushConstants,
 	    pipeline->tessellation ? pipeline->tessellation->evaluationPushSize : pipeline->vertexPushConstantSize,
 	    [&](const void* data, size_t size) {
 		    [context.renderEncoder setVertexBytes:data length:size atIndex:kPushConstantBufferIndex];
@@ -3095,6 +3442,23 @@ VkResult ApplyGraphicsState(Lumen::MetalVulkan::EncodingContext& context, const 
 	    });
 	if (fragmentPushResult != VK_SUCCESS) return fragmentPushResult;
 	return BindDescriptorResources(context, state, VK_PIPELINE_BIND_POINT_GRAPHICS);
+}
+
+bool BeginComputeEncoding(Lumen::MetalVulkan::EncodingContext& context)
+{
+	context.computeEncoder = [context.commandBuffer computeCommandEncoder];
+	context.addressComputeGeneration = 0;
+	return context.computeEncoder != nil;
+}
+
+bool BeginDispatchEncoding(Lumen::MetalVulkan::EncodingContext& context)
+{
+	// A serial encoder can execute consecutive dispatches with fresh bindings.
+	// Barriers, transfers, events and render passes close it through EndEncoding.
+	// Keep individual encoders when collecting per-dispatch trace labels.
+	if (context.computeEncoder != nil && context.traceId == 0) return true;
+	Lumen::MetalVulkan::EndEncoding(context);
+	return BeginComputeEncoding(context);
 }
 
 VkResult ApplyComputeState(Lumen::MetalVulkan::EncodingContext& context, const std::shared_ptr<ReplayState>& state,
@@ -3134,7 +3498,7 @@ VkResult BindDescriptorResources(Lumen::MetalVulkan::EncodingContext& context, c
 		return VK_SUCCESS;
 	}
 	const auto& sets = bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS ? state->graphicsSets : state->computeSets;
-	std::array<std::array<uint32_t, 32>, 3> bufferSizes {};
+	std::array<std::array<uint32_t, 32>, 4> bufferSizes {};
 	for (const auto& mapped: pipeline->stageBindings)
 	{
 		if (stageFilter != 0 && (mapped.stage & stageFilter) == 0) continue;
@@ -3143,6 +3507,7 @@ VkResult BindDescriptorResources(Lumen::MetalVulkan::EncodingContext& context, c
 		    (pipeline->cull && mapped.stage != VK_SHADER_STAGE_FRAGMENT_BIT))) continue;
 		const bool vertexStage = !computeStage && (mapped.stage == VK_SHADER_STAGE_VERTEX_BIT || mapped.stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT);
 		const bool fragmentStage = !computeStage && mapped.stage == VK_SHADER_STAGE_FRAGMENT_BIT;
+		const bool meshStage = !computeStage && mapped.stage == VK_SHADER_STAGE_MESH_BIT_EXT;
 		if (mapped.set >= sets.size() || sets[mapped.set] == VK_NULL_HANDLE)
 		{
 			return DescriptorBindingFailure(mapped, 0, "descriptor-set-missing");
@@ -3175,18 +3540,32 @@ VkResult BindDescriptorResources(Lumen::MetalVulkan::EncodingContext& context, c
 				const VkDeviceSize range = value.range == VK_WHOLE_SIZE ? available : value.range;
 				if (range > available || range > UINT32_MAX)
 					return DescriptorBindingFailure(mapped, index, "buffer-range", std::min<uint64_t>(available, UINT32_MAX), range);
-				const uint32_t stageIndex = vertexStage ? 0 : fragmentStage ? 1 : 2;
+				const uint32_t stageIndex = vertexStage ? 0 : fragmentStage ? 1 : meshStage ? 3 : 2;
 				bufferSizes[stageIndex][metalIndex] = static_cast<uint32_t>(range);
 				const NSUInteger offset = BufferMetalOffset(value.buffer, value.offset);
 				if (vertexStage)
 					[context.renderEncoder setVertexBuffer:value.buffer->metalBuffer offset:offset atIndex:metalIndex];
 				else if (fragmentStage)
 					[context.renderEncoder setFragmentBuffer:value.buffer->metalBuffer offset:offset atIndex:metalIndex];
+				else if (meshStage)
+				{
+					if (@available(macOS 13.0, iOS 16.0, *))
+						[context.renderEncoder setMeshBuffer:value.buffer->metalBuffer offset:offset atIndex:metalIndex];
+					else return VK_ERROR_FEATURE_NOT_PRESENT;
+				}
 				else
 					[context.computeEncoder setBuffer:value.buffer->metalBuffer offset:offset atIndex:metalIndex];
 			}
 			if (DescriptorUsesTexture(mapped.type))
 			{
+				const auto alias = context.colorAlias.view;
+				const auto view = value.imageView;
+				if (alias && view && view->image == alias->image &&
+				    alias->range.baseMipLevel >= view->range.baseMipLevel &&
+				    alias->range.baseMipLevel - view->range.baseMipLevel < view->range.levelCount &&
+				    alias->range.baseArrayLayer >= view->range.baseArrayLayer &&
+				    alias->range.baseArrayLayer - view->range.baseArrayLayer < view->range.layerCount)
+					return VK_ERROR_FEATURE_NOT_PRESENT;
 				// A 2D view of a volume is attachment-only in this Vulkan 1.2
 				// implementation. Sampling it would require 2D-view-of-3D shader
 				// lowering, which is not advertised or silently approximated.
@@ -3206,6 +3585,12 @@ VkResult BindDescriptorResources(Lumen::MetalVulkan::EncodingContext& context, c
 					[context.renderEncoder setVertexTexture:texture atIndex:metalIndex];
 				else if (fragmentStage)
 					[context.renderEncoder setFragmentTexture:texture atIndex:metalIndex];
+				else if (meshStage)
+				{
+					if (@available(macOS 13.0, iOS 16.0, *))
+						[context.renderEncoder setMeshTexture:texture atIndex:metalIndex];
+					else return VK_ERROR_FEATURE_NOT_PRESENT;
+				}
 				else
 					[context.computeEncoder setTexture:texture atIndex:metalIndex];
 			}
@@ -3225,6 +3610,12 @@ VkResult BindDescriptorResources(Lumen::MetalVulkan::EncodingContext& context, c
 					[context.renderEncoder setVertexSamplerState:sampler atIndex:metalIndex];
 				else if (fragmentStage)
 					[context.renderEncoder setFragmentSamplerState:sampler atIndex:metalIndex];
+				else if (meshStage)
+				{
+					if (@available(macOS 13.0, iOS 16.0, *))
+						[context.renderEncoder setMeshSamplerState:sampler atIndex:metalIndex];
+					else return VK_ERROR_FEATURE_NOT_PRESENT;
+				}
 				else
 					[context.computeEncoder setSamplerState:sampler atIndex:metalIndex];
 			}
@@ -3235,32 +3626,36 @@ VkResult BindDescriptorResources(Lumen::MetalVulkan::EncodingContext& context, c
 	// length, is the Vulkan-visible bound (also for pushed descriptors).
 	if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS && !computeStage)
 	{
-		if (!pipeline->cull) [context.renderEncoder setVertexBytes:bufferSizes[0].data() length:sizeof(bufferSizes[0]) atIndex:kBufferSizeBufferIndex];
+		if (pipeline->guestMesh)
+		{
+			if (@available(macOS 13.0, iOS 16.0, *))
+				[context.renderEncoder setMeshBytes:bufferSizes[3].data() length:sizeof(bufferSizes[3]) atIndex:kBufferSizeBufferIndex];
+			else return VK_ERROR_FEATURE_NOT_PRESENT;
+		}
+		else if (!pipeline->cull) [context.renderEncoder setVertexBytes:bufferSizes[0].data() length:sizeof(bufferSizes[0]) atIndex:kBufferSizeBufferIndex];
 		[context.renderEncoder setFragmentBytes:bufferSizes[1].data() length:sizeof(bufferSizes[1]) atIndex:kBufferSizeBufferIndex];
 	} else
 		[context.computeEncoder setBytes:bufferSizes[2].data() length:sizeof(bufferSizes[2]) atIndex:kBufferSizeBufferIndex];
 	return VK_SUCCESS;
 }
 
-VkResult InvalidateComputeStorageShadows(const std::shared_ptr<ReplayState>& state)
+VkResult InvalidateStorageShadows(const ReplayState& state, VkPipelineBindPoint bindPoint)
 {
-	if (state == nullptr || state->computePipeline == VK_NULL_HANDLE)
+	const bool compute = bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE;
+	const auto pipeline = compute ? state.computePipeline : state.graphicsPipeline;
+	const auto& sets = compute ? state.computeSets : state.graphicsSets;
+	for (const StageBinding& mapped: pipeline->stageBindings)
 	{
-		return VK_ERROR_INITIALIZATION_FAILED;
-	}
-	for (const StageBinding& mapped: state->computePipeline->stageBindings)
-	{
-		if (mapped.stage != VK_SHADER_STAGE_COMPUTE_BIT ||
-		    (mapped.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
-		     mapped.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC))
+		if (mapped.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+		    mapped.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
 		{
 			continue;
 		}
-		if (mapped.set >= state->computeSets.size() || state->computeSets[mapped.set] == VK_NULL_HANDLE)
+		if (mapped.set >= sets.size() || sets[mapped.set] == VK_NULL_HANDLE)
 		{
 			return DescriptorBindingFailure(mapped, 0, "shadow-descriptor-set-missing");
 		}
-		VkDescriptorSet set = state->computeSets[mapped.set];
+		VkDescriptorSet set = sets[mapped.set];
 		std::lock_guard setLock(set->mutex);
 		auto found = set->values.find(mapped.binding);
 		if (found == set->values.end() || found->second.size() < mapped.count)
@@ -3289,7 +3684,7 @@ VkResult InvalidateComputeStorageShadows(const std::shared_ptr<ReplayState>& sta
 
 VkResult EmitCullMesh(Lumen::MetalVulkan::EncodingContext& context, const std::shared_ptr<ReplayState>& state,
                       id<MTLBuffer> captured, id<MTLBuffer> indices, id<MTLBuffer> counts,
-                      Lumen::MetalVulkan::MetalCullDrawParams parameters)
+                      Lumen::MetalVulkan::MetalCullDrawParams parameters, uint32_t instances = 1)
 {
 	if (@available(macOS 13.0, iOS 16.0, *))
 	{
@@ -3297,31 +3692,95 @@ VkResult EmitCullMesh(Lumen::MetalVulkan::EncodingContext& context, const std::s
 		if (pipeline->viewportArrayMode || (pipeline->viewportDynamic ? state->viewport.height : pipeline->viewports[0].height) >= 0)
 			parameters.flags |= Lumen::MetalVulkan::kCullDrawFlipY;
 		if (pipeline->cull->negativeOneToOne) parameters.flags |= Lumen::MetalVulkan::kCullDrawNegativeOneToOne;
-		const auto result = ApplyGraphicsState(context, state, true);
+		uint32_t groupSize = 1;
+		const auto result = ApplyGraphicsState(context, state, true, &groupSize);
 		if (result != VK_SUCCESS) return result;
 		[context.renderEncoder setMeshBuffer:captured offset:0 atIndex:Lumen::MetalVulkan::kCullCaptureBufferIndex];
 		[context.renderEncoder setMeshBuffer:indices offset:0 atIndex:Lumen::MetalVulkan::kCullIndexBufferIndex];
 		[context.renderEncoder setMeshBuffer:counts offset:0 atIndex:Lumen::MetalVulkan::kCullPatchCountsBufferIndex];
-		[context.renderEncoder setMeshBytes:&parameters length:sizeof(parameters) atIndex:Lumen::MetalVulkan::kCullDrawParamsBufferIndex];
-		[context.renderEncoder drawMeshThreadgroups:MTLSizeMake(parameters.primitiveCount, 1, 1)
-		    threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+		while (parameters.groupBase < parameters.primitiveCount)
+		{
+			const uint32_t primitives = std::min(65535u * groupSize, parameters.primitiveCount - parameters.groupBase);
+			const uint32_t groups = (primitives + groupSize - 1) / groupSize;
+			parameters.groupsPerInstance = instances > 1 ? groups : 0;
+			const uint32_t totalGroups = groups * instances;
+			TraceGpuWork(context, context.renderEncoder, pipeline, pipeline->tessellation ? "tess-cull-mesh" : "vertex-cull-mesh",
+			             parameters.primitiveCount, parameters.groupBase, totalGroups, totalGroups);
+			[context.renderEncoder setMeshBytes:&parameters length:sizeof(parameters) atIndex:Lumen::MetalVulkan::kCullDrawParamsBufferIndex];
+			[context.renderEncoder drawMeshThreadgroups:MTLSizeMake(totalGroups, 1, 1)
+			    threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(groupSize, 1, 1)];
+			parameters.groupBase += primitives;
+		}
 		return VK_SUCCESS;
 	}
 	return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+id<MTLComputePipelineState> ResolveVertexCapture(VkPipeline pipeline, VkPipeline_T::VertexCapture& capture,
+                                                const ReplayState& state, uint32_t indexVariant)
+{
+	MTLComputePipelineDescriptor* base = capture.vertexDescriptors[indexVariant];
+	if (base == nil) return capture.vertex[indexVariant];
+
+	std::array<uint64_t, 17> key {};
+	key[16] = indexVariant;
+	bool matchesBase = true;
+	for (const auto binding: capture.vertexBindings)
+	{
+		key[binding] = state.vertexStrides[binding];
+		auto* layout = base.stageInputDescriptor.layouts[capture.vertexBufferBase + binding];
+		const auto baseStride = layout.stepFunction == MTLStepFunctionConstant ? 0 : layout.stride;
+		matchesBase &= key[binding] == baseStride;
+	}
+	if (matchesBase) return capture.vertex[indexVariant];
+
+	std::lock_guard lock(pipeline->renderVariantMutex);
+	const auto found = capture.vertexVariants.find(key);
+	if (found != capture.vertexVariants.end()) return found->second.state;
+
+	MTLComputePipelineDescriptor* descriptor = [base copy];
+	MTLStageInputOutputDescriptor* stageInput = [base.stageInputDescriptor copy];
+	for (const auto binding: capture.vertexBindings)
+	{
+		SetTessellationVertexLayout(stageInput.layouts[capture.vertexBufferBase + binding], key[binding],
+		                            pipeline->constantVertexStrides[binding],
+		                            pipeline->vertexBindingPerInstance[binding], indexVariant);
+	}
+	descriptor.stageInputDescriptor = stageInput;
+	NSError* error = nil;
+	id<MTLComputePipelineState> native = [pipeline->device->metalDevice newComputePipelineStateWithDescriptor:descriptor
+	    options:MTLPipelineOptionNone reflection:nil error:&error];
+	if (native == nil) { PrintMetalError("dynamic primitive vertex capture", error); return nil; }
+	capture.vertexVariants.emplace(key, VkPipeline_T::VertexCapture::VertexVariant{native});
+	return native;
 }
 
 VkResult DrawCull(Lumen::MetalVulkan::EncodingContext& context, const std::shared_ptr<ReplayState>& state,
                   uint32_t count, uint32_t instances, uint32_t first, int32_t baseVertex, uint32_t firstInstance, bool indexed)
 {
 	const auto pipeline = state->graphicsPipeline;
-	const auto& cull = *pipeline->cull;
+	auto& cull = *pipeline->cull;
 	const uint32_t primitives = Lumen::MetalVulkan::MetalCullPrimitiveCount(pipeline->topology, count);
 	if (primitives == 0 || instances == 0) return VK_SUCCESS;
+	if (const auto result = InvalidateStorageShadows(*state, VK_PIPELINE_BIND_POINT_GRAPHICS); result != VK_SUCCESS)
+		return result;
+	ObserveMetalStateSnapshotConsumer();
 	if (pipeline->dynamicStates.count(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY) && state->topology != pipeline->topology)
 		return VK_ERROR_FEATURE_NOT_PRESENT;
 	const uint64_t size = uint64_t(count) * cull.outputStride;
 	if (size == 0 || size > pipeline->device->metalDevice.maxBufferLength) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-	id<MTLBuffer> output = [pipeline->device->metalDevice newBufferWithLength:size options:MTLResourceStorageModePrivate];
+	// Cap temporary storage and keep the flattened Metal mesh grid within
+	// 65535 groups even when the PSO selects one primitive per mesh group.
+	const uint64_t budget = std::min<uint64_t>(4u * 1024 * 1024, pipeline->device->metalDevice.maxBufferLength);
+	uint32_t instancesPerBatch = 1;
+	if (cull.canBatchInstances && instances > 1 && instances - 1 <= UINT32_MAX - firstInstance)
+		instancesPerBatch = static_cast<uint32_t>(std::max<uint64_t>(1, std::min<uint64_t>({instances, budget / size, 65535u / primitives})));
+	id<MTLBuffer> output = [pipeline->device->metalDevice newBufferWithLength:size * instancesPerBatch options:MTLResourceStorageModePrivate];
+	if (output == nil && instancesPerBatch > 1)
+	{
+		instancesPerBatch = 1;
+		output = [pipeline->device->metalDevice newBufferWithLength:size options:MTLResourceStorageModePrivate];
+	}
 	if (output == nil) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 	NSUInteger indexOffset = 0;
 	uint32_t variant = 0;
@@ -3334,18 +3793,26 @@ VkResult DrawCull(Lumen::MetalVulkan::EncodingContext& context, const std::share
 		indexOffset = BufferMetalOffset(state->indexBuffer, offset);
 		variant = state->indexType == VK_INDEX_TYPE_UINT16 ? 1 : 2;
 	}
+	const auto vertexPipeline = ResolveVertexCapture(pipeline, cull, *state, variant);
+	if (vertexPipeline == nil) return VK_ERROR_INVALID_SHADER_NV;
+	for (const auto binding: cull.vertexBindings)
+	{
+		const auto buffer = state->vertexBuffers[binding];
+		if (!buffer || !buffer->metalBuffer || state->vertexOffsets[binding] >= buffer->size)
+			return VK_ERROR_INITIALIZATION_FAILED;
+	}
 	MTLRenderPassDescriptor* pass = [context.retainedRenderDescriptor copy];
 	if (pass == nil || !context.logicalRenderPassActive) return VK_ERROR_INITIALIZATION_FAILED;
 	const auto area = context.retainedRenderArea;
 	for (size_t i = 0; i < 8; ++i) if (pass.colorAttachments[i].texture) pass.colorAttachments[i].loadAction = MTLLoadActionLoad;
 	if (pass.depthAttachment.texture) pass.depthAttachment.loadAction = MTLLoadActionLoad;
 	if (pass.stencilAttachment.texture) pass.stencilAttachment.loadAction = MTLLoadActionLoad;
-	for (uint32_t instance = 0; instance < instances; ++instance)
+	for (uint32_t instance = 0; instance < instances;)
 	{
+		const uint32_t batchSize = std::min(instancesPerBatch, instances - instance);
 		Lumen::MetalVulkan::EndEncoding(context, true);
-		context.computeEncoder = [context.commandBuffer computeCommandEncoder];
-		if (context.computeEncoder == nil) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-		[context.computeEncoder setComputePipelineState:cull.vertex[variant]];
+		if (!BeginComputeEncoding(context)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+		[context.computeEncoder setComputePipelineState:vertexPipeline];
 		DeclareDeviceAddressResources(pipeline, context, VK_SHADER_STAGE_VERTEX_BIT);
 		auto result = BindDescriptorResources(context, state, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_SHADER_STAGE_VERTEX_BIT, true);
 		if (result != VK_SUCCESS) return result;
@@ -3355,9 +3822,18 @@ VkResult DrawCull(Lumen::MetalVulkan::EncodingContext& context, const std::share
 		if (result != VK_SUCCESS) return result;
 		[context.computeEncoder setBuffer:output offset:0 atIndex:kTessOutputBuffer];
 		if (indexed) [context.computeEncoder setBuffer:state->indexBuffer->metalBuffer offset:indexOffset atIndex:kTessIndexBuffer];
-		[context.computeEncoder setStageInRegion:MTLRegionMake3D(indexed ? uint32_t(baseVertex) : first, firstInstance + instance, 0, count, 1, 1)];
-		[context.computeEncoder dispatchThreads:MTLSizeMake(count, 1, 1)
-		    threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(count, cull.vertex[variant].threadExecutionWidth), 1, 1)];
+		for (const auto binding: cull.vertexBindings)
+		{
+			const auto buffer = state->vertexBuffers[binding];
+			[context.computeEncoder setBuffer:buffer->metalBuffer offset:BufferMetalOffset(buffer, state->vertexOffsets[binding])
+			    atIndex:cull.vertexBufferBase + binding];
+		}
+		[context.computeEncoder setStageInRegion:MTLRegionMake3D(indexed ? uint32_t(baseVertex) : first, firstInstance + instance, 0, count, batchSize, 1)];
+		if (context.traceId) TraceGpuWork(context, context.computeEncoder, pipeline, "capture-vertex",
+		    count, batchSize, vertexPipeline.threadExecutionWidth,
+		    ((uint64_t(count) + vertexPipeline.threadExecutionWidth - 1) / vertexPipeline.threadExecutionWidth) * batchSize);
+		[context.computeEncoder dispatchThreads:MTLSizeMake(count, batchSize, 1)
+		    threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(count, vertexPipeline.threadExecutionWidth), 1, 1)];
 		[context.computeEncoder endEncoding];
 		context.computeEncoder = nil;
 		result = Lumen::MetalVulkan::BeginRenderEncoding(context, pass);
@@ -3365,48 +3841,13 @@ VkResult DrawCull(Lumen::MetalVulkan::EncodingContext& context, const std::share
 		context.logicalRenderPassActive = true;
 		context.retainedRenderArea = area;
 		Lumen::MetalVulkan::MetalCullDrawParams parameters {count, primitives, 0, 0, 0, 0, 0, 0};
-		result = EmitCullMesh(context, state, output, output, output, parameters);
+		result = EmitCullMesh(context, state, output, output, output, parameters, batchSize);
 		if (result != VK_SUCCESS) return result;
+		instance += batchSize;
 	}
 	return VK_SUCCESS;
 }
 
-id<MTLComputePipelineState> ResolveTessellationVertex(VkPipeline pipeline, const ReplayState& state, uint32_t indexVariant)
-{
-	auto& tess = *pipeline->tessellation;
-	MTLComputePipelineDescriptor* base = tess.vertexDescriptors[indexVariant];
-	if (base == nil) return tess.vertex[indexVariant];
-
-	std::array<uint64_t, 17> key {};
-	key[16] = indexVariant;
-	bool matchesBase = true;
-	for (const auto binding: tess.vertexBindings)
-	{
-		key[binding] = state.vertexStrides[binding];
-		auto* layout = base.stageInputDescriptor.layouts[tess.vertexBufferBase + binding];
-		const auto baseStride = layout.stepFunction == MTLStepFunctionConstant ? 0 : layout.stride;
-		matchesBase &= key[binding] == baseStride;
-	}
-	if (matchesBase) return tess.vertex[indexVariant];
-
-	std::lock_guard lock(pipeline->renderVariantMutex);
-	const auto found = tess.vertexVariants.find(key);
-	if (found != tess.vertexVariants.end()) return found->second.state;
-
-	MTLComputePipelineDescriptor* descriptor = [base copy];
-	MTLStageInputOutputDescriptor* stageInput = [base.stageInputDescriptor copy];
-	for (const auto binding: tess.vertexBindings)
-	{
-		SetTessellationVertexLayout(stageInput.layouts[tess.vertexBufferBase + binding], key[binding], indexVariant);
-	}
-	descriptor.stageInputDescriptor = stageInput;
-	NSError* error = nil;
-	id<MTLComputePipelineState> native = [pipeline->device->metalDevice newComputePipelineStateWithDescriptor:descriptor
-	    options:MTLPipelineOptionNone reflection:nil error:&error];
-	if (native == nil) { PrintMetalError("dynamic tessellation vertex capture", error); return nil; }
-	tess.vertexVariants.emplace(key, VkPipeline_T::Tessellation::VertexVariant{native});
-	return native;
-}
 
 VkResult DrawTessellation(Lumen::MetalVulkan::EncodingContext& context, const std::shared_ptr<ReplayState>& state,
                           uint32_t count, uint32_t instanceCount, uint32_t first, int32_t baseVertex,
@@ -3459,7 +3900,7 @@ VkResult DrawTessellation(Lumen::MetalVulkan::EncodingContext& context, const st
 		indexOffset = BufferMetalOffset(state->indexBuffer, offset);
 		indexVariant = state->indexType == VK_INDEX_TYPE_UINT16 ? 1 : 2;
 	}
-	const auto vertexPipeline = ResolveTessellationVertex(pipeline, *state, indexVariant);
+	const auto vertexPipeline = ResolveVertexCapture(pipeline, *pipeline->tessellation, *state, indexVariant);
 	if (vertexPipeline == nil) return VK_ERROR_INVALID_SHADER_NV;
 	for (const auto binding: tess.vertexBindings)
 	{
@@ -3480,14 +3921,14 @@ VkResult DrawTessellation(Lumen::MetalVulkan::EncodingContext& context, const st
 		[encoder setBuffer:src offset:0 atIndex:0];
 		[encoder setBuffer:dst offset:0 atIndex:1];
 		[encoder setBytes:&elements length:sizeof(elements) atIndex:2];
+		TraceGpuWork(context, encoder, pipeline, "tess-bridge", elements, 1, 1, (uint64_t(elements) + 63) / 64);
 		[encoder dispatchThreads:MTLSizeMake(elements, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(elements, 64), 1, 1)];
 		[encoder endEncoding];
 	};
 	for (uint32_t instance = 0; instance < instanceCount; ++instance)
 	{
 		Lumen::MetalVulkan::EndEncoding(context, true);
-		context.computeEncoder = [context.commandBuffer computeCommandEncoder];
-		if (context.computeEncoder == nil) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+		if (!BeginComputeEncoding(context)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 		[context.computeEncoder setComputePipelineState:vertexPipeline];
 		DeclareDeviceAddressResources(pipeline, context, VK_SHADER_STAGE_VERTEX_BIT);
 		auto result = BindDescriptorResources(context, state, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_SHADER_STAGE_VERTEX_BIT, true);
@@ -3506,13 +3947,14 @@ VkResult DrawTessellation(Lumen::MetalVulkan::EncodingContext& context, const st
 		}
 		const uint32_t vertexBase = indexed ? uint32_t(baseVertex) : first;
 		[context.computeEncoder setStageInRegion:MTLRegionMake3D(vertexBase, firstInstance + instance, 0, vertices, 1, 1)];
+		if (context.traceId) TraceGpuWork(context, context.computeEncoder, pipeline, "tess-vertex",
+		    vertices, instance, vertexPipeline.threadExecutionWidth, (vertices + vertexPipeline.threadExecutionWidth - 1) / vertexPipeline.threadExecutionWidth);
 		[context.computeEncoder dispatchThreads:MTLSizeMake(vertices, 1, 1)
 		    threadsPerThreadgroup:MTLSizeMake(std::min<uint64_t>(vertices, vertexPipeline.threadExecutionWidth), 1, 1)];
 		[context.computeEncoder endEncoding];
 		context.computeEncoder = nil;
 		bridge(tess.vertexBridge, vertexOutput, controlInput, uint32_t(vertices));
-		context.computeEncoder = [context.commandBuffer computeCommandEncoder];
-		if (context.computeEncoder == nil) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+		if (!BeginComputeEncoding(context)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 		[context.computeEncoder setComputePipelineState:tess.control];
 		DeclareDeviceAddressResources(pipeline, context, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT);
 		result = BindDescriptorResources(context, state, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, true);
@@ -3527,6 +3969,7 @@ VkResult DrawTessellation(Lumen::MetalVulkan::EncodingContext& context, const st
 		[context.computeEncoder setBuffer:factors offset:0 atIndex:kTessFactorBuffer];
 		const uint32_t parameters[2] = {tess.inputPoints, patchCount};
 		[context.computeEncoder setBytes:parameters length:sizeof(parameters) atIndex:kTessParamsBuffer];
+		TraceGpuWork(context, context.computeEncoder, pipeline, "tess-control", patchCount, tess.outputPoints, instance, patchCount);
 		[context.computeEncoder dispatchThreadgroups:MTLSizeMake(patchCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(tess.outputPoints, 1, 1)];
 		[context.computeEncoder endEncoding];
 		context.computeEncoder = nil;
@@ -3541,6 +3984,7 @@ VkResult DrawTessellation(Lumen::MetalVulkan::EncodingContext& context, const st
 			[encoder setBuffer:factors offset:0 atIndex:0];
 			[encoder setBuffer:floatFactors offset:0 atIndex:1];
 			const uint32_t expansion[4] = {patchCount, tess.factorStride / 2, 6, tess.triangles ? 0u : 1u};
+			TraceGpuWork(context, encoder, pipeline, "tess-expand", patchCount, 1, 1, patchCount);
 			[encoder setBytes:expansion length:sizeof(expansion) atIndex:2];
 			[encoder dispatchThreads:MTLSizeMake(patchCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
 			[encoder endEncoding];
@@ -3554,11 +3998,11 @@ VkResult DrawTessellation(Lumen::MetalVulkan::EncodingContext& context, const st
 			const uint32_t domain[8] = {patchCount, 6, pointStride, indexStride, tess.triangles ? 0u : 1u,
 			    tess.partition == MTLTessellationPartitionModeFractionalOdd ? 0u : tess.partition == MTLTessellationPartitionModeFractionalEven ? 1u : 2u,
 			    tess.winding == MTLWindingCounterClockwise ? 1u : 0u, 0};
+			TraceGpuWork(context, encoder, pipeline, "tess-domain", patchCount, pointStride, indexStride, patchCount);
 			[encoder setBytes:domain length:sizeof(domain) atIndex:4];
 			[encoder dispatchThreads:MTLSizeMake(patchCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
 			[encoder endEncoding];
-			context.computeEncoder = [context.commandBuffer computeCommandEncoder];
-			if (context.computeEncoder == nil) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+			if (!BeginComputeEncoding(context)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 			[context.computeEncoder setComputePipelineState:cull.evaluation.pipeline];
 			DeclareDeviceAddressResources(pipeline, context, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT);
 			result = BindDescriptorResources(context, state, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, true);
@@ -3575,6 +4019,8 @@ VkResult DrawTessellation(Lumen::MetalVulkan::EncodingContext& context, const st
 			const MetalTessellationCaptureParams capture {pointStride, patchCount, firstInstance + instance, firstInstance};
 			[context.computeEncoder setBytes:&capture length:sizeof(capture) atIndex:26];
 			[context.computeEncoder setBuffer:evaluated offset:0 atIndex:27];
+			if (context.traceId) TraceGpuWork(context, context.computeEncoder, pipeline, "tess-evaluate",
+			    patchCount, pointStride, instance, (uint64_t(patchCount) * pointStride + cull.evaluation.pipeline.threadExecutionWidth - 1) / cull.evaluation.pipeline.threadExecutionWidth);
 			[context.computeEncoder dispatchThreads:MTLSizeMake(uint64_t(patchCount) * pointStride, 1, 1)
 			    threadsPerThreadgroup:MTLSizeMake(cull.evaluation.pipeline.threadExecutionWidth, 1, 1)];
 			[context.computeEncoder endEncoding];
@@ -3598,6 +4044,7 @@ VkResult DrawTessellation(Lumen::MetalVulkan::EncodingContext& context, const st
 		[context.renderEncoder setVertexBuffer:evaluationPatch offset:0 atIndex:kTessPatchInputBuffer];
 		[context.renderEncoder setVertexBuffer:factors offset:0 atIndex:kTessFactorBuffer];
 		[context.renderEncoder setTessellationFactorBuffer:factors offset:0 instanceStride:0];
+		TraceGpuWork(context, context.renderEncoder, pipeline, "draw-patches", patchCount, tess.outputPoints, instance);
 		[context.renderEncoder drawPatches:tess.outputPoints patchStart:0 patchCount:patchCount
 		    patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:firstInstance + instance];
 	}
@@ -3714,10 +4161,12 @@ bool FinalizeMetalDepthStencilStateCache()
 		const bool requested = MetalDepthStencilStateCacheSelectorRequested();
 		constexpr bool compiled =
 		    LUMEN_A64_METAL_DEPTH_STENCIL_STATE_CACHE_COMPILED != 0;
-		const bool createMatch = miss != 0 && create == miss;
+		const bool createMatch = create == miss;
 		const bool coverage = requested && compiled && lookup != 0 &&
 		                      hit != 0 && miss != 0 && createMatch && error == 0;
-		telemetry.finalizeResult = coverage;
+		// Unused caches and a cache with only misses are valid workloads.
+		// Coverage describes the measurement, independently of real failures.
+		telemetry.finalizeResult = error == 0;
 		std::fprintf(
 		    stderr,
 		    "[A64_METAL_DEPTH_STENCIL_STATE_CACHE_TELEMETRY] "
@@ -3736,11 +4185,13 @@ bool FinalizeMetalDepthStencilStateCache()
 		    hit != 0 ? "positive" : "zero",
 		    miss != 0 ? "positive" : "zero",
 		    createMatch ? "positive" : "mismatch",
-		    coverage ? "clean" : "invalid",
+		    error == 0 ? "clean" : "invalid",
 		    coverage ? "positive" : "zero");
 		std::fflush(stderr);
 	});
-	return telemetry.finalizeResult;
+	// A previous device may have finalized before a later device used this
+	// process-wide cache telemetry. Never hide a subsequently observed error.
+	return telemetry.error.load(std::memory_order_acquire) == 0;
 #else
 	return true;
 #endif
@@ -3757,12 +4208,14 @@ bool FinalizeMetalStateOnlyRecordElision()
 		const bool stateOnly = telemetry.stateOnlyElided.load(std::memory_order_acquire);
 		const bool snapshot = telemetry.snapshotConsumed.load(std::memory_order_acquire);
 		const bool coverage = stateOnly && snapshot;
-		telemetry.finalizeResult = coverage;
+		// Recording validation errors already propagate through vkEndCommandBuffer.
+		// A workload without setters or consumers is not an optimization error.
+		telemetry.finalizeResult = true;
 		std::fprintf(stderr,
 		    "[A64_METAL_STATE_ONLY_RECORD_ELISION_FINAL] requested=positive "
 		    "effective=positive state_only=%s snapshot_consumed=%s status=%s coverage=%s\n",
 		    stateOnly ? "positive" : "zero", snapshot ? "positive" : "zero",
-		    coverage ? "clean" : "invalid", coverage ? "positive" : "zero");
+		    "clean", coverage ? "positive" : "zero");
 		std::fflush(stderr);
 	});
 	return telemetry.finalizeResult;
@@ -3826,15 +4279,26 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateShaderModule(VkDevice device, const VkSha
 	// Modules are immutable and tied to the device whose latched feature was
 	// checked here. CompileMetalFunction verifies that owner before cache use.
 	bool usesPhysicalAddresses = false;
+	bool usesImageAtomics = false, usesRawVertices = false, usesMemoryBarrier = false;
 	const auto admission = AdmitMetalShaderModule(device, createInfo->pCode,
 	                                              createInfo->codeSize / sizeof(uint32_t),
-	                                              usesPhysicalAddresses);
+	                                              usesPhysicalAddresses, usesImageAtomics, usesRawVertices, usesMemoryBarrier);
 	if (admission != VK_SUCCESS) return admission;
 	auto created = std::unique_ptr<VkShaderModule_T>(new (std::nothrow) VkShaderModule_T);
 	if (!created) return VK_ERROR_OUT_OF_HOST_MEMORY;
 	created->device = device;
+	if (Lumen::MetalVulkan::MetalEncoderTraceEnabled())
+		created->traceHash = ShaderTraceHash(createInfo->pCode, createInfo->codeSize);
 	created->words.assign(createInfo->pCode, createInfo->pCode + createInfo->codeSize / sizeof(uint32_t));
+	if (usesRawVertices)
+	{
+		const auto lowered = Lumen::MetalVulkan::LowerMetalRawVertexInputs(created->words, created->rawVertexInputs);
+		if (lowered != VK_SUCCESS) return lowered;
+		if (created->rawVertexInputs.empty()) return VK_ERROR_FEATURE_NOT_PRESENT;
+	}
 	created->usesPhysicalAddresses = usesPhysicalAddresses;
+    created->usesImageAtomics = usesImageAtomics;
+    created->usesMemoryBarrier = usesMemoryBarrier;
 	*shaderModule = created.release();
 	return VK_SUCCESS;
 }
@@ -4131,7 +4595,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(VkDevice device, const VkRende
 	auto created = std::unique_ptr<VkRenderPass_T>(new (std::nothrow) VkRenderPass_T);
 	if (!created) return VK_ERROR_OUT_OF_HOST_MEMORY;
 	created->device = device;
-	created->attachments.assign(createInfo->pAttachments, createInfo->pAttachments + createInfo->attachmentCount);
+	if (createInfo->attachmentCount != 0)
+		created->attachments.assign(createInfo->pAttachments, createInfo->pAttachments + createInfo->attachmentCount);
 	created->passReuseEligible = CompletionPassReuseRequested() && RenderPassAllowsReuse(*createInfo);
 	if (subpass.colorAttachmentCount == 1 && subpass.pColorAttachments != nullptr)
 		created->colorAttachment = subpass.pColorAttachments[0];
@@ -4155,13 +4620,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(VkDevice device, const VkFram
 	                                               const VkAllocationCallbacks* allocator, VkFramebuffer* framebuffer)
 {
 	if (device == VK_NULL_HANDLE || createInfo == nullptr || framebuffer == nullptr || allocator != nullptr ||
-	    createInfo->renderPass == VK_NULL_HANDLE || createInfo->pAttachments == nullptr || createInfo->layers != 1)
+	    createInfo->renderPass == VK_NULL_HANDLE || (createInfo->attachmentCount != 0 && createInfo->pAttachments == nullptr) ||
+	    createInfo->layers != 1)
 		return VK_ERROR_INITIALIZATION_FAILED;
 	auto created = std::unique_ptr<VkFramebuffer_T>(new (std::nothrow) VkFramebuffer_T);
 	if (!created) return VK_ERROR_OUT_OF_HOST_MEMORY;
 	created->device = device;
 	created->renderPass = createInfo->renderPass;
-	created->attachments.assign(createInfo->pAttachments, createInfo->pAttachments + createInfo->attachmentCount);
+	if (createInfo->attachmentCount != 0)
+		created->attachments.assign(createInfo->pAttachments, createInfo->pAttachments + createInfo->attachmentCount);
 	created->width = createInfo->width;
 	created->height = createInfo->height;
 	created->layers = createInfo->layers;
@@ -4190,11 +4657,37 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
 	std::fill(pipelines, pipelines + createInfoCount, VK_NULL_HANDLE);
 	for (uint32_t pipelineIndex = 0; pipelineIndex < createInfoCount; ++pipelineIndex)
 	{
-		const auto& info = createInfos[pipelineIndex];
-		bool hasTessellation = false;
+		auto info = createInfos[pipelineIndex];
+		VkShaderStageFlags stages = 0;
+		VkShaderModule fragmentModule = VK_NULL_HANDLE;
+		const VkPipelineShaderStageCreateInfo* fragmentStage = nullptr;
 		if (info.pStages != nullptr)
 			for (uint32_t i = 0; i < info.stageCount; ++i)
-				hasTessellation |= (info.pStages[i].stage & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) != 0;
+			{
+				if (stages & info.pStages[i].stage) return VK_ERROR_INITIALIZATION_FAILED;
+				stages |= info.pStages[i].stage;
+				if (info.pStages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+					fragmentStage = &info.pStages[i];
+					fragmentModule = fragmentStage->module;
+				}
+			}
+		const bool hasTessellation = (stages & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) != 0;
+		const bool guestMesh = (stages & VK_SHADER_STAGE_MESH_BIT_EXT) != 0;
+		const bool needsRawVertices = fragmentModule && !fragmentModule->rawVertexInputs.empty();
+		if (needsRawVertices && (guestMesh || hasTessellation || !info.pInputAssemblyState ||
+		                         (info.pInputAssemblyState->topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
+		                          info.pInputAssemblyState->topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP)))
+			return VK_ERROR_FEATURE_NOT_PRESENT;
+		const VkPipelineVertexInputStateCreateInfo emptyVertices {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+		const VkPipelineInputAssemblyStateCreateInfo emptyAssembly {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+		if (guestMesh)
+		{
+			if ((stages & ~(VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT)) != 0 ||
+			    !device->meshShaderEnabled) return VK_ERROR_FEATURE_NOT_PRESENT;
+			// Mesh output supplies all vertices and the primitive topology.
+			info.pVertexInputState = &emptyVertices;
+			info.pInputAssemblyState = &emptyAssembly;
+		}
 		const VkPipelineRenderingCreateInfo* rendering = nullptr;
 		for (auto* next = static_cast<const VkBaseInStructure*>(info.pNext); next != nullptr; next = next->pNext)
 			if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO)
@@ -4228,15 +4721,29 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
 		    (info.pVertexInputState->vertexAttributeDescriptionCount != 0 &&
 		     info.pVertexInputState->pVertexAttributeDescriptions == nullptr))
 			return VK_ERROR_INITIALIZATION_FAILED;
+		auto pipeline = std::unique_ptr<VkPipeline_T>(new (std::nothrow) VkPipeline_T);
+		if (!pipeline) return VK_ERROR_OUT_OF_HOST_MEMORY;
+		pipeline->constantVertexStrides.fill(4);
 		uint32_t vertexInputFourComponentMask = 0;
 		for (uint32_t index = 0; index < info.pVertexInputState->vertexAttributeDescriptionCount; ++index)
 		{
 			const auto& attribute = info.pVertexInputState->pVertexAttributeDescriptions[index];
 			if (attribute.location >= 31 || attribute.binding >= 16 ||
 			    ToMTLVertexFormat(attribute.format) == MTLVertexFormatInvalid)
+			{
+				std::fprintf(stderr, "vkCreateGraphicsPipelines: unsupported vertex attribute "
+				    "location=%u binding=%u offset=%u VkFormat=%d\n", attribute.location,
+				    attribute.binding, attribute.offset, static_cast<int>(attribute.format));
 				return VK_ERROR_FORMAT_NOT_SUPPORTED;
-			if (attribute.format == VK_FORMAT_R8G8B8A8_SNORM)
+			}
+			if (attribute.format == VK_FORMAT_R8G8B8A8_SNORM || attribute.format == VK_FORMAT_R16G16B16A16_SNORM ||
+			    attribute.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || attribute.format == VK_FORMAT_A2B10G10R10_SNORM_PACK32)
 				vertexInputFourComponentMask |= 1u << attribute.location;
+			// Constant stepping always fetches element zero. Metal still needs a
+			// nonzero, four-byte-aligned layout stride that covers its attributes.
+			const VkDeviceSize end = VkDeviceSize(attribute.offset) + BytesPerPixel(attribute.format);
+			auto& stride = pipeline->constantVertexStrides[attribute.binding];
+			stride = std::max(stride, (end + 3) & ~VkDeviceSize{3});
 		}
 
 		bool scissorDynamic = false;
@@ -4263,12 +4770,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
 		if (!scissorDynamic && info.pViewportState->pScissors == nullptr) return VK_ERROR_FEATURE_NOT_PRESENT;
 		if (!viewportDynamic && info.pViewportState->pViewports == nullptr) return VK_ERROR_FEATURE_NOT_PRESENT;
 
-		auto pipeline = std::unique_ptr<VkPipeline_T>(new (std::nothrow) VkPipeline_T);
-		if (!pipeline) return VK_ERROR_OUT_OF_HOST_MEMORY;
 		pipeline->device = device;
 		pipeline->layout = info.layout;
 		pipeline->renderPass = info.renderPass;
 		pipeline->bindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+		pipeline->guestMesh = guestMesh;
 		pipeline->topology = info.pInputAssemblyState->topology;
 		if (pipeline->topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST &&
 		    pipeline->topology != VK_PRIMITIVE_TOPOLOGY_LINE_LIST &&
@@ -4367,7 +4873,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
 		id<MTLFunction> fragmentFunction = nil;
 		std::vector<StageBinding> vertexBindings;
 		std::vector<StageBinding> fragmentBindings;
-		pipeline->passReuseResourcesReadOnly = !hasTessellation && CompletionPassReuseRequested();
+		pipeline->passReuseResourcesReadOnly = !hasTessellation && !guestMesh && CompletionPassReuseRequested();
 		if (hasTessellation)
 		{
 			const auto result = CompileTessellation(pipeline.get(), info, flipVertexY, negativeOneToOne,
@@ -4379,6 +4885,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
 			const auto& stage = info.pStages[stageIndex];
 			if (stage.module == VK_NULL_HANDLE)
 				return VK_ERROR_FEATURE_NOT_PRESENT;
+			if (stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT) pipeline->traceFragment = stage.module->traceHash;
+			if (stage.stage == VK_SHADER_STAGE_VERTEX_BIT || stage.stage == VK_SHADER_STAGE_MESH_BIT_EXT) pipeline->traceProducer = stage.module->traceHash;
 			// Capabilities are module-wide. Keep residency for every selected
 			// stage from a capable module, including specialized paths.
 			if (stage.module->usesPhysicalAddresses) pipeline->physicalAddressStages |= stage.stage;
@@ -4387,16 +4895,31 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
 			VkResult result = VK_ERROR_FEATURE_NOT_PRESENT;
 			if (stage.stage == VK_SHADER_STAGE_VERTEX_BIT)
 			{
-				if (ShaderWritesCullDistance(stage))
+				spirv_cross::Compiler reflection(stage.module->words);
+				reflection.set_entry_point(stage.pName, spv::ExecutionModelVertex);
+				reflection.update_active_builtins();
+				if (needsRawVertices || reflection.has_active_builtin(spv::BuiltInCullDistance, spv::StorageClassOutput))
 				{
-					if (info.pVertexInputState->vertexAttributeDescriptionCount != 0 || info.pInputAssemblyState->primitiveRestartEnable)
+					if (info.pInputAssemblyState->primitiveRestartEnable)
 						return VK_ERROR_FEATURE_NOT_PRESENT;
-					result = CompileCullVertex(pipeline.get(), stage, negativeOneToOne, &vertexBindings);
+					const std::vector<Lumen::MetalVulkan::MetalRawVertexInput> noRawInputs;
+					result = CompileCullVertex(pipeline.get(), stage, negativeOneToOne, &vertexBindings,
+					                          needsRawVertices ? fragmentModule->rawVertexInputs : noRawInputs,
+					                          *info.pVertexInputState, vertexInputFourComponentMask);
+					if (result == VK_SUCCESS)
+					{
+						// Scalar capture exposes each instance as the stage-in region's BaseInstance.
+						pipeline->cull->canBatchInstances = !reflection.has_active_builtin(spv::BuiltInBaseInstance, spv::StorageClassInput);
+					}
 					pipeline->passReuseResourcesReadOnly = false;
 				}
 				else result = CompileMetalFunction(device, stage.module, info.layout, stage, &vertexFunction, &vertexBindings, nullptr,
 				                              &pipeline->vertexPushConstantSize, vertexInputFourComponentMask, flipVertexY, false, UINT32_MAX, negativeOneToOne);
 			}
+			else if (stage.stage == VK_SHADER_STAGE_MESH_BIT_EXT)
+				result = CompileMetalFunction(device, stage.module, info.layout, stage, &vertexFunction, &vertexBindings,
+				    &pipeline->meshThreads, &pipeline->meshPushConstantSize, 0, flipVertexY, false,
+				    UINT32_MAX, negativeOneToOne, nullptr, &pipeline->topology, fragmentStage);
 			else if (stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT)
 				result = CompileMetalFunction(device, stage.module, info.layout, stage, &fragmentFunction, &fragmentBindings, nullptr,
 				                              &pipeline->fragmentPushConstantSize, 0, false,
@@ -4412,7 +4935,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
 			for (uint32_t stageIndex = 0; stageIndex < info.stageCount; ++stageIndex)
 			{
 				const auto& stage = info.pStages[stageIndex];
-				if (stage.stage != (hasTessellation ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT)) continue;
+				const auto rasterStage = hasTessellation ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT :
+				                         guestMesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT;
+				if (stage.stage != rasterStage) continue;
 				std::vector<StageBinding> flippedBindings;
 				id<MTLFunction> flippedFunction = nil;
 				TessCompile tessCompile;
@@ -4424,8 +4949,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
 				}
 				const auto result = CompileMetalFunction(device, stage.module, info.layout, stage,
 				    &flippedFunction, &flippedBindings, nullptr,
-				    hasTessellation ? &pipeline->tessellation->evaluationPushSize : &pipeline->vertexPushConstantSize,
-				    vertexInputFourComponentMask, true, false, UINT32_MAX, negativeOneToOne, hasTessellation ? &tessCompile : nullptr);
+				    hasTessellation ? &pipeline->tessellation->evaluationPushSize :
+				    guestMesh ? &pipeline->meshPushConstantSize : &pipeline->vertexPushConstantSize,
+				    vertexInputFourComponentMask, true, false, UINT32_MAX, negativeOneToOne, hasTessellation ? &tessCompile : nullptr, nullptr,
+				    guestMesh ? fragmentStage : nullptr);
 				if (result != VK_SUCCESS) return result;
 				pipeline->vertexFunctionFlipped = flippedFunction;
 			}
@@ -4435,9 +4962,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
 		pipeline->vertexBufferBase = MetalBufferCount(vertexBindings);
 
 		MTLRenderPipelineDescriptor* descriptor = [[MTLRenderPipelineDescriptor alloc] init];
-		descriptor.vertexFunction = vertexFunction;
+		if (!guestMesh) descriptor.vertexFunction = vertexFunction;
 		descriptor.fragmentFunction = fragmentFunction;
 		descriptor.rasterSampleCount = info.pMultisampleState->rasterizationSamples;
+		// Metal requires the input topology class when a vertex shader writes a target layer.
+		if (!hasTessellation) descriptor.inputPrimitiveTopology = ToMTLTopologyClass(pipeline->topology);
 		if (hasTessellation)
 		{
 			descriptor.maxTessellationFactor = 64;
@@ -4462,14 +4991,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
 		for (uint32_t index = 0; !hasTessellation && index < info.pVertexInputState->vertexBindingDescriptionCount; ++index)
 		{
 			const auto& binding = info.pVertexInputState->pVertexBindingDescriptions[index];
-			if (binding.binding >= 16 || binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX)
+			if (binding.binding >= 16 ||
+			    (binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX && binding.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE))
 				return VK_ERROR_FEATURE_NOT_PRESENT;
 			pipeline->vertexBindingUsed[binding.binding] = true;
+			pipeline->vertexBindingPerInstance[binding.binding] = binding.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
 			const uint32_t metalIndex = pipeline->vertexBufferBase + binding.binding;
 			if (metalIndex >= kBufferSizeBufferIndex) return VK_ERROR_FEATURE_NOT_PRESENT;
-			vertexDescriptor.layouts[metalIndex].stride = binding.stride;
-			vertexDescriptor.layouts[metalIndex].stepFunction = binding.stride == 0 ? MTLVertexStepFunctionConstant : MTLVertexStepFunctionPerVertex;
-			vertexDescriptor.layouts[metalIndex].stepRate = 1;
+			SetVertexLayout(vertexDescriptor.layouts[metalIndex], binding.stride,
+			                pipeline->constantVertexStrides[binding.binding], pipeline->vertexBindingPerInstance[binding.binding]);
 		}
 		for (uint32_t index = 0; !hasTessellation && index < info.pVertexInputState->vertexAttributeDescriptionCount; ++index)
 		{
@@ -4523,7 +5053,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
 			const auto& blend = info.pColorBlendState->pAttachments[i];
 			auto* color = descriptor.colorAttachments[i];
 			color.pixelFormat = Lumen::MetalVulkan::ToMTLPixelFormat(colorFormats[i]);
-			if (color.pixelFormat == MTLPixelFormatInvalid) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+			if (color.pixelFormat == MTLPixelFormatInvalid)
+			{
+				std::fprintf(stderr, "vkCreateGraphicsPipelines: unsupported color attachment "
+				    "index=%zu VkFormat=%d\n", i, static_cast<int>(colorFormats[i]));
+				return VK_ERROR_FORMAT_NOT_SUPPORTED;
+			}
 			color.writeMask = ToMTLColorWriteMask(blend.colorWriteMask);
 			color.blendingEnabled = blend.blendEnable == VK_TRUE;
 			color.sourceRGBBlendFactor = ToMTLBlendFactor(blend.srcColorBlendFactor);
@@ -4537,27 +5072,41 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
 		if (stencilFormat != VK_FORMAT_UNDEFINED) descriptor.stencilAttachmentPixelFormat = Lumen::MetalVulkan::ToMTLPixelFormat(stencilFormat);
 		pipeline->renderDescriptor = [descriptor copy];
 		NSError* error = nil;
-		if (pipeline->cull)
+		if (pipeline->cull || guestMesh)
 		{
 			if (@available(macOS 13.0, iOS 16.0, *))
 			{
 				MTLMeshRenderPipelineDescriptor* mesh = [MTLMeshRenderPipelineDescriptor new];
-				mesh.meshFunction = pipeline->cull->mesh.function;
+				mesh.meshFunction = guestMesh ? vertexFunction : pipeline->cull->mesh.function;
 				mesh.fragmentFunction = fragmentFunction;
 				mesh.rasterSampleCount = descriptor.rasterSampleCount;
 				mesh.rasterizationEnabled = descriptor.rasterizationEnabled;
 				mesh.depthAttachmentPixelFormat = descriptor.depthAttachmentPixelFormat;
 				mesh.stencilAttachmentPixelFormat = descriptor.stencilAttachmentPixelFormat;
-				mesh.maxTotalThreadsPerMeshThreadgroup = 1;
+				const auto local = pipeline->meshThreads;
+				if (guestMesh)
+				{
+					VkPhysicalDeviceMeshShaderPropertiesEXT limits {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
+					Lumen::MetalVulkan::GetMeshShaderProperties(device->metalDevice, limits);
+					if (local.width > limits.maxMeshWorkGroupSize[0] || local.height > limits.maxMeshWorkGroupSize[1] ||
+					    local.depth > limits.maxMeshWorkGroupSize[2] ||
+					    local.width * local.height * local.depth > limits.maxMeshWorkGroupInvocations)
+						return VK_ERROR_FEATURE_NOT_PRESENT;
+				}
+				mesh.maxTotalThreadsPerMeshThreadgroup = local.width * local.height * local.depth;
 				for (size_t i = 0; i < 8; ++i) mesh.colorAttachments[i] = [descriptor.colorAttachments[i] copy];
 				pipeline->meshDescriptor = [mesh copy];
-				pipeline->renderState = [device->metalDevice newRenderPipelineStateWithMeshDescriptor:mesh
-				    options:MTLPipelineOptionNone reflection:nil error:&error];
-				if (pipeline->renderState == nil) { PrintMetalError("cull mesh pipeline", error); return VK_ERROR_INVALID_SHADER_NV; }
+				uint32_t groupSize;
+				pipeline->renderState = CreateMeshRenderState(pipeline.get(), mesh, groupSize, &error);
+				if (pipeline->cull) pipeline->cull->groupSize = groupSize;
+				if (pipeline->renderState == nil) { PrintMetalError("mesh pipeline", error); return VK_ERROR_INVALID_SHADER_NV; }
+				if (guestMesh && (pipeline->renderState.meshThreadExecutionWidth != 32 ||
+				    pipeline->renderState.maxTotalThreadsPerMeshThreadgroup < mesh.maxTotalThreadsPerMeshThreadgroup)) return VK_ERROR_FEATURE_NOT_PRESENT;
 				for (size_t i = 0; i < 8; ++i) mesh.colorAttachments[i].writeMask = MTLColorWriteMaskNone;
-				pipeline->renderStateNoColor = [device->metalDevice newRenderPipelineStateWithMeshDescriptor:mesh
-				    options:MTLPipelineOptionNone reflection:nil error:&error];
-				if (pipeline->renderStateNoColor == nil) { PrintMetalError("cull mesh no-color pipeline", error); return VK_ERROR_INVALID_SHADER_NV; }
+				pipeline->renderStateNoColor = CreateMeshRenderState(pipeline.get(), mesh, groupSize, &error);
+				if (pipeline->cull) pipeline->cull->noColorGroupSize = groupSize;
+				if (pipeline->renderStateNoColor == nil) { PrintMetalError("mesh no-color pipeline", error); return VK_ERROR_INVALID_SHADER_NV; }
+				if (guestMesh && pipeline->renderStateNoColor.meshThreadExecutionWidth != 32) return VK_ERROR_FEATURE_NOT_PRESENT;
 				pipelines[pipelineIndex] = pipeline.release();
 				continue;
 			}
@@ -4604,6 +5153,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice device, VkPipel
 		pipeline->device = device;
 		pipeline->layout = info.layout;
 		pipeline->bindPoint = VK_PIPELINE_BIND_POINT_COMPUTE;
+		pipeline->traceCompute = info.stage.module->traceHash;
 		if (info.stage.module->usesPhysicalAddresses) pipeline->physicalAddressStages = VK_SHADER_STAGE_COMPUTE_BIT;
 		id<MTLFunction> function = nil;
 		const VkResult result = CompileMetalFunction(device, info.stage.module, info.layout, info.stage, &function,
@@ -4771,6 +5321,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(VkCommandBuffer commandBuffer, VkP
 		if (size != 0) std::memcpy(destination.data() + offset, values, size);
 	};
 	if ((stageFlags & VK_SHADER_STAGE_VERTEX_BIT) != 0) update(state->vertexPushConstants);
+	if ((stageFlags & VK_SHADER_STAGE_MESH_BIT_EXT) != 0) update(state->meshPushConstants);
 	if ((stageFlags & VK_SHADER_STAGE_FRAGMENT_BIT) != 0) update(state->fragmentPushConstants);
 	if ((stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) != 0) update(state->computePushConstants);
 	if ((stageFlags & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) != 0) update(state->tessControlPushConstants);
@@ -4779,7 +5330,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(VkCommandBuffer commandBuffer, VkP
 	auto snapshot = std::make_shared<ReplayState>(*state);
 	Record(commandBuffer, __func__, [snapshot, stageFlags](Lumen::MetalVulkan::EncodingContext& context)
 	{
-		if ((stageFlags & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)) != 0)
+		if ((stageFlags & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT)) != 0)
 		{
 			const VkResult result = ApplyGraphicsState(context, snapshot);
 			if (result != VK_SUCCESS) return result;
@@ -4933,7 +5484,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer commandBuffer, uint32_t ver
 	                                 uint32_t firstVertex, uint32_t firstInstance)
 {
 	auto recordingState = GetReplayState(commandBuffer);
-	if (!recordingState || recordingState->graphicsPipeline == VK_NULL_HANDLE) { RecordError(commandBuffer, __func__, VK_ERROR_INITIALIZATION_FAILED); return; }
+	if (!recordingState || recordingState->graphicsPipeline == VK_NULL_HANDLE || recordingState->graphicsPipeline->guestMesh) { RecordError(commandBuffer, __func__, VK_ERROR_INITIALIZATION_FAILED); return; }
 	if (recordingState->graphicsPipeline->scissorDynamic && !recordingState->scissorSet)
 	{
 		RecordError(commandBuffer, __func__, VK_ERROR_INITIALIZATION_FAILED);
@@ -4954,6 +5505,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer commandBuffer, uint32_t ver
 		ObserveMetalStateSnapshotConsumer();
 		if ((state->graphicsPipeline->dynamicStates.count(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY) ? state->topology : state->graphicsPipeline->topology) == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN)
 		{
+			TraceGpuWork(context, context.renderEncoder, state->graphicsPipeline, "draw-fan", vertexCount, instanceCount, firstVertex);
 			if (vertexCount < 3 || instanceCount == 0) return VK_SUCCESS;
 			id<MTLBuffer> fanIndexBuffer = nil;
 			NSUInteger fanIndexCount = 0;
@@ -4966,6 +5518,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer commandBuffer, uint32_t ver
 			                               instanceCount:instanceCount baseVertex:0 baseInstance:firstInstance];
 			return VK_SUCCESS;
 		}
+		TraceGpuWork(context, context.renderEncoder, state->graphicsPipeline, "draw", vertexCount, instanceCount, firstVertex);
 		[context.renderEncoder drawPrimitives:ToMTLPrimitiveType((state->graphicsPipeline->dynamicStates.count(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY) ? state->topology : state->graphicsPipeline->topology))
 		                           vertexStart:firstVertex vertexCount:vertexCount instanceCount:instanceCount
 		                            baseInstance:firstInstance];
@@ -4977,7 +5530,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer commandBuffer, uint3
 	                                        uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance)
 {
 	auto recordingState = GetReplayState(commandBuffer);
-	if (!recordingState || recordingState->graphicsPipeline == VK_NULL_HANDLE || recordingState->indexBuffer == VK_NULL_HANDLE)
+	if (!recordingState || recordingState->graphicsPipeline == VK_NULL_HANDLE || recordingState->graphicsPipeline->guestMesh || recordingState->indexBuffer == VK_NULL_HANDLE)
 	{
 		RecordError(commandBuffer, __func__, VK_ERROR_INITIALIZATION_FAILED);
 		return;
@@ -5002,6 +5555,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer commandBuffer, uint3
 		const VkResult result = ApplyGraphicsState(context, state, true);
 		if (result != VK_SUCCESS) return result;
 		ObserveMetalStateSnapshotConsumer();
+		TraceGpuWork(context, context.renderEncoder, state->graphicsPipeline, "draw-index", indexCount, instanceCount, firstIndex);
 		const VkDeviceSize indexSize = IndexTypeSize(state->indexType);
 		const VkDeviceSize firstIndexOffset = static_cast<VkDeviceSize>(firstIndex) * indexSize;
 		if (firstIndexOffset > std::numeric_limits<VkDeviceSize>::max() - state->indexOffset)
@@ -5036,6 +5590,40 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer commandBuffer, uint3
 	});
 }
 
+VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer,
+                                                 uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
+{
+	auto recording = GetReplayState(commandBuffer);
+	const auto limit = Lumen::MetalVulkan::MaxMeshWorkGroups;
+	if (!recording || !recording->graphicsPipeline || !recording->graphicsPipeline->guestMesh ||
+	    groupCountX > limit || groupCountY > limit || groupCountZ > limit ||
+	    (groupCountZ && uint64_t(groupCountX) * groupCountY > limit / groupCountZ) ||
+	    (recording->graphicsPipeline->scissorDynamic && !recording->scissorSet))
+	{
+		RecordError(commandBuffer, __func__, VK_ERROR_INITIALIZATION_FAILED);
+		return;
+	}
+	const auto state = std::make_shared<ReplayState>(*recording);
+	Record(commandBuffer, __func__, [state, groupCountX, groupCountY, groupCountZ](Lumen::MetalVulkan::EncodingContext& context) -> VkResult {
+		if (context.renderEncoder == nil || !context.logicalRenderPassActive) return VK_ERROR_INITIALIZATION_FAILED;
+		if (groupCountX == 0 || groupCountY == 0 || groupCountZ == 0) return VK_SUCCESS;
+		if (@available(macOS 13.0, iOS 16.0, *))
+		{
+			if (const auto result = PrepareReusablePassDraw(context, state); result != VK_SUCCESS) return result;
+			if (const auto result = ApplyGraphicsState(context, state, true); result != VK_SUCCESS) return result;
+			if (const auto result = InvalidateStorageShadows(*state, VK_PIPELINE_BIND_POINT_GRAPHICS); result != VK_SUCCESS) return result;
+			ObserveMetalStateSnapshotConsumer();
+			if (context.traceId) TraceGpuWork(context, context.renderEncoder, state->graphicsPipeline, "mesh",
+			    groupCountX, groupCountY, groupCountZ, TraceGridGroupCount(groupCountX, groupCountY, groupCountZ));
+			[context.renderEncoder drawMeshThreadgroups:MTLSizeMake(groupCountX, groupCountY, groupCountZ)
+			                  threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+			                    threadsPerMeshThreadgroup:state->graphicsPipeline->meshThreads];
+			return VK_SUCCESS;
+		}
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	});
+}
+
 VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer commandBuffer, uint32_t groupCountX,
 	                                     uint32_t groupCountY, uint32_t groupCountZ)
 {
@@ -5044,17 +5632,17 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer commandBuffer, uint32_t
 	auto state = std::make_shared<ReplayState>(*recordingState);
 	Record(commandBuffer, __func__, [state, groupCountX, groupCountY, groupCountZ](Lumen::MetalVulkan::EncodingContext& context)
 	{
-		Lumen::MetalVulkan::EndEncoding(context);
-		context.computeEncoder = [context.commandBuffer computeCommandEncoder];
-		if (context.computeEncoder == nil) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+		if (!BeginDispatchEncoding(context)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 		const VkResult result = ApplyComputeState(context, state, true);
 		if (result != VK_SUCCESS) return result;
 		ObserveMetalStateSnapshotConsumer();
 		if (groupCountX != 0 && groupCountY != 0 && groupCountZ != 0)
 		{
-			const VkResult invalidate = InvalidateComputeStorageShadows(state);
+			const VkResult invalidate = InvalidateStorageShadows(*state, VK_PIPELINE_BIND_POINT_COMPUTE);
 			if (invalidate != VK_SUCCESS) return invalidate;
 		}
+		if (context.traceId) TraceGpuWork(context, context.computeEncoder, state->computePipeline, "dispatch",
+		    groupCountX, groupCountY, groupCountZ, TraceGridGroupCount(groupCountX, groupCountY, groupCountZ));
 		[context.computeEncoder dispatchThreadgroups:MTLSizeMake(groupCountX, groupCountY, groupCountZ)
 		                         threadsPerThreadgroup:state->computePipeline->computeThreads];
 		return VK_SUCCESS;
@@ -5070,10 +5658,9 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDispatchIndirect(VkCommandBuffer commandBuffer, 
 	}
 	auto state = std::make_shared<ReplayState>(*recording);
 	Record(commandBuffer, __func__, [state, buffer, offset](Lumen::MetalVulkan::EncodingContext& context) -> VkResult {
-		Lumen::MetalVulkan::EndEncoding(context);
-		context.computeEncoder = [context.commandBuffer computeCommandEncoder];
-		if (context.computeEncoder == nil) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+		if (!BeginDispatchEncoding(context)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 		if (const auto result = ApplyComputeState(context, state, true); result != VK_SUCCESS) return result;
+		TraceGpuWork(context, context.computeEncoder, state->computePipeline, "dispatch-indirect", offset, 0, 0);
 		[context.computeEncoder dispatchThreadgroupsWithIndirectBuffer:buffer->metalBuffer
 		                                         indirectBufferOffset:BufferMetalOffset(buffer, offset)
 		                                        threadsPerThreadgroup:state->computePipeline->computeThreads];
@@ -5081,25 +5668,69 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDispatchIndirect(VkCommandBuffer commandBuffer, 
 	});
 }
 
-static void DrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
-                         uint32_t count, uint32_t stride, bool indexed, VkBuffer countBuffer = VK_NULL_HANDLE, VkDeviceSize countOffset = 0)
+enum class IndirectDraw { Vertices, Indices, MeshGroups };
+
+static void DrawIndirect(const char* commandName, VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+                         uint32_t count, uint32_t stride, IndirectDraw kind, VkBuffer countBuffer = VK_NULL_HANDLE, VkDeviceSize countOffset = 0)
 {
 	auto recording = GetReplayState(commandBuffer);
-	const size_t commandSize = indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
+	const bool indexed = kind == IndirectDraw::Indices;
+	const bool mesh = kind == IndirectDraw::MeshGroups;
+	const size_t commandSize = mesh ? sizeof(VkDrawMeshTasksIndirectCommandEXT) :
+	                           indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
 	const uint64_t size = count == 0 ? 0 : uint64_t(count - 1) * stride + commandSize;
 	if (!recording || recording->graphicsPipeline == VK_NULL_HANDLE || buffer == VK_NULL_HANDLE ||
+	    recording->graphicsPipeline->guestMesh != mesh ||
+	    (mesh && ((offset & 3) || (count > 1 && (stride & 3)) || !(buffer->usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) ||
+	              (recording->graphicsPipeline->scissorDynamic && !recording->scissorSet))) ||
 	    (indexed && recording->indexBuffer == VK_NULL_HANDLE) ||
 	    (count > 1 && stride < commandSize) || !BufferRangeInBounds(buffer, offset, size) ||
         (countBuffer != VK_NULL_HANDLE && !BufferRangeInBounds(countBuffer, countOffset, sizeof(uint32_t)))) {
-		RecordError(commandBuffer, indexed ? "vkCmdDrawIndexedIndirect" : "vkCmdDrawIndirect", VK_ERROR_INITIALIZATION_FAILED); return;
+		RecordError(commandBuffer, commandName, VK_ERROR_INITIALIZATION_FAILED); return;
 	}
 	auto state = std::make_shared<ReplayState>(*recording);
-	Record(commandBuffer, indexed ? "vkCmdDrawIndexedIndirect" : "vkCmdDrawIndirect",
-	       [state, buffer, offset, count, stride, indexed, countBuffer, countOffset](Lumen::MetalVulkan::EncodingContext& context) -> VkResult {
+	Record(commandBuffer, commandName,
+	       [state, buffer, offset, count, stride, indexed, mesh, commandSize, countBuffer, countOffset](Lumen::MetalVulkan::EncodingContext& context) -> VkResult {
 		if (context.renderEncoder == nil || !context.logicalRenderPassActive) return VK_ERROR_INITIALIZATION_FAILED;
-		if (state->graphicsPipeline->tessellation || state->graphicsPipeline->cull)
+		if (state->graphicsPipeline->tessellation)
 			return VK_ERROR_FEATURE_NOT_PRESENT;
-		if ((state->graphicsPipeline->dynamicStates.count(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY) ? state->topology : state->graphicsPipeline->topology) == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) return VK_ERROR_FEATURE_NOT_PRESENT;
+		if (state->graphicsPipeline->cull)
+		{
+			// The exact vertex count sizes the private capture buffer for each draw.
+			// ReadBufferBytes only returns coherent host bytes or a complete transfer shadow.
+			uint32_t draws = count;
+			std::vector<uint8_t> bytes;
+			if (draws && countBuffer)
+			{
+				const auto read = ReadBufferBytes(countBuffer, countOffset, sizeof(uint32_t), &bytes);
+				if (read != VK_SUCCESS) return read;
+				std::memcpy(&draws, bytes.data(), sizeof(draws));
+				draws = std::min(draws, count);
+			}
+			for (uint32_t i = 0; i < draws; ++i)
+			{
+				const auto read = ReadBufferBytes(buffer, offset + uint64_t(i) * stride, commandSize, &bytes);
+				if (read != VK_SUCCESS) return read;
+				VkResult draw;
+				if (indexed)
+				{
+					VkDrawIndexedIndirectCommand args;
+					std::memcpy(&args, bytes.data(), sizeof(args));
+					draw = DrawCull(context, state, args.indexCount, args.instanceCount, args.firstIndex,
+					                args.vertexOffset, args.firstInstance, true);
+				}
+				else
+				{
+					VkDrawIndirectCommand args;
+					std::memcpy(&args, bytes.data(), sizeof(args));
+					draw = DrawCull(context, state, args.vertexCount, args.instanceCount, args.firstVertex,
+					                0, args.firstInstance, false);
+				}
+				if (draw != VK_SUCCESS) return draw;
+			}
+			return VK_SUCCESS;
+		}
+		if (!mesh && (state->graphicsPipeline->dynamicStates.count(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY) ? state->topology : state->graphicsPipeline->topology) == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) return VK_ERROR_FEATURE_NOT_PRESENT;
         if (count == 0) return VK_SUCCESS;
         id<MTLBuffer> arguments = buffer->metalBuffer;
         VkDeviceSize argumentsBase = BufferMetalOffset(buffer, offset);
@@ -5135,7 +5766,7 @@ static void DrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDevic
             if (pass.depthAttachment.texture != nil) pass.depthAttachment.loadAction = MTLLoadActionLoad;
             if (pass.stencilAttachment.texture != nil) pass.stencilAttachment.loadAction = MTLLoadActionLoad;
             Lumen::MetalVulkan::EndEncoding(context, true);
-            const uint32_t words = indexed ? 5 : 4;
+            const uint32_t words = static_cast<uint32_t>(commandSize / sizeof(uint32_t));
             arguments = [device->metalDevice newBufferWithLength:uint64_t(count)*words*4 options:MTLResourceStorageModePrivate];
             auto encoder = [context.commandBuffer computeCommandEncoder];
             if (arguments == nil || encoder == nil) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -5145,6 +5776,7 @@ static void DrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDevic
             [encoder setBuffer:arguments offset:0 atIndex:2];
             const uint32_t layout[2] = {stride/4,words};
             [encoder setBytes:layout length:sizeof(layout) atIndex:3];
+            TraceGpuWork(context, encoder, state->graphicsPipeline, "mask-indirect", count, 1, 1, (uint64_t(count) + 63) / 64);
             [encoder dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(count,64),1,1)];
             [encoder endEncoding];
             if (const auto result = Lumen::MetalVulkan::BeginRenderEncoding(context, pass); result != VK_SUCCESS) return result;
@@ -5156,8 +5788,23 @@ static void DrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDevic
         }
 		if (const auto result = PrepareReusablePassDraw(context, state); result != VK_SUCCESS) return result;
 		if (const auto result = ApplyGraphicsState(context, state, true); result != VK_SUCCESS) return result;
+		if (mesh)
+		{
+			if (const auto result = InvalidateStorageShadows(*state, VK_PIPELINE_BIND_POINT_GRAPHICS); result != VK_SUCCESS) return result;
+			ObserveMetalStateSnapshotConsumer();
+		}
 		for (uint32_t i = 0; i < count; ++i) {
+			TraceGpuWork(context, context.renderEncoder, state->graphicsPipeline, mesh ? "mesh-indirect" : indexed ? "draw-index-indirect" : "draw-indirect", i, count, argumentStride);
 			const auto argumentOffset = argumentsBase + uint64_t(i) * argumentStride;
+			if (mesh)
+			{
+				if (@available(macOS 13.0, iOS 16.0, *))
+					[context.renderEncoder drawMeshThreadgroupsWithIndirectBuffer:arguments indirectBufferOffset:argumentOffset
+					                                    threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+					                                      threadsPerMeshThreadgroup:state->graphicsPipeline->meshThreads];
+				else return VK_ERROR_FEATURE_NOT_PRESENT;
+				continue;
+			}
 			const auto primitive = ToMTLPrimitiveType((state->graphicsPipeline->dynamicStates.count(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY) ? state->topology : state->graphicsPipeline->topology));
 			if (indexed)
 				[context.renderEncoder drawIndexedPrimitives:primitive indexType:ToMTLIndexType(state->indexType)
@@ -5171,10 +5818,26 @@ static void DrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDevic
 }
 VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
                                             VkDeviceSize offset, uint32_t count, uint32_t stride)
-{ DrawIndirect(commandBuffer, buffer, offset, count, stride, false); }
+{ DrawIndirect(__func__, commandBuffer, buffer, offset, count, stride, IndirectDraw::Vertices); }
 VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
                                                    VkDeviceSize offset, uint32_t count, uint32_t stride)
-{ DrawIndirect(commandBuffer, buffer, offset, count, stride, true); }
+{ DrawIndirect(__func__, commandBuffer, buffer, offset, count, stride, IndirectDraw::Indices); }
+
+VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                                                        VkDeviceSize offset, uint32_t count, uint32_t stride)
+{ DrawIndirect(__func__, commandBuffer, buffer, offset, count, stride, IndirectDraw::MeshGroups); }
+
+VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                                                             VkDeviceSize offset, VkBuffer countBuffer,
+                                                             VkDeviceSize countOffset, uint32_t maximum, uint32_t stride)
+{
+	if (!countBuffer || (countOffset & 3) || !(countBuffer->usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT))
+	{
+		RecordError(commandBuffer, __func__, VK_ERROR_INITIALIZATION_FAILED);
+		return;
+	}
+	DrawIndirect(__func__, commandBuffer, buffer, offset, maximum, stride, IndirectDraw::MeshGroups, countBuffer, countOffset);
+}
 
 VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
                                                  VkBuffer countBuffer, VkDeviceSize countOffset, uint32_t maximum, uint32_t stride)
@@ -5182,7 +5845,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCount(VkCommandBuffer commandBuffer,
     if (countBuffer == VK_NULL_HANDLE || (countOffset & 3) || (offset & 3) || (stride & 3)) {
         RecordError(commandBuffer, __func__, VK_ERROR_INITIALIZATION_FAILED); return;
     }
-    DrawIndirect(commandBuffer, buffer, offset, maximum, stride, false, countBuffer, countOffset);
+    DrawIndirect(__func__, commandBuffer, buffer, offset, maximum, stride, IndirectDraw::Vertices, countBuffer, countOffset);
 }
 VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
                                                         VkBuffer countBuffer, VkDeviceSize countOffset, uint32_t maximum, uint32_t stride)
@@ -5190,7 +5853,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCount(VkCommandBuffer command
     if (countBuffer == VK_NULL_HANDLE || (countOffset & 3) || (offset & 3) || (stride & 3)) {
         RecordError(commandBuffer, __func__, VK_ERROR_INITIALIZATION_FAILED); return;
     }
-    DrawIndirect(commandBuffer, buffer, offset, maximum, stride, true, countBuffer, countOffset);
+    DrawIndirect(__func__, commandBuffer, buffer, offset, maximum, stride, IndirectDraw::Indices, countBuffer, countOffset);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkCmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer,
@@ -5213,6 +5876,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdFillBuffer(VkCommandBuffer commandBuffer, VkBuff
 			[context.blitEncoder copyFromBuffer:source sourceOffset:0 toBuffer:buffer->metalBuffer
 			                  destinationOffset:BufferMetalOffset(buffer, offset + done) size:std::min<uint64_t>(chunkSize, size - done)];
 		std::lock_guard lock(buffer->mutex);
+		Lumen::MetalVulkan::SynchronizeDeviceAddressShadowLocked(buffer);
 		buffer->hostGpuWriteSeen = true;
 		buffer->cpuShadowRanges.clear();
 		return VK_SUCCESS;
@@ -5255,6 +5919,11 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(VkCommandBuffer commandBuffer, c
 		if (!reuse) Lumen::MetalVulkan::EndEncoding(context);
 		MTLRenderPassDescriptor* descriptor = [MTLRenderPassDescriptor renderPassDescriptor];
 		descriptor.renderTargetArrayLength = framebuffer->layers;
+		if (renderPass->colorAttachment.attachment == VK_ATTACHMENT_UNUSED && !renderPass->hasDepthAttachment)
+		{
+			descriptor.renderTargetWidth = framebuffer->width;
+			descriptor.renderTargetHeight = framebuffer->height;
+		}
 		auto resolveView = [framebuffer](uint32_t attachment) -> id<MTLTexture>
 		{
 			if (attachment >= framebuffer->attachments.size() || framebuffer->attachments[attachment] == VK_NULL_HANDLE)
@@ -5408,6 +6077,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBeginRendering(VkCommandBuffer commandBuffer, co
 		if (const auto result = apply(stencil, descriptor.stencilAttachment); result != VK_SUCCESS) return result;
 		descriptor.depthAttachment.clearDepth = depth.clearValue.depthStencil.depth;
 		descriptor.stencilAttachment.clearStencil = stencil.clearValue.depthStencil.stencil;
+		if (const auto result = PrepareColorAlias(context,descriptor,colors,layers); result != VK_SUCCESS) return result;
 		if (const auto result = Lumen::MetalVulkan::BeginRenderEncoding(context, descriptor); result != VK_SUCCESS) return result;
 		context.logicalRenderPassActive = true;
 		context.retainedRenderArea = area;
@@ -5422,6 +6092,14 @@ VKAPI_ATTR void VKAPI_CALL vkCmdEndRendering(VkCommandBuffer commandBuffer)
 {
 	Record(commandBuffer, __func__, [](Lumen::MetalVulkan::EncodingContext& context) -> VkResult {
 		if (!context.logicalRenderPassActive) return VK_ERROR_INITIALIZATION_FAILED;
+		if (context.colorAlias.view)
+		{
+			const bool store = context.retainedRenderDescriptor.colorAttachments[context.colorAlias.secondary].storeAction == MTLStoreActionStore;
+			Lumen::MetalVulkan::EndRenderEncoding(context);
+			if (store)
+				if (const auto result = MergeColorAlias(context); result != VK_SUCCESS) return result;
+			context.colorAlias = {};
+		}
 		Lumen::MetalVulkan::EndEncoding(context);
 		return VK_SUCCESS;
 	});
@@ -5639,19 +6317,33 @@ VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage(VkCommandBuffer commandBuffer, VkImage
 			    subresource.layerCount > image->arrayLayers - subresource.baseArrayLayer ||
 			    offset.x < 0 || offset.y < 0 || offset.z < 0 ||
 			    copy.extent.width == 0 || copy.extent.height == 0 || copy.extent.depth == 0) return false;
-			const uint32_t width = std::max(1u, image->extent.width >> subresource.mipLevel);
-			const uint32_t height = std::max(1u, image->extent.height >> subresource.mipLevel);
-			const uint32_t depth = std::max(1u, image->extent.depth >> subresource.mipLevel);
-			if (uint32_t(offset.x) >= width || copy.extent.width > width - offset.x ||
-			    uint32_t(offset.y) >= height || copy.extent.height > height - offset.y) return false;
+			const auto mip = MipExtent(image, subresource.mipLevel);
+			if (uint32_t(offset.x) >= mip.width || copy.extent.width > mip.width - offset.x ||
+			    uint32_t(offset.y) >= mip.height || copy.extent.height > mip.height - offset.y) return false;
+			if (BytesPerBlock(image->format) != 0 && !ValidCompressedRegion(offset, copy.extent, mip)) return false;
 			if (image->imageType == VK_IMAGE_TYPE_3D)
-				return uint32_t(offset.z) < depth && copy.extent.depth <= depth - offset.z;
+				return uint32_t(offset.z) < mip.depth && copy.extent.depth <= mip.depth - offset.z;
 			return offset.z == 0;
 		};
 		const bool compatibleLayers = sourceVolume == destinationVolume
 		    ? copy.srcSubresource.layerCount == copy.dstSubresource.layerCount &&
 		      (sourceVolume || copy.extent.depth == 1)
 		    : (sourceVolume ? copy.dstSubresource.layerCount : copy.srcSubresource.layerCount) == copy.extent.depth;
+		if (BytesPerBlock(source->format) != 0 && ((copy.extent.width | copy.extent.height) & 3u) != 0)
+		{
+			static const bool trace = [] {
+				const char* value = std::getenv("LUMEN_METAL_BC_COPY_TRACE");
+				return value != nullptr && std::strcmp(value, "1") == 0;
+			}();
+			if (trace) {
+				const auto src = MipExtent(source, copy.srcSubresource.mipLevel);
+				const auto dst = MipExtent(destination, copy.dstSubresource.mipLevel);
+				std::fprintf(stderr, "[METAL_BC_COPY] format=%d/%d srcMip=%u(%ux%u)+%d,%d dstMip=%u(%ux%u)+%d,%d extent=%ux%ux%u\n",
+				    source->format, destination->format, copy.srcSubresource.mipLevel, src.width, src.height,
+				    copy.srcOffset.x, copy.srcOffset.y, copy.dstSubresource.mipLevel, dst.width, dst.height,
+				    copy.dstOffset.x, copy.dstOffset.y, copy.extent.width, copy.extent.height, copy.extent.depth);
+			}
+		}
 		if (!valid(source, copy.srcSubresource, copy.srcOffset) ||
 		    !valid(destination, copy.dstSubresource, copy.dstOffset) || !compatibleLayers ||
 		    source->samples != destination->samples)
@@ -5663,7 +6355,22 @@ VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage(VkCommandBuffer commandBuffer, VkImage
 	Record(commandBuffer, __func__, [source, destination, copies = std::move(copies)](Lumen::MetalVulkan::EncodingContext& context)
 	{
 		Lumen::MetalVulkan::EndEncoding(context);
-		if (source->metalTexture == nil || destination->metalTexture == nil) return VK_ERROR_INITIALIZATION_FAILED;
+		id<MTLTexture> sourceTexture = source->metalTexture;
+		id<MTLTexture> destinationTexture = destination->metalTexture;
+		if (sourceTexture == nil || destinationTexture == nil) return VK_ERROR_INITIALIZATION_FAILED;
+		if (sourceTexture.pixelFormat != destinationTexture.pixelFormat)
+		{
+			const auto sourceClass = Lumen::MetalVulkan::ToMTLPixelFormat(LinearCopyFormat(source->format));
+			const auto destinationClass = Lumen::MetalVulkan::ToMTLPixelFormat(LinearCopyFormat(destination->format));
+			if (sourceClass != destinationClass) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+			if ((sourceTexture.usage & MTLTextureUsagePixelFormatView) != 0)
+				sourceTexture = [sourceTexture newTextureViewWithPixelFormat:destinationTexture.pixelFormat];
+			else if ((destinationTexture.usage & MTLTextureUsagePixelFormatView) != 0)
+				destinationTexture = [destinationTexture newTextureViewWithPixelFormat:sourceTexture.pixelFormat];
+			else
+				return VK_ERROR_FORMAT_NOT_SUPPORTED;
+			if (sourceTexture == nil || destinationTexture == nil) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+		}
 		context.blitEncoder = [context.commandBuffer blitCommandEncoder];
 		if (context.blitEncoder == nil) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 		for (const auto& copy: copies)
@@ -5672,6 +6379,8 @@ VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage(VkCommandBuffer commandBuffer, VkImage
 			const bool destinationVolume = destination->imageType == VK_IMAGE_TYPE_3D;
 			const bool volumeArrayCopy = sourceVolume != destinationVolume;
 			const uint32_t slices = volumeArrayCopy ? copy.extent.depth : copy.srcSubresource.layerCount;
+			const MTLSize size = MTLSizeMake(copy.extent.width, copy.extent.height,
+			                                 volumeArrayCopy ? 1 : copy.extent.depth);
 			for (uint32_t layer = 0; layer < slices; ++layer)
 			{
 				// Vulkan maps depth slices onto array layers for 3D/2D copies.
@@ -5681,13 +6390,14 @@ VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage(VkCommandBuffer commandBuffer, VkImage
 				const uint32_t destinationSlice = destinationVolume ? 0 : copy.dstSubresource.baseArrayLayer + layer;
 				const uint32_t sourceZ = copy.srcOffset.z + (volumeArrayCopy && sourceVolume ? layer : 0);
 				const uint32_t destinationZ = copy.dstOffset.z + (volumeArrayCopy && destinationVolume ? layer : 0);
-				[context.blitEncoder copyFromTexture:source->metalTexture
+				const MTLOrigin sourceOrigin = MTLOriginMake(copy.srcOffset.x, copy.srcOffset.y, sourceZ);
+				const MTLOrigin destinationOrigin = MTLOriginMake(copy.dstOffset.x, copy.dstOffset.y, destinationZ);
+				[context.blitEncoder copyFromTexture:sourceTexture
 				                          sourceSlice:sourceSlice sourceLevel:copy.srcSubresource.mipLevel
-				                         sourceOrigin:MTLOriginMake(copy.srcOffset.x, copy.srcOffset.y, sourceZ)
-				                           sourceSize:MTLSizeMake(copy.extent.width, copy.extent.height, volumeArrayCopy ? 1 : copy.extent.depth)
-				                            toTexture:destination->metalTexture
+				                         sourceOrigin:sourceOrigin sourceSize:size
+				                            toTexture:destinationTexture
 				                     destinationSlice:destinationSlice destinationLevel:copy.dstSubresource.mipLevel
-				                    destinationOrigin:MTLOriginMake(copy.dstOffset.x, copy.dstOffset.y, destinationZ)];
+				                    destinationOrigin:destinationOrigin];
 			}
 		}
 		return VK_SUCCESS;

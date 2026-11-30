@@ -1,0 +1,69 @@
+--- a/spirv_msl.cpp
++++ b/spirv_msl.cpp
+@@ -1590,8 +1590,17 @@
+ 			          to_restrict(var.self, true), name, "[] =");
+ 			begin_scope();
+ 			uint32_t array_size = get_resource_array_size(type, var.self);
++			const bool aliased = find(buffer_aliases_discrete.begin(), buffer_aliases_discrete.end(), var.self) != buffer_aliases_discrete.end();
++			const auto alias_name = join("spvBufferAliasSet", get_decoration(var.self, DecorationDescriptorSet),
++										 "Binding", get_decoration(var.self, DecorationBinding));
+ 			for (uint32_t i = 0; i < array_size; ++i)
+-				statement(name, "_", i, ",");
++			{
++				if (aliased)
++					statement("(", get_argument_address_space(var), " ", type_to_glsl(buffer_type), "*)", alias_name,
++							  i ? join("_", i) : "", ",");
++				else
++					statement(name, "_", i, ",");
++			}
+ 			end_scope_decl();
+ 			statement_no_indent("");
+ 		}
+@@ -1605,6 +1614,9 @@
+ 	{
+ 		const auto &var = get<SPIRVariable>(var_id);
+ 		const auto &type = get_variable_data_type(var);
++		// Fixed arrays of typed pointers were emitted above.
++		if (!type.array.empty() && !is_var_runtime_size_array(var))
++			continue;
+ 		auto addr_space = get_argument_address_space(var);
+ 		auto name = to_name(var_id);
+ 
+@@ -14695,14 +14707,29 @@
+ 					                         "Binding",
+ 					                         get_decoration(var_id, DecorationBinding));
+ 
+-					// Declare the primary alias as void*
+-					if (!ep_args.empty())
+-						ep_args += ", ";
+-					ep_args += get_argument_address_space(var) + " void* " + primary_name;
+-					ep_args += " [[buffer(" + convert_to_string(r.index) + ")";
+-					if (interlocked_resources.count(var_id))
+-						ep_args += ", raster_order_group(0)";
+-					ep_args += "]]";
++					// Each discrete buffer array element has its own Metal buffer slot.
++					// A scalar alias views element zero of the same binding.
++					uint32_t count = 1;
++					for (const auto &other : resources)
++					{
++						if (other.discrete_descriptor_alias != r.var)
++							continue;
++						const auto &other_type = get_variable_data_type(*other.var);
++						if (!other_type.array.empty() && !is_var_runtime_size_array(*other.var))
++							count = max(count, get_resource_array_size(other_type, other.var->self));
++					}
++					for (uint32_t i = 0; i < count; ++i)
++					{
++						if (!ep_args.empty())
++							ep_args += ", ";
++						ep_args += get_argument_address_space(var) + " void* " + primary_name;
++						if (i)
++							ep_args += join("_", i);
++						ep_args += " [[buffer(" + convert_to_string(r.index + i) + ")";
++						if (interlocked_resources.count(var_id))
++							ep_args += ", raster_order_group(0)";
++						ep_args += "]]";
++					}
+ 				}
+ 
+ 				buffer_aliases_discrete.push_back(r.var->self);

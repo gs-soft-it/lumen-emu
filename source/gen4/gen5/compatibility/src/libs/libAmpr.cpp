@@ -42,6 +42,11 @@ struct ResultBuffer {
 	uint32_t errorOffset = 0;
 };
 
+struct HostFile {
+	std::string path;
+	uint64_t size;
+};
+
 struct ResolvedPathInfo {
 	int         result    = OK;
 	uint32_t    file_id   = 0xffffffffu;
@@ -54,8 +59,7 @@ static std::mutex                                        g_mutex;
 static uint32_t                                          g_next_submission_id = 1;
 static std::unordered_map<uint32_t, bool>                g_submissions;
 static std::condition_variable                           g_submission_cv;
-static std::unordered_map<uint32_t, std::string>         g_files;
-static std::unordered_map<uint32_t, uint64_t>            g_file_sizes;
+static std::unordered_map<uint32_t, HostFile>            g_files;
 static std::unordered_map<std::string, ResolvedPathInfo> g_resolved_paths;
 
 static bool IsValidGuestRange(uint64_t addr, uint64_t size, bool write = false) {
@@ -122,8 +126,7 @@ static int ReadGuestCString(uint64_t addr, char* out, size_t out_size) {
 
 static void RegisterHostPathLocked(uint32_t file_id, const std::string& host_path,
                                    uint64_t file_size, bool is_dir) {
-	g_files[file_id]      = host_path;
-	g_file_sizes[file_id] = is_dir ? 0 : file_size;
+	g_files.insert_or_assign(file_id, HostFile {host_path, is_dir ? 0 : file_size});
 }
 
 static void RegisterHostPath(uint32_t file_id, const std::string& host_path, uint64_t file_size,
@@ -138,17 +141,17 @@ static bool TryGetHostPath(uint32_t file_id, std::string* out) {
 	if (it == g_files.end()) {
 		return false;
 	}
-	*out = it->second;
+	*out = it->second.path;
 	return true;
 }
 
 static bool TryGetHostFileSize(uint32_t file_id, uint64_t* out) {
 	std::scoped_lock lock(g_mutex);
-	const auto       it = g_file_sizes.find(file_id);
-	if (it == g_file_sizes.end()) {
+	const auto       it = g_files.find(file_id);
+	if (it == g_files.end()) {
 		return false;
 	}
-	*out = it->second;
+	*out = it->second.size;
 	return true;
 }
 
@@ -157,24 +160,23 @@ static int GetHostPathStat(const std::string& host_path, LibKernel::FileSystem::
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 
-	const bool is_dir  = Common::File::IsDirectoryExisting(host_path);
-	const bool is_file = Common::File::IsFileExisting(host_path);
-	if (!is_dir && !is_file) {
+	const auto info = Common::File::GetInfo(host_path);
+	if (!info) {
 		return LibKernel::KERNEL_ERROR_ENOENT;
 	}
 
 	LibKernel::FileSystem::FileStat stat {};
-	stat.st_mode = 0000777u | (is_dir ? 0040000u : 0100000u);
+	stat.st_mode = 0000777u | (info->is_file ? 0100000u : 0040000u);
 
 	auto at = Common::DateTime::FromSystemUTC();
 	auto wt = at;
 
-	if (is_dir) {
+	if (!info->is_file) {
 		stat.st_size    = 0;
 		stat.st_blksize = 512;
 		stat.st_blocks  = 0;
 	} else {
-		stat.st_size    = static_cast<int64_t>(Common::File::Size(host_path));
+		stat.st_size    = static_cast<int64_t>(info->size);
 		stat.st_blksize = 512;
 		stat.st_blocks  = (stat.st_size + 511) / 512;
 
@@ -216,11 +218,9 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 		info.file_id         = AprShared::ComputeFileId(guest_path);
 		info.host_path       = Common::PathToString(real_path);
 
-		if (Common::File::IsDirectoryExisting(real_path)) {
-			info.is_dir    = true;
-			info.file_size = 0x10000;
-		} else if (Common::File::IsFileExisting(real_path)) {
-			info.file_size = Common::File::Size(real_path);
+		if (const auto host = Common::File::GetInfo(real_path)) {
+			info.is_dir    = !host->is_file;
+			info.file_size = host->is_file ? host->size : 0x10000;
 		} else {
 			info.result = LibKernel::KERNEL_ERROR_ENOENT;
 		}
@@ -445,27 +445,12 @@ static int KYTY_SYSV_ABI GetFileSize(uint32_t file_id, uint64_t* size) {
 		return KernelSyscallResult(LibKernel::KERNEL_ERROR_EFAULT);
 	}
 
-	std::string host_path;
-	if (!AprShared::TryGetHostPath(file_id, &host_path)) {
+	uint64_t cached_size = 0;
+	if (!AprShared::TryGetHostFileSize(file_id, &cached_size)) {
 		LOGF("\tAPR size failed for unknown file id: 0x%08" PRIx32 "\n", file_id);
 		return KernelSyscallResult(LibKernel::KERNEL_ERROR_ENOENT);
 	}
-
-	uint64_t cached_size = 0;
-	if (AprShared::TryGetHostFileSize(file_id, &cached_size)) {
-		*size = cached_size;
-		return OK;
-	}
-
-	if (Common::File::IsDirectoryExisting(host_path)) {
-		*size = 0;
-		return OK;
-	}
-	if (!Common::File::IsFileExisting(host_path)) {
-		return KernelSyscallResult(LibKernel::KERNEL_ERROR_ENOENT);
-	}
-
-	*size = Common::File::Size(host_path);
+	*size = cached_size;
 	return OK;
 }
 
@@ -892,24 +877,6 @@ static bool UpdateCommandBufferTypeFlags(uint64_t command_buffer, uint32_t set_b
 	return true;
 }
 
-static std::unordered_map<uint64_t, CommandBufferState>::iterator
-ResolveCommandBufferStateLocked(uint64_t command_buffer) {
-	auto it = g_command_buffers.find(command_buffer);
-	if (it != g_command_buffers.end() && !it->second.commands.empty()) {
-		return it;
-	}
-
-	const auto alias = g_command_buffer_aliases.find(command_buffer);
-	if (alias != g_command_buffer_aliases.end()) {
-		const auto alias_it = g_command_buffers.find(alias->second);
-		if (alias_it != g_command_buffers.end()) {
-			return alias_it;
-		}
-	}
-
-	return it;
-}
-
 static bool WriteVisibleCommandBufferPointers(uint64_t command_buffer, uint64_t buffer,
                                               uint64_t size) {
 	if (size > std::numeric_limits<uint32_t>::max() ||
@@ -960,7 +927,9 @@ static bool TryGetCommandBufferState(uint64_t command_buffer, CommandBufferState
 
 	{
 		std::scoped_lock lock(g_command_buffer_mutex);
-		const auto       it = ResolveCommandBufferStateLocked(command_buffer);
+		const auto       alias = g_command_buffer_aliases.find(command_buffer);
+		const auto       it    = g_command_buffers.find(
+		    alias != g_command_buffer_aliases.end() ? alias->second : command_buffer);
 		if (it != g_command_buffers.end()) {
 			*out = it->second;
 			return true;

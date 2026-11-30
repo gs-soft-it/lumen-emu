@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <optional>
 #include <span>
 #include "common/assert.h"
 #include "video_core/amdgpu/pixel_format.h"
@@ -23,7 +24,8 @@ bool IsPrimitiveCulled(AmdGpu::PrimitiveType type);
 
 float RasterizationLineWidth(AmdGpu::ShaderStageEnable::VgtStages stages,
                              AmdGpu::PrimitiveType primitive, AmdGpu::PolygonMode polygon_mode,
-                             float requested_width);
+                             float requested_width,
+                             std::optional<AmdGpu::GsOutputPrimitiveType> geometry_output = {});
 
 vk::PrimitiveTopology PrimitiveType(AmdGpu::PrimitiveType type);
 
@@ -49,7 +51,18 @@ vk::Filter Filter(AmdGpu::Filter filter);
 
 vk::SamplerReductionMode FilterMode(AmdGpu::FilterMode mode);
 
-vk::SamplerMipmapMode MipFilter(AmdGpu::MipFilter filter);
+constexpr std::optional<vk::SamplerMipmapMode> MipFilter(AmdGpu::MipFilter filter) {
+    switch (filter) {
+    case AmdGpu::MipFilter::None:
+    case AmdGpu::MipFilter::Point:
+        return vk::SamplerMipmapMode::eNearest;
+    case AmdGpu::MipFilter::Linear:
+        return vk::SamplerMipmapMode::eLinear;
+    default:
+        // Encoding 3 is reserved in the GFX7 TEX_MIP_FILTER register.
+        return std::nullopt;
+    }
+}
 
 vk::BorderColor BorderColor(AmdGpu::BorderColor color);
 

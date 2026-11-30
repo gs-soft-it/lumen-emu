@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "host/DocumentFileSystem.h"
+#include <sys/stat.h>
 #include <vector>
 
 #include "common/alignment.h"
@@ -366,38 +367,28 @@ u64 IOFile::GetSize() const {
         return 0;
     }
 
-    // Flush any unwritten buffered data into the file prior to retrieving the file size.
+    // Publish pending output and discard buffered input: guest reads must see
+    // writes through another handle even when the file size has not changed.
     std::fflush(file);
 
-#if defined(__ANDROID__)
-    if (Lumen::Documents::IsMounted(file_path)) {
-        // Use the admitted descriptor: resolving the document path here would
-        // repeat provider directory queries before every guest read.
-        struct stat info {};
-        const int result = ::fstat(fileno(file), &info);
-        if (result != 0 || !S_ISREG(info.st_mode) || info.st_size < 0) {
-            const auto error =
-                std::error_code{result != 0 ? errno : EIO, std::generic_category()};
-            LOG_ERROR(Common_Filesystem,
-                      "Failed to retrieve the open document size at path={}, ec_message={}",
-                      PathToUTF8String(file_path), error.message());
-            return 0;
-        }
-        return static_cast<u64>(info.st_size);
-    }
+    // Describe the admitted open file, including after rename/unlink, instead
+    // of resolving its former pathname or consulting a provider again.
+#ifdef _WIN32
+    struct _stat64 info {};
+    const int result = ::_fstat64(fileno(file), &info);
+    const bool regular = (info.st_mode & _S_IFMT) == _S_IFREG;
+#else
+    struct stat info {};
+    const int result = ::fstat(fileno(file), &info);
+    const bool regular = S_ISREG(info.st_mode);
 #endif
-
-    std::error_code ec;
-
-    const auto file_size = Lumen::HostFileSystem::file_size(file_path, ec);
-
-    if (ec) {
-        LOG_ERROR(Common_Filesystem, "Failed to retrieve the file size of path={}, ec_message={}",
-                  PathToUTF8String(file_path), ec.message());
+    if (result != 0 || !regular || info.st_size < 0) {
+        const auto error = std::error_code{result != 0 ? errno : EIO, std::generic_category()};
+        LOG_ERROR(Common_Filesystem, "Failed to retrieve the open file size at path={}, ec_message={}",
+                  PathToUTF8String(file_path), error.message());
         return 0;
     }
-
-    return file_size;
+    return static_cast<u64>(info.st_size);
 }
 
 bool IOFile::Seek(s64 offset, SeekOrigin origin) const {

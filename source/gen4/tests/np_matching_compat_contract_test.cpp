@@ -108,6 +108,10 @@ static void CheckRequestIdAbi(Core::Loader::SymbolsResolver& symbols) {
     Check(output.id == 0xa5a5a5a5);
     HleCallFrame lifecycle{};
     Check(invoke(initialize, lifecycle) == 0);
+    OrbisNpMatching2CreateContextParameterA context_parameter{1, 0, 0x10};
+    OrbisNpMatching2ContextId context{};
+    Check(sceNpMatching2CreateContextA(&context_parameter, &context) == 0);
+    frame.gpr[7] = context;
 
     // Exercise the production output pointer and counter across the old 16-bit
     // boundary. No callback is registered and no network work is requested.

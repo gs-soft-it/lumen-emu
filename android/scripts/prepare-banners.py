@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Verify and stage the pinned Banners A8xx driver and notices outside Git."""
+"""Verify and stage a pinned Banners driver variant and its notices outside Git."""
 import argparse
 import hashlib
 import io
@@ -24,20 +24,15 @@ def safe_name(name):
     return name
 
 
-def main():
-    repository = Path(__file__).resolve().parents[2]
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path,
-                        default=repository.parent / 'lumen-deps/turnip-banners-20261018-r3-astro')
-    parser.add_argument('--archive', type=Path,
-                        help='Use a local copy of the pinned upstream ZIP')
-    parser.add_argument('--check', action='store_true',
-                        help='Verify the prepared package without downloading or writing')
-    args = parser.parse_args()
-    destination = args.output.resolve()
+def prepare(repository, variant, args):
+    standard = variant == 'standard'
+    suffix = 'standard' if standard else 'astro'
+    default_output = repository.parent / 'lumen-deps' / ('turnip-banners-20261018-r3-' + suffix)
+    destination = (args.output or default_output).resolve()
     if destination == repository or repository in destination.parents:
-        parser.error('Driver binaries must remain outside the repository')
-    recipe = repository / 'android/gpu-drivers/turnip-banners'
+        raise ValueError('Driver binaries must remain outside the repository')
+    recipe_name = 'turnip-banners-standard' if standard else 'turnip-banners'
+    recipe = repository / 'android/gpu-drivers' / recipe_name
     lock_payload = (recipe / 'source-lock.json').read_bytes()
     lock = json.loads(lock_payload)
     names = list(lock['files']) + list(lock['legal_files']) + ['source-lock.json']
@@ -54,7 +49,7 @@ def main():
         for name, payload in files.items():
             if (destination / name).read_bytes() != payload:
                 raise RuntimeError('Prepared Banners notice differs: ' + name)
-        print('Verified existing Banners A8xx package: ' + str(destination))
+        print(f'Verified existing {lock["name"]} package: {destination}')
         return
     if args.archive:
         archive = args.archive.read_bytes()
@@ -80,7 +75,29 @@ def main():
         path = destination / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(payload)
-    print('Verified Banners A8xx package: ' + str(destination))
+    print(f'Verified {lock["name"]} package: {destination}')
+
+
+def main():
+    repository = Path(__file__).resolve().parents[2]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--variant', choices=('a8xx', 'standard'),
+                        help='Prepare one driver. By default prepare both, or A8xx with --archive/--output')
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--archive', type=Path,
+                        help='Use a local copy of the pinned upstream ZIP')
+    parser.add_argument('--check', action='store_true',
+                        help='Verify the prepared package without downloading or writing')
+    args = parser.parse_args()
+    if args.variant:
+        variants = [args.variant]
+    elif args.archive or args.output:
+        # Preserve the original single-package command line.
+        variants = ['a8xx']
+    else:
+        variants = ['a8xx', 'standard']
+    for variant in variants:
+        prepare(repository, variant, args)
 
 
 if __name__ == '__main__':

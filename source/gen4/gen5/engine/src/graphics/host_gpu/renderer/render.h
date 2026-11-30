@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -100,14 +101,19 @@ public:
 
 	KYTY_CLASS_NO_COPY(CommandBuffer);
 
-	[[nodiscard]] bool IsInvalid() const;
+	[[nodiscard]] bool IsInvalid() const noexcept { return m_buffer == nullptr; }
 
 	void SetDebugInfo(uint32_t op, uint64_t submit_id, uint32_t arg0 = 0, uint32_t arg1 = 0,
 	                  uint32_t arg2 = 0, uint32_t arg3 = 0, uint64_t arg4 = 0);
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering() const;
+	void UseReducedColorTarget(RenderState& state, const Image& guest, const ImageViewInfo& view,
+	                           const std::optional<std::array<uint32_t, 4>>& clear);
 
-	[[nodiscard]] vk::CommandBuffer Handle() const;
+	[[nodiscard]] vk::CommandBuffer Handle() const {
+		EXIT_IF(IsInvalid());
+		return m_buffer;
+	}
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -137,6 +143,7 @@ private:
 	uint64_t            m_debug_arg4      = 0;
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
+	std::vector<std::unique_ptr<Image>> m_reduced_color_targets;
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;
@@ -211,6 +218,8 @@ private:
 
 	RenderContext&                        m_context;
 	GraphicsBindings                     m_graphics_bindings;
+	// Draws are serialized by the render-context mutex. Each resolved slot is fully reset.
+	std::array<RenderColorInfo, RENDER_COLOR_ATTACHMENTS_MAX> m_draw_colors;
 	PreparedBindings                     m_compute_bindings;
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;

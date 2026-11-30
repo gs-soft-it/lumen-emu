@@ -846,7 +846,8 @@ static void                               MemoryPoolSubtractCommitted(uint64_t l
 // heap below it), so hint-less searches must not fall back to the low system-managed range.
 static constexpr uint64_t GUEST_DEFAULT_MAP_BASE = 0x200000000ull;
 
-static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t alignment) {
+static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t alignment,
+                                   uint64_t search_limit = HOST_USER_MAX + 1u) {
 	EXIT_IF(g_guest_address_space == nullptr || g_virtual_ranges == nullptr);
 
 	auto find_in = [&](uint64_t begin, uint64_t end) {
@@ -872,7 +873,7 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 	};
 
 	if (search_addr != 0) {
-		return find_in(search_addr, HOST_USER_MAX + 1u);
+		return find_in(search_addr, search_limit);
 	}
 	auto addr = find_in(GUEST_DEFAULT_MAP_BASE, HOST_SYSTEM_MANAGED_MAX + 1u);
 	if (addr == 0) {
@@ -963,6 +964,16 @@ uint64_t BackingMutationGeneration() noexcept {
 	return ReadBackingMutationGeneration();
 }
 
+bool TryCheckBackingByte(uint64_t vaddr, uint64_t size, uint8_t value, bool& matches) {
+	return g_guest_address_space != nullptr &&
+	       g_guest_address_space->TryCheckBackingByte(vaddr, size, value, matches);
+}
+
+bool TryFillBacking(uint64_t vaddr, uint64_t size, uint8_t value) {
+	return g_guest_address_space != nullptr &&
+	       g_guest_address_space->TryFillBacking(vaddr, size, value);
+}
+
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	return g_guest_address_space != nullptr &&
 	       g_guest_address_space->TryWriteBacking(vaddr, data, size);
@@ -984,6 +995,37 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 		}
 	}
 	return TryReadBacking(vaddr, data, size);
+}
+
+const uint32_t* DirectVertexTable(uint64_t vaddr, uint64_t capacity) {
+	uint64_t host = 0;
+	if (!TranslateGuestMemory(vaddr, capacity, &host)) return nullptr;
+	if (g_gpu_resources != nullptr && Graphics::GuestGpu::IsGpuThread() &&
+	    IsGpuAddressRange(vaddr, capacity)) {
+		const auto mask = GetGpuResources().GetHostPageSize() - 1;
+		const auto page = vaddr & ~mask;
+		const auto end = ((vaddr + capacity - 1) | mask) + 1;
+		if (GetGpuResources().GetBufferCache().HasGpuDirtyBytes(page, end - page)) return nullptr;
+	}
+	return reinterpret_cast<const uint32_t*>(host);
+}
+
+void ReadVertexDescriptor(uint64_t vaddr, void* data, uint64_t size) {
+	if (g_gpu_resources != nullptr && Graphics::GuestGpu::IsGpuThread() &&
+	    IsGpuAddressRange(vaddr, size) && g_guest_address_space != nullptr) {
+		const auto mask = GetGpuResources().GetHostPageSize() - 1;
+		// A neighbor can protect a whole host page. Keep the normal publication
+		// for intersecting GPU writes or older callbacks that can write backing.
+		if ((vaddr & mask) + size <= mask + 1 &&
+		    !GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size) &&
+		    !GetGpuResources().GetCommandScheduler().HasPendingPriorityOperations() &&
+		    g_guest_address_space->TryReadShaderBacking(vaddr, data, size)) return;
+	}
+	uint64_t host = 0;
+	if (!TranslateGuestMemory(vaddr, size, &host)) {
+		EXIT("invalid vertex descriptor address 0x%016" PRIx64 " size=%" PRIu64 "\n", vaddr, size);
+	}
+	std::memcpy(data, reinterpret_cast<const void*>(host), size);
 }
 
 bool TryReadShaderBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
@@ -2733,11 +2775,50 @@ static int UnmapMemoryOwner(const VirtualRanges::Range& range, uint64_t vaddr, s
 	return OK;
 }
 
-static int UnmapMemoryRange(const VirtualRanges::Range& range, uint64_t vaddr, size_t len) {
-	UnmapGpuRange(vaddr, len);
-	const int result = UnmapMemoryOwner(range, vaddr, len);
-	if (result != OK && IsCommittedRangeType(range.type)) MapGpuRange(vaddr, len);
-	return result;
+static bool CanUnmapGpuOwner(const VirtualRanges::Range& range) {
+#if defined(__APPLE__) && defined(LUMEN_PS5_DIRECT_FEX)
+	// UnmapBacking and ReleaseCommitted reject partial guest pages. Leave their
+	// native permissions alone: adjacent 4 KiB slices can still have GPU watchers.
+	constexpr uint64_t guest_page_size = 0x4000;
+	if (((range.start | range.size) & (guest_page_size - 1)) != 0) return false;
+#endif
+	return IsCommittedRangeType(range.type) && IsGpuAddressRange(range.start, range.size);
+}
+
+// The operation lock keeps the owner fragments stable through GPU invalidation and teardown.
+static int UnmapMemoryRanges(const std::vector<VirtualRanges::Range>& ranges) {
+	for (auto first = ranges.begin(); first != ranges.end();) {
+		auto last = first + 1;
+		const bool gpu_range = CanUnmapGpuOwner(*first);
+		if (gpu_range) {
+			auto end = first->start + first->size;
+			while (last != ranges.end() && last->start == end && CanUnmapGpuOwner(*last)) {
+				end += last->size;
+				++last;
+			}
+			UnmapGpuRange(first->start, end - first->start);
+		}
+		for (; first != last; ++first) {
+			const int result = UnmapMemoryOwner(*first, first->start, first->size);
+			if (result == OK) continue;
+			if (!gpu_range) return result;
+			// Only this run has been invalidated. Restore its surviving suffix, in owner order.
+			for (auto surviving = first; surviving != last; ++surviving) {
+				// Cache retirement may have relaxed native page permissions. Reapply
+				// the owner's rights before making its surviving mapping visible again.
+				VirtualMemory::Mode mode = VirtualMemory::Mode::NoAccess;
+				GpuAccessMode gpu_mode = GpuAccessMode::NoAccess;
+				EXIT_IF(!DecodeMemoryProtection(surviving->protection, &mode, &gpu_mode));
+				// FEX reads guest instructions through the host view, including execute-only pages.
+				const auto host_mode = VirtualMemory::IsExecute(mode)
+				    ? static_cast<VirtualMemory::Mode>(static_cast<int>(mode) | PROT_CPU_READ) : mode;
+				EXIT_IF(!g_guest_address_space->ProtectTransient(surviving->start, surviving->size, host_mode));
+				MapGpuRange(surviving->start, surviving->size);
+			}
+			return result;
+		}
+	}
+	return OK;
 }
 
 // The ABI entry point and batch operations hold g_memory_operation_mutex.
@@ -2753,11 +2834,7 @@ static int UnmapMemory(uint64_t vaddr, size_t len) {
 	if (!g_virtual_ranges->QuerySpan(vaddr, len, &ranges)) {
 		return KERNEL_ERROR_EACCES;
 	}
-	for (const auto& range: ranges) {
-		const int result = UnmapMemoryRange(range, range.start, range.size);
-		if (result != OK) return result;
-	}
-	return OK;
+	return UnmapMemoryRanges(ranges);
 }
 
 int KYTY_SYSV_ABI KernelMunmap(uint64_t vaddr, size_t len) {
@@ -2778,17 +2855,19 @@ int UnmapAmmMemory(uint64_t vaddr, size_t size) {
 	if (!IsAmmMemoryRange(vaddr, size)) return KERNEL_ERROR_EINVAL;
 
 	const auto end = vaddr + size;
-	while (vaddr < end) {
-		VirtualRanges::Range range {};
-		// AMM unmap accepts holes, including a completely unmapped range.
-		if (!g_virtual_ranges->Query(vaddr, 1, &range) || range.start >= end) break;
-		vaddr = std::max(vaddr, range.start);
-		const auto chunk = std::min(end, range.start + range.size) - vaddr;
-		const int result = UnmapMemoryRange(range, vaddr, chunk);
-		if (result != OK) return result;
-		vaddr += chunk;
+	std::vector<VirtualRanges::Range> ranges;
+	VirtualRanges::Range range {};
+	// AMM permits holes and can cut a direct mapping at either end.
+	while (vaddr < end && g_virtual_ranges->Query(vaddr, 1, &range) && range.start < end) {
+		const auto start = std::max(vaddr, range.start);
+		const auto limit = std::min(end, range.start + range.size);
+		if (range.type == VirtualRangeType::Direct) range.offset += start - range.start;
+		range.start = start;
+		range.size = limit - start;
+		ranges.push_back(range);
+		vaddr = limit;
 	}
-	return OK;
+	return UnmapMemoryRanges(ranges);
 }
 
 size_t KYTY_SYSV_ABI KernelGetDirectMemorySize() {
@@ -3293,14 +3372,25 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 			}
 		}
 		if (!reserved_target) {
-			out_addr = FindGuestFreeRange(in_addr, len, alignment);
-			if (out_addr != 0) {
-				UnmapGpuRange(out_addr, len);
-				shared_backing = map_shared_fixed(out_addr);
-				if (!shared_backing) {
-					out_addr = 0;
+			auto try_free_range = [&](uint64_t candidate) {
+				if (candidate == 0) return;
+				UnmapGpuRange(candidate, len);
+				if (map_shared_fixed(candidate)) {
+					out_addr = candidate;
+					shared_backing = true;
 				}
+			};
+#if defined(__APPLE__) && defined(LUMEN_PS5_DIRECT_FEX) && defined(__aarch64__) && !TARGET_OS_IPHONE
+			// An ordinary hint within the permanent GPU reservation allows a later guest
+			// address. Prefer native loads within the same lower GPU range, using at most
+			// 39 address bits. Fixed placements and exact guest reservations take precedence.
+			if (flags == 0 && in_addr >= MACH_VM_MIN_GPU_CARVEOUT_ADDRESS &&
+			    in_addr < MACH_VM_MAX_GPU_CARVEOUT_ADDRESS && IsGuestNonIdentity(in_addr, 1)) {
+				try_free_range(FindGuestFreeRange(MACH_VM_MAX_GPU_CARVEOUT_ADDRESS, len,
+				                                 alignment, uint64_t {1} << 39));
 			}
+#endif
+			if (!shared_backing) try_free_range(FindGuestFreeRange(in_addr, len, alignment));
 		}
 	}
 

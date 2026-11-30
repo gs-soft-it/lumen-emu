@@ -467,6 +467,7 @@ struct ShaderInfo {
 	int32_t                          vertex_offset_sgpr = -1;
 	int32_t                          instance_offset_sgpr = -1;
 	bool                            has_bitwise_xor               = false;
+	bool                            reads_queue_id                = false;
 	bool                            uses_dma                      = false;
 	bool                            uses_swizzle                  = false;
 	bool                            uses_lds                      = false;

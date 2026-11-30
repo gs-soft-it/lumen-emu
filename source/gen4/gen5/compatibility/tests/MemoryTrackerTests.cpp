@@ -238,14 +238,31 @@ struct TrackerHarness {
   MemoryTracker tracker;
 };
 
+uint8_t *AllocateFixedGuestRange(uint64_t size, uintptr_t offset) {
+  // Keep the mapping inside the tracker's guest address space and preserve the
+  // requested region alignment. A fixed address can be occupied by the host
+  // process (notably by the macOS runner's ASLR layout).
+  constexpr uintptr_t first_base = 0x0000000200000000ull;
+  constexpr uintptr_t stride = 0x0000000100000000ull;
+  for (uintptr_t attempt = 0; attempt < 256; attempt++) {
+    auto *wanted = reinterpret_cast<void *>(first_base + offset + attempt * stride);
+    auto *memory = static_cast<uint8_t *>(
+        VirtualAlloc(wanted, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (memory == wanted) {
+      return memory;
+    }
+    if (memory != nullptr) {
+      Check(VirtualFree(memory, 0, MEM_RELEASE) != 0,
+            "release unexpected fixed allocation failed");
+    }
+  }
+  Check(false, "no free fixed guest address found");
+  return nullptr;
+}
+
 uint8_t *Allocate(PageManager &manager, uint64_t pages) {
-  constexpr uintptr_t base = 0x0000000200010000ull;
   const auto size = manager.GetPageSize() * pages;
-  auto *memory = static_cast<uint8_t *>(
-      VirtualAlloc(reinterpret_cast<void *>(base), size,
-                   MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-  Check(memory == reinterpret_cast<void *>(base), "fixed VirtualAlloc failed");
-  return memory;
+  return AllocateFixedGuestRange(size, 0x10000);
 }
 
 void Release(uint8_t *memory) {
@@ -420,16 +437,11 @@ void TestCpuDirtyUpload() {
 }
 
 void TestRangeInvalidation() {
-  constexpr uintptr_t base = 0x0000000201000000ull;
   TrackerHarness harness;
   auto &tracker = harness.tracker;
   auto &page_manager = harness.page_manager;
   constexpr uint64_t size = Libs::Graphics::TRACKER_REGION_SIZE * 2;
-  auto *memory = static_cast<uint8_t *>(
-      VirtualAlloc(reinterpret_cast<void *>(base), size,
-                   MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-  Check(memory == reinterpret_cast<void *>(base),
-        "range invalidation allocation failed");
+  auto *memory = AllocateFixedGuestRange(size, 0x1000000);
   const auto address = reinterpret_cast<uint64_t>(memory);
 
   tracker.ForEachUploadRange(
@@ -500,6 +512,50 @@ void TestGpuReacquisitionAfterInvalidation() {
   tracker.MarkRegionAsCpuModified(address, page_size);
   tracker.UntrackMemory(address, page_size);
   Release(memory);
+}
+
+void TestFacadeLogicalOwnership() {
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  constexpr auto page = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr auto region = Libs::Graphics::TRACKER_REGION_SIZE;
+  constexpr uint64_t boundary = 0x204000000ull;
+  static_assert(boundary % region == 0);
+  const auto address = boundary - page;
+
+  uint64_t uploaded = 0;
+  tracker.ForEachUploadRange(
+      address + 1, 2 * page - 2, true,
+      [&](uint64_t start, uint64_t size) noexcept {
+        Check(start == address + uploaded && size == page,
+              "cross-region upload lost a dirty page");
+        uploaded += size;
+      }, []() noexcept {});
+  Check(uploaded == 2 * page && !tracker.IsRegionCpuModified(address, 2 * page) &&
+            tracker.IsRegionGpuModified(address, page) &&
+            tracker.IsRegionGpuModified(boundary, page) &&
+            !tracker.IsRegionGpuModified(boundary + page, page),
+        "GPU ownership did not match the uploaded pages");
+
+  unsigned flushes = 0;
+  tracker.InvalidateRegion(boundary + 3, 1, [&] {
+    ++flushes;
+    tracker.ForEachDownloadRange<true>(boundary + 3, 1,
+        [&](uint64_t start, uint64_t size) noexcept {
+          Check(start == boundary && size == page,
+                "sub-page invalidation selected the wrong GPU-owned bytes");
+        });
+    tracker.MarkRegionAsCpuModified(boundary + 3, 1);
+  });
+  Check(flushes == 1 && tracker.IsRegionCpuModified(boundary, page) &&
+            !tracker.IsRegionGpuModified(boundary, page) &&
+            tracker.IsRegionGpuModified(address, page) &&
+            !tracker.IsRegionCpuModified(address, page),
+        "invalidation changed ownership in the neighboring region");
+  tracker.InvalidateRegion(boundary + 3, 1, [&] { ++flushes; });
+  Check(flushes == 1, "CPU-owned invalidation queued a redundant GPU download");
+  tracker.UnmarkRegionAsGpuModified(address, page);
+  tracker.UntrackMemory(address, 2 * page);
 }
 
 void TestGpuDirtyBits() {
@@ -648,16 +704,12 @@ void TestGpuDownloadProtectionMirrors() {
 }
 
 void TestCrossRegionUpload() {
-  constexpr uintptr_t base = 0x0000000200010000ull;
   constexpr uint64_t region_size = 4ull * 1024ull * 1024ull;
   TrackerHarness harness;
   auto &tracker = harness.tracker;
   auto &page_manager = harness.page_manager;
   const auto page_size = page_manager.GetPageSize();
-  auto *memory = static_cast<uint8_t *>(
-      VirtualAlloc(reinterpret_cast<void *>(base), region_size * 2,
-                   MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-  Check(memory == reinterpret_cast<void *>(base), "fixed VirtualAlloc failed");
+  auto *memory = AllocateFixedGuestRange(region_size * 2, 0x10000);
   const auto address = reinterpret_cast<uint64_t>(memory);
   const auto boundary = (address + region_size - 1) & ~(region_size - 1);
   uint32_t ranges = 0;
@@ -991,11 +1043,21 @@ bool HandleStackFault(const Common::HostException::ExceptionInfo &info) {
 
 // A stack write must fault before any signal frame can use the protected stack.
 __attribute__((naked)) void WriteProtectedStack(void *) {
+#if defined(__aarch64__)
+  // Keep SP 16-byte aligned while the write faults on the protected stack.
+  // The handler must run on sigaltstack; the retried STR then restores SP.
+  asm volatile("mov x9, sp\n"
+               "sub sp, x0, #16\n"
+               "str x9, [sp, #8]\n"
+               "mov sp, x9\n"
+               "ret\n");
+#else
   asm volatile("mov %rsp, %rax\n"
                "mov %rdi, %rsp\n"
                "push %rax\n"
                "pop %rsp\n"
                "ret\n");
+#endif
 }
 
 void TestFaultOnProtectedStack() {
@@ -1043,6 +1105,17 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size,
 int main(int argc, char **argv) {
   if (argc == 3 && std::strcmp(argv[1], "--death") == 0) {
     RunDeathCase(argv[2]);
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--range-state-only") == 0) {
+    TestGuestRange();
+    TestRangeSet();
+    TestQueriesDoNotRequireMappedOwnership();
+    TestConcurrentRegionPublication();
+    TestFacadeLogicalOwnership();
+    TestUploadDoesNotSerializeDisjointRegion();
+    TestDownloadDoesNotSerializeDisjointRegion();
+    std::puts("MemoryTrackerTests: logical ownership and cross-region ranges passed");
+    return 0;
   }
   TestGuestRange();
   TestRangeSet();

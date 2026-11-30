@@ -72,11 +72,14 @@ uint64_t CreateReusableNativeGuard() {
     // Allocate before the address-space inventory. Even a real GUARD-tagged
     // max-NONE mapping is temporary unless it is an OS permanent reservation.
     mach_vm_address_t address = 0;
-    for (uint64_t candidate = 0x7200000000ull; candidate < 0x7210000000ull; candidate += Page) {
-        address = candidate;
-        if (mach_vm_allocate(mach_task_self(), &address, Page,
-                VM_FLAGS_FIXED | VM_MAKE_TAG(VM_MEMORY_GUARD)) == KERN_SUCCESS) break;
-        address = 0;
+    for (const uint64_t begin : {0x400000000ull, 0x7200000000ull}) {
+        for (uint64_t candidate = begin; candidate < begin + 0x10000000; candidate += Page) {
+            address = candidate;
+            if (mach_vm_allocate(mach_task_self(), &address, Page,
+                    VM_FLAGS_FIXED | VM_MAKE_TAG(VM_MEMORY_GUARD)) == KERN_SUCCESS) break;
+            address = 0;
+        }
+        if (address != 0) break;
     }
     Check(address != 0 &&
           mach_vm_protect(mach_task_self(), address, Page, true, VM_PROT_NONE) == KERN_SUCCESS,
@@ -651,10 +654,35 @@ void CheckTranslatedCpuAccess() {
     std::memcpy(reinterpret_cast<void*>(code + 128), writer.data(), writer.size());
     std::memcpy(reinterpret_cast<void*>(code + 256), compare_exchange.data(), compare_exchange.size());
     std::memcpy(reinterpret_cast<void*>(code + 384), simd.data(), simd.size());
+    constexpr uint64_t gpu_guest = MACH_VM_MIN_GPU_CARVEOUT_ADDRESS + 64 * Page;
+    Check(space->MapBacking(gpu_guest, Page, 40 * Page, Mode::ReadWrite),
+          "map actual Darwin GPU carveout against the same physical page");
+    auto gpu_reader = reader;
+    std::memcpy(gpu_reader.data() + 2, &gpu_guest, sizeof(gpu_guest));
+    std::memcpy(reinterpret_cast<void*>(code + 512), gpu_reader.data(), gpu_reader.size());
     Check(space->Protect(code, Page, Mode::ExecuteRead), "translated data fixture x86 code published");
     Check(Run(code + 128, stack) == initial && *reinterpret_cast<uint64_t*>(host) == initial &&
           Run(code, stack) == initial,
           "actual FEX x86 scalar store/load use original nonidentity guest address");
+    sigset_t faults {}, previous {};
+    sigemptyset(&faults);
+    sigaddset(&faults, SIGBUS);
+    Check(pthread_sigmask(SIG_BLOCK, &faults, &previous) == 0, "block SIGBUS for worker inheritance");
+    std::thread worker([&] {
+        sigset_t inherited {}, restored {};
+        pthread_sigmask(SIG_SETMASK, nullptr, &inherited);
+        Check(sigismember(&inherited, SIGBUS) == 1 &&
+              Common::HostException::InitializeThreadSignalStack(), "worker inherits blocked SIGBUS");
+        Check(Run(code + 512, stack) == initial, "guest load from the GPU carveout tolerates inherited blocked SIGBUS");
+        pthread_sigmask(SIG_SETMASK, nullptr, &restored);
+        Check(restored == inherited, "FEX restores caller signal mask on exit");
+    });
+    Check(pthread_sigmask(SIG_SETMASK, &previous, nullptr) == 0, "restore test host signal mask");
+    worker.join();
+    sigset_t observer {};
+    Check(pthread_sigmask(SIG_SETMASK, nullptr, &observer) == 0 && observer == previous,
+          "nested translated-memory fault preserves another thread's signal mask");
+    Check(space->UnmapBacking(gpu_guest, Page), "release translated GPU carveout fixture page");
     Check(Run(code + 256, stack) == 1 && *reinterpret_cast<uint64_t*>(host) == replacement &&
           Run(code + 256, stack) == 0 && *reinterpret_cast<uint64_t*>(host) == replacement,
           "actual FEX locked compare-exchange preserves success/failure flags and atomic value");
@@ -741,6 +769,20 @@ void CheckShaderBackingReads() {
     Check(address != 0 && space->MapBacking(address, Page, 44 * Page, Mode::ReadWrite) &&
           space->MapBacking(address + Page, Page, 46 * Page, Mode::Read),
           "shader read adjacent mappings with disjoint physical backing");
+    const uint64_t metadata_begin = address + Page - 4097;
+    constexpr uint64_t metadata_size = 8195;
+    const uint8_t mismatch = 0x42;
+    bool uniform = false;
+    Check(space->TryFillBacking(metadata_begin, metadata_size, 0x71) &&
+          space->TryCheckBackingByte(metadata_begin, metadata_size, 0x71, uniform) && uniform,
+          "uniform metadata spans disjoint mappings and a partial final block");
+    Check(space->TryWriteBacking(metadata_begin + metadata_size - 1, &mismatch, 1) &&
+          space->TryCheckBackingByte(metadata_begin, metadata_size, 0x71, uniform) && !uniform,
+          "last byte mismatch prevents metadata expansion");
+    Check(!space->TryFillBacking(metadata_begin, 2 * Page, 0xff) &&
+          !space->TryCheckBackingByte(metadata_begin, 2 * Page, 0x71, uniform) &&
+          space->TryCheckBackingByte(metadata_begin, metadata_size - 1, 0x71, uniform) && uniform,
+          "an unbacked suffix leaves the entire metadata expansion untouched");
     const std::array<uint32_t, 2> expected {0x1234abcdu, 0x5678ef01u};
     Check(space->TryWriteBacking(address + Page - 4, expected.data(), sizeof(expected)),
           "shader cross-mapping source");
@@ -810,6 +852,18 @@ int main() {
     space = owner.get();
     Check(space->GetBackingSize() == BackingSize, "full PS5 13824 MiB backing");
     const auto address_limit = space->GetAddressLimit();
+#if defined(__APPLE__) && defined(__aarch64__) && !TARGET_OS_IPHONE
+    constexpr uint64_t half_terabyte = 1ull << 39;
+    const auto arena = space->ReserveAligned(1ull << 36, half_terabyte, 1ull << 21);
+    Check(arena != 0 && space->Owns(arena, half_terabyte) && space->ReserveFixed(arena, half_terabyte),
+          "macOS main image preserves a large contiguous guest VA reservation");
+    for (const auto page : {arena, arena + half_terabyte - Page}) {
+        Check(space->Commit(page, Page, Mode::ReadWrite), "commit an endpoint of the guest VA reservation");
+        *reinterpret_cast<volatile uint64_t*>(page) = page;
+        Check(*reinterpret_cast<volatile uint64_t*>(page) == page && space->ReleaseCommitted(page, Page),
+              "read back and release guest pages inside the launch reservation");
+    }
+#endif
     Check(address_limit >= Page && address_limit % Page == 0 &&
           space->Owns(address_limit - Page, Page) && !space->OverlapsOwned(address_limit, Page),
           "guest address limit excludes the first page after the last reservation");

@@ -9,7 +9,7 @@
 #include "common/renderTiming.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
-#include "../../../../../../engine/src/common/memoryBudget.h"
+#include "common/memoryBudget.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/render.h"

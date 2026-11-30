@@ -4,6 +4,7 @@
 #include "host/DocumentFileSystem.h"
 #include "common/alignment.h"
 #include "common/arch.h"
+#include "common/read_self_memory.h"
 #include "common/assert.h"
 #include "common/elf_info.h"
 #include "common/logging/formatter.h"
@@ -22,7 +23,12 @@
 #include "core/guest_cpu/fex_guest_cpu.h"
 #include "core/guest_cpu/fex_hle_bridge.h"
 #include "core/guest_cpu/guest_memory_validation_cache.h"
+#include "core/guest_cpu/guest_stack_trace.h"
 #include "core/guest_cpu/hle_call_adapter.h"
+#if defined(__ANDROID__) && defined(LUMEN_GEN4_DIRECT_FEX) && defined(LUMEN_GEN4_HOST_RUNTIME)
+#include "core/guest_cpu/guest_callback.h"
+#include "lumen/android_session_failure.h"
+#endif
 #endif
 #ifdef LUMEN_GEN4_DIRECT_FEX
 #include "core/libraries/fiber/fiber.h"
@@ -42,6 +48,7 @@
 #include "core/file_sys/fs.h"
 #endif
 #include "core/loader/mspace_malloc_veneer.h"
+#include "core/loader/libc_export_alias.h"
 #include "core/memory.h"
 #include "core/tls.h"
 #include "ipc/ipc.h"
@@ -140,6 +147,37 @@ static void ReportGuestHleFailure(void*, const GuestCpu::HleCallFailure& failure
     LOG_ERROR(Core_Linker, "FEX HLE call {} failed: {}", failure.name, failure.error);
     Common::Log::Flush();
 }
+
+#if defined(__ANDROID__) && defined(LUMEN_GEN4_DIRECT_FEX) && defined(LUMEN_GEN4_HOST_RUNTIME)
+[[noreturn]] void GuestCpu::FailAndroidGuestExecution(std::string_view operation,
+                                                      const GuestExecutionFailure& failure) {
+    std::string_view service;
+    if (failure.FailedHleOperation != 0) {
+        auto& registry = Common::Singleton<Linker>::Instance()->GetHLESymbols().GetHleCallRegistry();
+        if (const auto* adapter = registry.FindRaw(failure.FailedHleOperation)) {
+            service = adapter->Name();
+            // The registry stores the import as NID#library#version#module#type.
+            // Use the public service name when this NID is known.
+            char nid[12]{};
+            if (service.find('#') == sizeof(nid) - 1) {
+                std::memcpy(nid, service.data(), sizeof(nid) - 1);
+                if (const auto* entry = AeroLib::FindByNid(nid)) service = entry->name;
+            }
+        }
+    }
+    const char* reason = failure.Error == ENOSYS
+        ? "This game requires an operation this version of Lumen does not support."
+        : "Lumen could not complete a PS4 game operation.";
+    char message[512];
+    const auto end = fmt::format_to_n(message, sizeof(message) - 1,
+        "{} Operation: {}{}{}. FEX stage {}, error {}.", reason, operation,
+        service.empty() ? "" : " / ", service, static_cast<int>(failure.Stage), failure.Error);
+    *end.out = '\0';
+    LOG_CRITICAL(Core_Linker, "{}", message);
+    Common::Log::Flush();
+    Lumen::Gen4::FailAndroidSession(message);
+}
+#endif
 #endif
 
 static PS4_SYSV_ABI void* RunMainEntry [[noreturn]] (EntryParams* params) {
@@ -171,7 +209,9 @@ static PS4_SYSV_ABI void* RunMainEntry [[noreturn]] (EntryParams* params) {
 #endif
         const auto result = linker->RunGuestMain(params);
         if (const auto* failure = std::get_if<GuestExecutionFailure>(&result)) {
-#ifdef LUMEN_GEN4_DIRECT_FEX
+#if defined(__ANDROID__) && defined(LUMEN_GEN4_DIRECT_FEX) && defined(LUMEN_GEN4_HOST_RUNTIME)
+            GuestCpu::FailAndroidGuestExecution("main game thread", *failure);
+#elif defined(LUMEN_GEN4_DIRECT_FEX)
             LOG_CRITICAL(Core_Linker, "FEX main entry failed at stage {}: {}",
                          static_cast<int>(failure->Stage), failure->Error);
 #else
@@ -186,7 +226,11 @@ static PS4_SYSV_ABI void* RunMainEntry [[noreturn]] (EntryParams* params) {
                          std::get<u64>(result));
         }
         Common::Log::Flush();
+#if defined(__ANDROID__) && defined(LUMEN_GEN4_DIRECT_FEX) && defined(LUMEN_GEN4_HOST_RUNTIME)
+        Lumen::Gen4::FailAndroidSession("The main PS4 game thread returned unexpectedly.");
+#else
         std::abort();
+#endif
 #ifndef LUMEN_GEN4_DIRECT_FEX
     } catch (const Fex::GuestThreadExit&) {
         DebugState.RemoveCurrentThreadFromGuestList();
@@ -324,6 +368,48 @@ std::optional<GuestExecutionFailure> NormalizeGuestRanges(
     return std::nullopt;
 }
 
+// LoadModuleLocked can run concurrently with another thread exiting the guest.
+// Keep address lookups independent of the linker lock held across some HLE calls.
+std::mutex module_address_mutex;
+
+void ReportUnexpectedGuestStop(Linker& linker, MemoryManager& memory, VAddr entry,
+                               const GuestExecutionState& state, VAddr return_address) {
+    const auto location = [&](VAddr address) {
+        if (auto* module = linker.FindByAddress(address)) {
+            return fmt::format("{}+{:#x}", module->name, address - module->GetBaseAddress());
+        }
+        return fmt::format("{:#x}", address);
+    };
+
+    void* stack_end{};
+    u32 protection{};
+    u64 generation{};
+    std::string callers;
+    const auto rbp = state.Gpr[5]; // AMD64 register order
+    if (memory.QueryProtection(state.Rsp, nullptr, &stack_end, &protection, &generation) == ORBIS_OK &&
+        (protection & static_cast<u32>(MemoryProt::CpuReadWrite)) ==
+            static_cast<u32>(MemoryProt::CpuReadWrite)) {
+        const auto read_frame = [&](VAddr address, GuestCpu::X86StackFrame& frame) {
+            int error{};
+            return Common::ReadSelfMemory(address, &frame, sizeof(frame), error) ==
+                       sizeof(frame) && memory.MappingGeneration() == generation;
+        };
+        GuestCpu::VisitGuestCallers(state.Rsp, rbp, reinterpret_cast<VAddr>(stack_end),
+                                    read_frame, [&](VAddr address) {
+            if (!callers.empty()) callers.append(", ");
+            callers.append(location(address));
+        });
+    }
+
+    LOG_CRITICAL(Core_Linker,
+                 "FEX guest function did not halt at return veneer entry={:#x} rip={:#x} "
+                 "last_rip={:#x} rsp={:#x} stop={} return={:#x} location={} "
+                 "frame_returns=[{}] rbp={:#x} rax={:#x} rdi={:#x} rsi={:#x} rdx={:#x}",
+                 entry, state.Rip, state.LastRip, state.Rsp, static_cast<int>(state.StopReason),
+                 return_address, location(state.Rip), callers, rbp, state.Gpr[0], state.Gpr[7],
+                 state.Gpr[6], state.Gpr[2]);
+}
+
 void SetGuestIntegerArguments(GuestExecutionRequest& request,
                               std::span<const u64> arguments) {
     constexpr std::array<std::size_t, 6> registers{7, 6, 2, 1, 8, 9};
@@ -458,11 +544,7 @@ Linker::GuestFunctionResult Linker::RunGuestFunction(VAddr entry,
     const auto& state = std::get<GuestExecutionState>(result);
     if (state.StopReason != GuestStopReason::Halted ||
         state.Rip < returnAddress || state.Rip >= returnAddress + 0x1000) {
-        LOG_CRITICAL(Core_Linker,
-                     "FEX guest function did not halt at return veneer entry={:#x} rip={:#x} "
-                     "last_rip={:#x} rsp={:#x} stop={} return={:#x}",
-                     entry, state.Rip, state.LastRip, state.Rsp,
-                     static_cast<int>(state.StopReason), returnAddress);
+        ReportUnexpectedGuestStop(*this, *memory, entry, state, returnAddress);
         return GuestExecutionFailure{GuestExecutionStage::Execute, EPROTO};
     }
     return state.Gpr[0];
@@ -553,11 +635,7 @@ Linker::GuestFunctionResult Linker::RunGuestFunction(VAddr entry,
     if (state.StopReason == GuestStopReason::ThreadExited) throw Fex::GuestThreadExit{};
     if (state.StopReason != GuestStopReason::Halted ||
         state.Rip < returnAddress || state.Rip >= returnAddress + 0x1000) {
-        LOG_CRITICAL(Core_Linker,
-                     "FEX guest function did not halt at return veneer entry={:#x} rip={:#x} "
-                     "last_rip={:#x} rsp={:#x} stop={} return={:#x}",
-                     entry, state.Rip, state.LastRip, state.Rsp,
-                     static_cast<int>(state.StopReason), returnAddress);
+        ReportUnexpectedGuestStop(*this, *memory, entry, state, returnAddress);
         return GuestExecutionFailure{GuestExecutionStage::Execute, EPROTO};
     }
     return state.Gpr[0];
@@ -712,6 +790,7 @@ void Linker::Execute(const std::vector<std::string>& args) {
     }
 
     memory->SetupMemoryRegions(fmem_size, use_extended_mem1, use_extended_mem2);
+    Libraries::Kernel::InitializeSanitizerReplacements();
 
     main_thread.Run([this, module, &args](std::stop_token) {
         Common::SetCurrentThreadName("Game:Main");
@@ -811,7 +890,14 @@ s32 Linker::LoadModuleLocked(const std::filesystem::path& elf_name, bool is_dyna
 #ifndef LUMEN_GEN4_DIRECT_FEX
     if (!is_dynamic) static_modules.push_back(module.get());
 #endif
+#ifdef LUMEN_GEN4_ENABLE_FEX_GUEST_CPU
+    {
+        std::scoped_lock publication_lock{module_address_mutex};
+        m_modules.emplace_back(std::move(module));
+    }
+#else
     m_modules.emplace_back(std::move(module));
+#endif
 
     Core::Devtools::Widget::ModuleList::AddModule(elf_name.filename().string(), elf_name);
 
@@ -848,9 +934,12 @@ s32 Linker::LoadAndStartModule(const std::filesystem::path& path, u64 args, cons
 }
 
 Module* Linker::FindByAddress(VAddr address) {
+#ifdef LUMEN_GEN4_ENABLE_FEX_GUEST_CPU
+    std::scoped_lock publication_lock{module_address_mutex};
+#endif
     for (auto& module : m_modules) {
         const VAddr base = module->GetBaseAddress();
-        if (address >= base && address < base + module->aligned_base_size) {
+        if (address >= base && address - base < module->aligned_base_size) {
             return module.get();
         }
     }
@@ -1091,6 +1180,13 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
         }
     }
 
+    for (const auto& mod : m_modules) {
+        if (const auto* alias = Loader::FindLibcGuestExportAlias(mod->export_sym, sr)) {
+            *return_info = *alias;
+            return true;
+        }
+    }
+
     const auto aeronid = AeroLib::FindByNid(sr.name.c_str());
     if (sym_type == Loader::SymbolType::Object) {
         return_info->name = aeronid ? aeronid->name : "Unknown object";
@@ -1254,6 +1350,9 @@ void* Linker::CallAppHeapMalloc(u64 size) {
     const auto result =
         RunGuestFunction(reinterpret_cast<VAddr>(heap_api->heap_malloc), arguments);
     if (const auto* failure = std::get_if<GuestExecutionFailure>(&result)) {
+#if defined(__ANDROID__) && defined(LUMEN_GEN4_DIRECT_FEX) && defined(LUMEN_GEN4_HOST_RUNTIME)
+        GuestCpu::FailAndroidGuestExecution("game memory allocation", *failure);
+#else
 #ifdef LUMEN_GEN4_DIRECT_FEX
         LOG_CRITICAL(Core_Linker, "FEX guest heap malloc failed at stage {}: {}",
                      static_cast<int>(failure->Stage), failure->Error);
@@ -1264,6 +1363,7 @@ void* Linker::CallAppHeapMalloc(u64 size) {
 #endif
         Common::Log::Flush();
         std::abort();
+#endif
     }
     return reinterpret_cast<void*>(std::get<u64>(result));
 #else
@@ -1279,9 +1379,13 @@ void Linker::CallAppHeapFree(void* pointer) {
     const std::array<u64, 1> arguments{reinterpret_cast<u64>(pointer)};
     const auto result = RunGuestFunction(reinterpret_cast<VAddr>(heap_api->heap_free), arguments);
     if (const auto* failure = std::get_if<GuestExecutionFailure>(&result)) {
+#if defined(__ANDROID__) && defined(LUMEN_GEN4_HOST_RUNTIME)
+        GuestCpu::FailAndroidGuestExecution("game memory release", *failure);
+#else
         LOG_CRITICAL(Core_Linker, "FEX guest heap free failed at stage {}: {}",
                      static_cast<int>(failure->Stage), failure->Error);
         std::abort();
+#endif
     }
 #else
     heap_api->heap_free(pointer);

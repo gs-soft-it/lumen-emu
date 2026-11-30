@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "emulator/src/Graphics/Metal/MetalVulkanInternal.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <vector>
 
 #define REQUIRE(condition) do { if (!(condition)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #condition); std::abort(); } } while (false)
 #define SUCCESS(call) REQUIRE((call) == VK_SUCCESS)
@@ -17,6 +19,7 @@
 
 @implementation LumenMetalResidencyProbe {
     id _target;
+    LumenMetalResidencyProbe* _encoder;
     unsigned* _declarations;
 }
 
@@ -28,13 +31,17 @@
 
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
     id<MTLComputeCommandEncoder> encoder = [_target computeCommandEncoder];
-    return encoder == nil ? nil : (id<MTLComputeCommandEncoder>)
-        [[LumenMetalResidencyProbe alloc] initWithTarget:encoder declarations:_declarations];
+    if (encoder == nil) return nil;
+    // Model Metal drivers that reopen the same encoder object after endEncoding.
+    if (_encoder == nil) _encoder = [[LumenMetalResidencyProbe alloc] initWithTarget:encoder declarations:_declarations];
+    else _encoder->_target = encoder;
+    return (id<MTLComputeCommandEncoder>)_encoder;
 }
 
-- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
-    ++*_declarations;
-    [_target useResource:resource usage:usage];
+- (void)useResources:(const id<MTLResource> __unsafe_unretained*)resources
+               count:(NSUInteger)count usage:(MTLResourceUsage)usage {
+    *_declarations += static_cast<unsigned>(count);
+    [_target useResources:resources count:count usage:usage];
 }
 
 - (NSMethodSignature*)methodSignatureForSelector:(SEL)selector {
@@ -85,6 +92,7 @@ static constexpr uint32_t kPhysicalAddressCompute[] = {
 
 static void CheckPhysicalAddressDispatch(VkDevice device, VkQueue queue, VkCommandBuffer command,
                                          VkBuffer buffer, VkDeviceAddress address) {
+    const auto originalAddress = address;
     const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(address)};
     VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layoutInfo.pushConstantRangeCount = 1;
@@ -123,6 +131,18 @@ static void CheckPhysicalAddressDispatch(VkDevice device, VkQueue queue, VkComma
         if (specialization != nullptr)
             vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(address), &address);
         vkCmdDispatch(command, 1, 1, 1);
+        if (specialization != nullptr) {
+            const VkDeviceAddress nextWord = address + sizeof(uint32_t);
+            vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(nextWord), &nextWord);
+        }
+        vkCmdDispatch(command, 1, 1, 1);
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 0, nullptr);
+        if (specialization != nullptr) {
+            const VkDeviceAddress thirdWord = address + 2 * sizeof(uint32_t);
+            vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(thirdWord), &thirdWord);
+        }
+        vkCmdDispatch(command, 1, 1, 1);
         command->operations.push_back({"restore-native-command", [&](auto& context) {
             context.commandBuffer = nativeCommand;
             return VK_SUCCESS;
@@ -138,24 +158,512 @@ static void CheckPhysicalAddressDispatch(VkDevice device, VkQueue queue, VkComma
         return declarations;
     };
 
-    REQUIRE(!buffer->hostGpuWriteSeen);
+    const auto hostWriteSeen = [buffer] {
+        std::lock_guard lock(buffer->mutex);
+        Lumen::MetalVulkan::SynchronizeDeviceAddressShadowLocked(buffer);
+        return buffer->hostGpuWriteSeen;
+    };
+    REQUIRE(!hostWriteSeen());
     REQUIRE(dispatch(kOrdinaryCompute, nullptr) == 0);
-    REQUIRE(buffer->hostGpuWriteSeen);
+    REQUIRE(hostWriteSeen());
 
     constexpr uint32_t expected = 0xBDA12345;
     const VkSpecializationMapEntry entry{0, 0, sizeof(expected)};
     const VkSpecializationInfo specialization{1, &entry, sizeof(expected), &expected};
-    REQUIRE(dispatch(kPhysicalAddressCompute, &specialization) == 1);
+    const unsigned physicalPasses = Lumen::MetalVulkan::MetalEncoderTraceEnabled() ? 3 : 2;
+    REQUIRE(dispatch(kPhysicalAddressCompute, &specialization) == physicalPasses);
     void* mapped{};
-    SUCCESS(vkMapMemory(device, buffer->memory, buffer->memoryOffset, sizeof(expected), 0, &mapped));
-    REQUIRE(*static_cast<const uint32_t*>(mapped) == expected);
+    SUCCESS(vkMapMemory(device, buffer->memory, buffer->memoryOffset, 3 * sizeof(expected), 0, &mapped));
+    const auto* words = static_cast<const uint32_t*>(mapped);
+    REQUIRE(words[0] == expected && words[1] == expected && words[2] == expected);
     vkUnmapMemory(device, buffer->memory);
+
+    // Exercise CPU-shadow consumers through real recorded buffer copies. A
+    // private source initially has known bytes; an address-only GPU write
+    // must make them unavailable to the CPU mirror, while the GPU copy and
+    // readback still succeed with the newly written value.
+    struct Resource { VkBuffer buffer{}; VkDeviceMemory memory{}; };
+    std::vector<Resource> resources;
+    const auto makeBuffer = [&](uint32_t memoryType, bool physical) {
+        Resource resource;
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = 4096;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (physical) info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        SUCCESS(vkCreateBuffer(device, &info, nullptr, &resource.buffer));
+        VkMemoryRequirements requirements{};
+        vkGetBufferMemoryRequirements(device, resource.buffer, &requirements);
+        VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocation.allocationSize = requirements.size;
+        allocation.memoryTypeIndex = memoryType;
+        SUCCESS(vkAllocateMemory(device, &allocation, nullptr, &resource.memory));
+        SUCCESS(vkBindBufferMemory(device, resource.buffer, resource.memory, 0));
+        resources.push_back(resource);
+        return resource;
+    };
+    const auto source = makeBuffer(0, true);
+    const auto destination = makeBuffer(0, false);
+    const auto upload = makeBuffer(1, false);
+    const auto readback = makeBuffer(1, false);
+    SUCCESS(vkMapMemory(device, upload.memory, 0, 4096, 0, &mapped));
+    constexpr uint32_t seed = 0x11223344;
+    std::fill_n(static_cast<uint32_t*>(mapped), 1024, seed);
+    vkUnmapMemory(device, upload.memory);
+    VkBufferDeviceAddressInfo sourceAddress{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    sourceAddress.buffer = source.buffer;
+    const auto privateAddress = vkGetBufferDeviceAddress(device, &sourceAddress);
+    REQUIRE(privateAddress != 0);
+    // A second Vulkan buffer in the same allocation needs no additional
+    // Metal declaration. Retiring either alias must preserve the other.
+    VkBufferCreateInfo aliasInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    aliasInfo.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    aliasInfo.size = 256;
+    VkBuffer alias{};
+    SUCCESS(vkCreateBuffer(device, &aliasInfo, nullptr, &alias));
+    SUCCESS(vkBindBufferMemory(device, alias, source.memory, 256));
+    VkBufferDeviceAddressInfo aliasAddress{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    aliasAddress.buffer = alias;
+    REQUIRE(vkGetBufferDeviceAddress(device, &aliasAddress) == privateAddress + 256);
+
+    const auto copy = [&](VkBuffer from, VkBuffer to, VkDeviceSize size, VkBuffer alsoReadback = VK_NULL_HANDLE) {
+        const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        SUCCESS(vkBeginCommandBuffer(command, &begin));
+        const VkBufferCopy region{0, 0, size};
+        vkCmdCopyBuffer(command, from, to, 1, &region);
+        if (alsoReadback != VK_NULL_HANDLE) vkCmdCopyBuffer(command, from, alsoReadback, 1, &region);
+        SUCCESS(vkEndCommandBuffer(command));
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &command;
+        SUCCESS(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+        SUCCESS(vkQueueWaitIdle(queue));
+        SUCCESS(vkResetCommandBuffer(command, 0));
+    };
+    const auto shadowSize = [](VkBuffer target) {
+        std::lock_guard lock(target->mutex);
+        Lumen::MetalVulkan::SynchronizeDeviceAddressShadowLocked(target);
+        size_t size = 0;
+        for (const auto& range : target->cpuShadowRanges) size += range.bytes.size();
+        return size;
+    };
+    copy(upload.buffer, source.buffer, 4096);
+    copy(upload.buffer, destination.buffer, 4096);
+    REQUIRE(shadowSize(source.buffer) == 4096 && shadowSize(destination.buffer) == 4096);
+    address = privateAddress;
+    REQUIRE(dispatch(kPhysicalAddressCompute, &specialization) == 2 * physicalPasses);
+    vkDestroyBuffer(device, alias, nullptr);
+    REQUIRE(dispatch(kPhysicalAddressCompute, &specialization) == 2 * physicalPasses);
+    // Re-querying an exposed address must not bless stale CPU shadow bytes.
+    REQUIRE(vkGetBufferDeviceAddress(device, &sourceAddress) == privateAddress);
+    REQUIRE(shadowSize(destination.buffer) == 4096);
+    copy(source.buffer, destination.buffer, sizeof(expected), readback.buffer);
+    REQUIRE(shadowSize(source.buffer) == 0 && shadowSize(destination.buffer) == 0);
+    SUCCESS(vkMapMemory(device, readback.memory, 0, sizeof(expected), 0, &mapped));
+    REQUIRE(*static_cast<const uint32_t*>(mapped) == expected);
+    vkUnmapMemory(device, readback.memory);
+
+    // A known partial upload may create a fresh shadow after invalidation;
+    // it must not preserve unknown bytes from the old full-buffer snapshot.
+    copy(upload.buffer, source.buffer, sizeof(seed));
+    copy(source.buffer, destination.buffer, sizeof(seed));
+    REQUIRE(shadowSize(source.buffer) == sizeof(seed));
+    REQUIRE(shadowSize(destination.buffer) == sizeof(seed));
+    REQUIRE(dispatch(kOrdinaryCompute, nullptr) == 0);
+    REQUIRE(vkGetBufferDeviceAddress(device, &sourceAddress) == privateAddress);
+    REQUIRE(shadowSize(destination.buffer) == sizeof(seed));
+    copy(source.buffer, destination.buffer, sizeof(seed));
+    REQUIRE(shadowSize(source.buffer) == 0 && shadowSize(destination.buffer) == 0);
+
+    // Host-visible BDA sources remain fail-closed for CPU mirroring even after
+    // queue completion. The actual transfer is allowed, with no stale shadow.
+    copy(upload.buffer, destination.buffer, sizeof(seed));
+    REQUIRE(shadowSize(destination.buffer) == sizeof(seed));
+    copy(buffer, destination.buffer, sizeof(expected));
+    REQUIRE(shadowSize(destination.buffer) == 0);
+    for (const auto& resource : resources) {
+        vkDestroyBuffer(device, resource.buffer, nullptr);
+        vkFreeMemory(device, resource.memory, nullptr);
+    }
+    address = originalAddress;
+    REQUIRE(dispatch(kPhysicalAddressCompute, &specialization) == physicalPasses);
     vkDestroyPipelineLayout(device, layout, nullptr);
-    std::puts("native Metal ordinary dispatch skips BDA residency and specialized physical dispatch writes: PASS");
+    std::puts("native Metal BDA residency, GPU writes, lazy/eager CPU shadow invalidation and fail-closed mirrors: PASS");
 }
 
-int main() {
+// Count native state creation while keeping shader compilation and execution real.
+@interface LumenMetalDepthStateProbe : NSProxy
+- (instancetype)initWithTarget:(id)target creations:(unsigned*)creations;
+@end
+
+@implementation LumenMetalDepthStateProbe {
+    id _target;
+    unsigned* _creations;
+}
+- (instancetype)initWithTarget:(id)target creations:(unsigned*)creations {
+    _target = target;
+    _creations = creations;
+    return self;
+}
+- (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor*)descriptor {
+    ++*_creations;
+    return [_target newDepthStencilStateWithDescriptor:descriptor];
+}
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)selector {
+    return [_target methodSignatureForSelector:selector];
+}
+- (void)forwardInvocation:(NSInvocation*)invocation {
+    [invocation invokeWithTarget:_target];
+}
+@end
+
+// Compiled with glslangValidator --target-env vulkan1.2 -V -g0.
+static constexpr uint32_t kDepthStateVertex[] = {
+    0x07230203, 0x00010500, 0x0008000b, 0x00000046, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0009000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000d, 0x0000001b, 0x00000032,
+    0x00000042, 0x00030047, 0x0000000b, 0x00000002, 0x00050048, 0x0000000b, 0x00000000, 0x00000023,
+    0x00000000, 0x00050048, 0x0000000b, 0x00000001, 0x00000023, 0x00000010, 0x00050048, 0x0000000b,
+    0x00000002, 0x00000023, 0x00000014, 0x00040047, 0x0000001b, 0x0000000b, 0x0000002a, 0x00030047,
+    0x00000030, 0x00000002, 0x00050048, 0x00000030, 0x00000000, 0x0000000b, 0x00000000, 0x00050048,
+    0x00000030, 0x00000001, 0x0000000b, 0x00000001, 0x00050048, 0x00000030, 0x00000002, 0x0000000b,
+    0x00000003, 0x00050048, 0x00000030, 0x00000003, 0x0000000b, 0x00000004, 0x00040047, 0x00000042,
+    0x0000001e, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015,
+    0x00000006, 0x00000020, 0x00000000, 0x00040020, 0x00000007, 0x00000007, 0x00000006, 0x00030016,
+    0x00000009, 0x00000020, 0x00040017, 0x0000000a, 0x00000009, 0x00000004, 0x0005001e, 0x0000000b,
+    0x0000000a, 0x00000009, 0x00000006, 0x00040020, 0x0000000c, 0x00000009, 0x0000000b, 0x0004003b,
+    0x0000000c, 0x0000000d, 0x00000009, 0x00040015, 0x0000000e, 0x00000020, 0x00000001, 0x0004002b,
+    0x0000000e, 0x0000000f, 0x00000002, 0x00040020, 0x00000010, 0x00000009, 0x00000006, 0x0004002b,
+    0x00000006, 0x00000013, 0x00000000, 0x00020014, 0x00000014, 0x0004002b, 0x00000006, 0x00000019,
+    0x00000002, 0x00040020, 0x0000001a, 0x00000001, 0x0000000e, 0x0004003b, 0x0000001a, 0x0000001b,
+    0x00000001, 0x00040017, 0x00000023, 0x00000009, 0x00000002, 0x0004002b, 0x00000006, 0x00000024,
+    0x00000003, 0x0004001c, 0x00000025, 0x00000023, 0x00000024, 0x00040020, 0x00000026, 0x00000007,
+    0x00000025, 0x0004002b, 0x00000009, 0x00000028, 0xbf800000, 0x0005002c, 0x00000023, 0x00000029,
+    0x00000028, 0x00000028, 0x0004002b, 0x00000009, 0x0000002a, 0x40400000, 0x0005002c, 0x00000023,
+    0x0000002b, 0x0000002a, 0x00000028, 0x0005002c, 0x00000023, 0x0000002c, 0x00000028, 0x0000002a,
+    0x0006002c, 0x00000025, 0x0000002d, 0x00000029, 0x0000002b, 0x0000002c, 0x0004002b, 0x00000006,
+    0x0000002e, 0x00000001, 0x0004001c, 0x0000002f, 0x00000009, 0x0000002e, 0x0006001e, 0x00000030,
+    0x0000000a, 0x00000009, 0x0000002f, 0x0000002f, 0x00040020, 0x00000031, 0x00000003, 0x00000030,
+    0x0004003b, 0x00000031, 0x00000032, 0x00000003, 0x0004002b, 0x0000000e, 0x00000033, 0x00000000,
+    0x00040020, 0x00000035, 0x00000007, 0x00000023, 0x0004002b, 0x0000000e, 0x00000038, 0x00000001,
+    0x00040020, 0x00000039, 0x00000009, 0x00000009, 0x0004002b, 0x00000009, 0x0000003c, 0x3f800000,
+    0x00040020, 0x00000040, 0x00000003, 0x0000000a, 0x0004003b, 0x00000040, 0x00000042, 0x00000003,
+    0x00040020, 0x00000043, 0x00000009, 0x0000000a, 0x00050036, 0x00000002, 0x00000004, 0x00000000,
+    0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x00000007, 0x00000008, 0x00000007, 0x0004003b,
+    0x00000007, 0x00000016, 0x00000007, 0x0004003b, 0x00000026, 0x00000027, 0x00000007, 0x00050041,
+    0x00000010, 0x00000011, 0x0000000d, 0x0000000f, 0x0004003d, 0x00000006, 0x00000012, 0x00000011,
+    0x000500ab, 0x00000014, 0x00000015, 0x00000012, 0x00000013, 0x000300f7, 0x00000018, 0x00000000,
+    0x000400fa, 0x00000015, 0x00000017, 0x0000001f, 0x000200f8, 0x00000017, 0x0004003d, 0x0000000e,
+    0x0000001c, 0x0000001b, 0x0004007c, 0x00000006, 0x0000001d, 0x0000001c, 0x00050082, 0x00000006,
+    0x0000001e, 0x00000019, 0x0000001d, 0x0003003e, 0x00000016, 0x0000001e, 0x000200f9, 0x00000018,
+    0x000200f8, 0x0000001f, 0x0004003d, 0x0000000e, 0x00000020, 0x0000001b, 0x0004007c, 0x00000006,
+    0x00000021, 0x00000020, 0x0003003e, 0x00000016, 0x00000021, 0x000200f9, 0x00000018, 0x000200f8,
+    0x00000018, 0x0004003d, 0x00000006, 0x00000022, 0x00000016, 0x0003003e, 0x00000008, 0x00000022,
+    0x0003003e, 0x00000027, 0x0000002d, 0x0004003d, 0x00000006, 0x00000034, 0x00000008, 0x00050041,
+    0x00000035, 0x00000036, 0x00000027, 0x00000034, 0x0004003d, 0x00000023, 0x00000037, 0x00000036,
+    0x00050041, 0x00000039, 0x0000003a, 0x0000000d, 0x00000038, 0x0004003d, 0x00000009, 0x0000003b,
+    0x0000003a, 0x00050051, 0x00000009, 0x0000003d, 0x00000037, 0x00000000, 0x00050051, 0x00000009,
+    0x0000003e, 0x00000037, 0x00000001, 0x00070050, 0x0000000a, 0x0000003f, 0x0000003d, 0x0000003e,
+    0x0000003b, 0x0000003c, 0x00050041, 0x00000040, 0x00000041, 0x00000032, 0x00000033, 0x0003003e,
+    0x00000041, 0x0000003f, 0x00050041, 0x00000043, 0x00000044, 0x0000000d, 0x00000033, 0x0004003d,
+    0x0000000a, 0x00000045, 0x00000044, 0x0003003e, 0x00000042, 0x00000045, 0x000100fd, 0x00010038,
+};
+
+static constexpr uint32_t kDepthStateFragment[] = {
+    0x07230203, 0x00010500, 0x0008000b, 0x0000000d, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0007000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x0000000b, 0x00030010,
+    0x00000004, 0x00000007, 0x00040047, 0x00000009, 0x0000001e, 0x00000000, 0x00040047, 0x0000000b,
+    0x0000001e, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016,
+    0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040020, 0x00000008,
+    0x00000003, 0x00000007, 0x0004003b, 0x00000008, 0x00000009, 0x00000003, 0x00040020, 0x0000000a,
+    0x00000001, 0x00000007, 0x0004003b, 0x0000000a, 0x0000000b, 0x00000001, 0x00050036, 0x00000002,
+    0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003d, 0x00000007, 0x0000000c,
+    0x0000000b, 0x0003003e, 0x00000009, 0x0000000c, 0x000100fd, 0x00010038,
+};
+
+static void CheckDynamicDepthStencil(VkDevice device, VkQueue queue, VkCommandBuffer command,
+                                    VkBuffer readback) {
+    constexpr unsigned width = 8, height = 4;
+    std::array<VkImage, 2> images{};
+    std::array<VkDeviceMemory, 2> memories{};
+    std::array<VkImageView, 2> views{};
+    constexpr VkFormat formats[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT_S8_UINT};
+    for (unsigned i = 0; i < images.size(); ++i) {
+        VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        info.imageType = VK_IMAGE_TYPE_2D; info.format = formats[i];
+        info.extent = {width, height, 1}; info.mipLevels = info.arrayLayers = 1;
+        info.samples = VK_SAMPLE_COUNT_1_BIT; info.tiling = VK_IMAGE_TILING_OPTIMAL;
+        info.usage = i == 0 ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                            : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        SUCCESS(vkCreateImage(device, &info, nullptr, &images[i]));
+        VkMemoryRequirements requirements{};
+        vkGetImageMemoryRequirements(device, images[i], &requirements);
+        VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocation.allocationSize = requirements.size; allocation.memoryTypeIndex = 0;
+        SUCCESS(vkAllocateMemory(device, &allocation, nullptr, &memories[i]));
+        SUCCESS(vkBindImageMemory(device, images[i], memories[i], 0));
+        VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        view.image = images[i]; view.viewType = VK_IMAGE_VIEW_TYPE_2D; view.format = formats[i];
+        view.subresourceRange = {i == 0 ? VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}
+                                      : VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT},
+                                 0, 1, 0, 1};
+        SUCCESS(vkCreateImageView(device, &view, nullptr, &views[i]));
+    }
+    struct Push {
+        std::array<float, 4> color;
+        float depth;
+        uint32_t reverse;
+        uint32_t padding[2]{};
+    };
+    const VkPushConstantRange pushRange{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Push)};
+    VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layoutInfo.pushConstantRangeCount = 1; layoutInfo.pPushConstantRanges = &pushRange;
+    VkPipelineLayout layout{};
+    SUCCESS(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &layout));
+    std::array<VkShaderModule, 2> modules{};
+    std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+    for (unsigned i = 0; i < modules.size(); ++i) {
+        VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        module.codeSize = i == 0 ? sizeof(kDepthStateVertex) : sizeof(kDepthStateFragment);
+        module.pCode = i == 0 ? kDepthStateVertex : kDepthStateFragment;
+        SUCCESS(vkCreateShaderModule(device, &module, nullptr, &modules[i]));
+        stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[i].stage = i == 0 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[i].module = modules[i]; stages[i].pName = "main";
+    }
+    VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    const VkViewport viewport{0, 0, width, height, 0, 1};
+    VkPipelineViewportStateCreateInfo viewportInfo{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewportInfo.viewportCount = viewportInfo.scissorCount = 1; viewportInfo.pViewports = &viewport;
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.polygonMode = VK_POLYGON_MODE_FILL; raster.lineWidth = 1;
+    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo depthInfo{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState blendAttachment{};
+    blendAttachment.colorWriteMask = 0xf;
+    VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    blend.attachmentCount = 1; blend.pAttachments = &blendAttachment;
+    const VkDynamicState dynamics[] = {
+        VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
+        VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+    };
+    VkPipelineDynamicStateCreateInfo dynamicInfo{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamicInfo.dynamicStateCount = std::size(dynamics); dynamicInfo.pDynamicStates = dynamics;
+    VkPipelineRenderingCreateInfo renderInfo{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    renderInfo.colorAttachmentCount = 1; renderInfo.pColorAttachmentFormats = formats;
+    renderInfo.depthAttachmentFormat = renderInfo.stencilAttachmentFormat = formats[1];
+    VkGraphicsPipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &renderInfo};
+    pipelineInfo.stageCount = stages.size(); pipelineInfo.pStages = stages.data();
+    pipelineInfo.pVertexInputState = &vertexInput; pipelineInfo.pInputAssemblyState = &assembly;
+    pipelineInfo.pViewportState = &viewportInfo; pipelineInfo.pRasterizationState = &raster;
+    pipelineInfo.pMultisampleState = &multisample; pipelineInfo.pDepthStencilState = &depthInfo;
+    pipelineInfo.pColorBlendState = &blend; pipelineInfo.pDynamicState = &dynamicInfo; pipelineInfo.layout = layout;
+    VkPipeline pipeline{};
+    SUCCESS(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline));
+    for (const auto module : modules) vkDestroyShaderModule(device, module, nullptr);
+
+    SUCCESS(vkResetCommandBuffer(command, 0));
+    const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    SUCCESS(vkBeginCommandBuffer(command, &begin));
+    VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    color.imageView = views[0]; color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color.clearValue.color.float32[3] = 1;
+    VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    depth.imageView = views[1]; depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    depth.clearValue.depthStencil = {0.5f, 0};
+    VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    rendering.renderArea.extent = {width, height}; rendering.layerCount = 1;
+    rendering.colorAttachmentCount = 1; rendering.pColorAttachments = &color;
+    rendering.pDepthAttachment = rendering.pStencilAttachment = &depth;
+    vkCmdBeginRendering(command, &rendering);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    constexpr std::array<float, 4> red{1, 0, 0, 1}, green{0, 1, 0, 1}, blue{0, 0, 1, 1};
+    unsigned draws = 0;
+    const auto draw = [&](float z, const std::array<float, 4>& rgba, uint32_t reverse = 0) {
+        const Push push{rgba, z, reverse};
+        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+        vkCmdDraw(command, 3, 1, 0, 0);
+        ++draws;
+    };
+    const auto stencilOp = [&](VkCompareOp compare, VkStencilOp pass, VkStencilOp fail = VK_STENCIL_OP_KEEP) {
+        vkCmdSetStencilOp(command, VK_STENCIL_FACE_FRONT_AND_BACK, fail, pass, VK_STENCIL_OP_KEEP, compare);
+    };
+    for (unsigned column = 0; column < width; ++column) {
+        const VkRect2D scissor{{static_cast<int32_t>(column), 0}, {1, height}};
+        vkCmdSetScissor(command, 0, 1, &scissor);
+        vkCmdSetDepthTestEnable(command, VK_TRUE); vkCmdSetDepthWriteEnable(command, VK_TRUE);
+        vkCmdSetDepthCompareOp(command, VK_COMPARE_OP_LESS); vkCmdSetStencilTestEnable(command, VK_FALSE);
+        vkCmdSetStencilCompareMask(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff);
+        vkCmdSetStencilWriteMask(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff);
+        vkCmdSetStencilReference(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+        stencilOp(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_KEEP);
+        if (column == 0) {
+            // Distinct A -> B -> A states must survive cache reuse.
+            draw(.25f, red); vkCmdSetDepthCompareOp(command, VK_COMPARE_OP_GREATER); draw(.75f, blue);
+            vkCmdSetDepthCompareOp(command, VK_COMPARE_OP_LESS); draw(.4f, green);
+        } else if (column == 1) {
+            vkCmdSetDepthTestEnable(command, VK_FALSE); draw(.9f, red);
+            vkCmdSetDepthTestEnable(command, VK_TRUE); draw(.75f, blue); draw(.25f, green);
+        } else if (column == 2) {
+            vkCmdSetDepthWriteEnable(command, VK_FALSE); draw(.25f, red);
+            vkCmdSetDepthWriteEnable(command, VK_TRUE); draw(.4f, green);
+        } else if (column == 3) {
+            vkCmdSetDepthCompareOp(command, VK_COMPARE_OP_NEVER); draw(.25f, red);
+            vkCmdSetDepthCompareOp(command, VK_COMPARE_OP_ALWAYS); draw(.75f, green);
+        } else {
+            vkCmdSetDepthTestEnable(command, VK_FALSE); vkCmdSetStencilTestEnable(command, VK_TRUE);
+            if (column == 4) {
+                stencilOp(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE);
+                vkCmdSetStencilWriteMask(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0x0f);
+                vkCmdSetStencilReference(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0x35); draw(.5f, red);
+                vkCmdSetStencilWriteMask(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0xf0);
+                vkCmdSetStencilReference(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0xa6); draw(.5f, blue);
+                stencilOp(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP);
+                vkCmdSetStencilReference(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0xa5); draw(.5f, green);
+                vkCmdSetStencilReference(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0xa6); draw(.5f, red);
+            } else if (column == 5) {
+                stencilOp(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE);
+                vkCmdSetStencilReference(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0x25); draw(.5f, red);
+                stencilOp(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP);
+                vkCmdSetStencilReference(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0x35);
+                vkCmdSetStencilCompareMask(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0x0f); draw(.5f, green);
+                vkCmdSetStencilCompareMask(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff); draw(.5f, blue);
+            } else if (column == 6) {
+                stencilOp(VK_COMPARE_OP_NEVER, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE);
+                vkCmdSetStencilReference(command, VK_STENCIL_FACE_FRONT_AND_BACK, 7); draw(.5f, red);
+                stencilOp(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP); draw(.5f, green);
+                stencilOp(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_ZERO); draw(.5f, blue);
+                stencilOp(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP); draw(.5f, red);
+            } else {
+                stencilOp(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE);
+                vkCmdSetStencilWriteMask(command, VK_STENCIL_FACE_FRONT_BIT, 1);
+                vkCmdSetStencilReference(command, VK_STENCIL_FACE_FRONT_BIT, 1);
+                vkCmdSetStencilWriteMask(command, VK_STENCIL_FACE_BACK_BIT, 2);
+                vkCmdSetStencilReference(command, VK_STENCIL_FACE_BACK_BIT, 2);
+                draw(.5f, red); draw(.5f, blue, 1);
+                stencilOp(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP);
+                vkCmdSetStencilReference(command, VK_STENCIL_FACE_FRONT_AND_BACK, 3); draw(.5f, green);
+            }
+        }
+    }
+    vkCmdEndRendering(command);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {width, height, 1};
+    vkCmdCopyImageToBuffer(command, images[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
+    SUCCESS(vkEndCommandBuffer(command));
+    unsigned creations = 0;
+    id<MTLDevice> nativeDevice = device->metalDevice;
+    device->metalDevice = (id<MTLDevice>)[[LumenMetalDepthStateProbe alloc] initWithTarget:nativeDevice creations:&creations];
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1; submit.pCommandBuffers = &command;
+    SUCCESS(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+    device->metalDevice = nativeDevice;
+    SUCCESS(vkQueueWaitIdle(queue));
+    void* mapped{};
+    SUCCESS(vkMapMemory(device, readback->memory, readback->memoryOffset, width * height * 4, 0, &mapped));
+    for (unsigned i = 0; i < width * height; ++i) {
+        const uint32_t expected = i % width == 6 ? 0xffff0000 : 0xff00ff00;
+        const uint32_t actual = static_cast<const uint32_t*>(mapped)[i];
+        if (actual != expected) std::fprintf(stderr, "dynamic depth/stencil pixel %u: %08x != %08x\n", i, actual, expected);
+        REQUIRE(actual == expected);
+    }
+    vkUnmapMemory(device, readback->memory);
+    if (Lumen::MetalVulkan::MetalDepthStencilStateCacheRequested()) {
+        REQUIRE(creations > 0 && creations < draws);
+    } else {
+        REQUIRE(creations == draws);
+    }
+    SUCCESS(vkResetCommandBuffer(command, 0));
+    vkDestroyPipeline(device, pipeline, nullptr);
+    vkDestroyPipelineLayout(device, layout, nullptr);
+    for (unsigned i = 0; i < images.size(); ++i) {
+        vkDestroyImageView(device, views[i], nullptr);
+        vkDestroyImage(device, images[i], nullptr);
+        vkFreeMemory(device, memories[i], nullptr);
+    }
+    std::printf("native Metal dynamic depth/stencil A-B-A, enable/write/compare, front/back masks/ops/references: PASS draws=%u created=%u cached=%u\n",
+                draws, creations, Lumen::MetalVulkan::MetalDepthStencilStateCacheRequested());
+}
+
+
+static void CheckMeshCapabilities(VkPhysicalDevice physical, VkDevice disabledDevice,
+                                  const VkDeviceCreateInfo& deviceInfo)
+{
+    constexpr const char* privateExtension = "VK_LUMEN_mesh_shader";
+    uint32_t count = 0;
+    SUCCESS(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr));
+    std::vector<VkExtensionProperties> extensions(count);
+    SUCCESS(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, extensions.data()));
+    const auto has = [&](const char* name) {
+        return std::any_of(extensions.begin(), extensions.end(), [&](const auto& item) {
+            return std::strcmp(item.extensionName, name) == 0;
+        });
+    };
+    REQUIRE(!has(VK_EXT_MESH_SHADER_EXTENSION_NAME));
+    VkPhysicalDeviceMeshShaderFeaturesEXT mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &mesh};
+    vkGetPhysicalDeviceFeatures2(physical, &features);
+    REQUIRE(has(privateExtension) == bool(mesh.meshShader));
+    REQUIRE(!mesh.taskShader && !mesh.multiviewMeshShader && !mesh.meshShaderQueries &&
+            !mesh.primitiveFragmentShadingRateMeshShader);
+
+    VkPhysicalDeviceMeshShaderPropertiesEXT limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
+    VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, &limits};
+    VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &subgroup};
+    vkGetPhysicalDeviceProperties2(physical, &properties);
+    REQUIRE(bool(subgroup.supportedStages & VK_SHADER_STAGE_MESH_BIT_EXT) == bool(mesh.meshShader));
+    for (const char* name : {"vkCmdDrawMeshTasksEXT", "vkCmdDrawMeshTasksIndirectEXT",
+                             "vkCmdDrawMeshTasksIndirectCountEXT"}) {
+        REQUIRE(!vkGetDeviceProcAddr(disabledDevice, name));
+    }
+    VkDeviceCreateInfo request = deviceInfo;
+    request.pNext = &mesh;
+    VkDevice created = VK_NULL_HANDLE;
+    mesh.meshShader = VK_TRUE;
+    REQUIRE(vkCreateDevice(physical, &request, nullptr, &created) == VK_ERROR_FEATURE_NOT_PRESENT);
+    request.enabledExtensionCount = 1;
+    request.ppEnabledExtensionNames = &privateExtension;
+    if (!has(privateExtension)) {
+        REQUIRE(!limits.maxMeshWorkGroupInvocations);
+        REQUIRE(vkCreateDevice(physical, &request, nullptr, &created) == VK_ERROR_EXTENSION_NOT_PRESENT);
+        return;
+    }
+
+    REQUIRE(limits.maxMeshOutputMemorySize == 16 * 1024 && limits.maxMeshSharedMemorySize >= 12 * 1024);
+    REQUIRE(limits.maxMeshWorkGroupTotalCount == Lumen::MetalVulkan::MaxMeshWorkGroups);
+    REQUIRE(limits.maxMeshOutputLayers == properties.properties.limits.maxFramebufferLayers);
+    REQUIRE(limits.maxMeshMultiviewViewCount == 1 && limits.maxTaskWorkGroupInvocations == 0);
+    mesh.taskShader = VK_TRUE;
+    REQUIRE(vkCreateDevice(physical, &request, nullptr, &created) == VK_ERROR_FEATURE_NOT_PRESENT);
+    mesh.taskShader = VK_FALSE;
+    SUCCESS(vkCreateDevice(physical, &request, nullptr, &created));
+    for (const char* name : {"vkCmdDrawMeshTasksEXT", "vkCmdDrawMeshTasksIndirectEXT",
+                             "vkCmdDrawMeshTasksIndirectCountEXT"}) {
+        REQUIRE(vkGetDeviceProcAddr(created, name));
+    }
+    vkDestroyDevice(created, nullptr);
+    std::puts("Native Metal private mesh profile, real limits and device dispatch PASS");
+}
+
+int main(int argc, char** argv) {
     @autoreleasepool {
+        if (argc == 2 && std::strcmp(argv[1], "--empty-finalizers") == 0) {
+            // No device, draw, or cache hit is required for a clean shutdown.
+            // Exercise both the initial and already-finalized paths.
+            for (unsigned i = 0; i < 2; ++i) {
+                REQUIRE(Lumen::MetalVulkan::FinalizeMetalDepthStencilStateCache());
+                REQUIRE(Lumen::MetalVulkan::FinalizeMetalStateOnlyRecordElision());
+            }
+            std::printf("native Metal empty optimization finalizers: PASS depth_cache=%u\n",
+                        Lumen::MetalVulkan::MetalDepthStencilStateCacheRequested());
+            return 0;
+        }
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.apiVersion = VK_API_VERSION_1_2;
         const char* surfaceExtension = VK_EXT_METAL_SURFACE_EXTENSION_NAME;
@@ -264,8 +772,14 @@ int main() {
                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         VkBuffer buffer{};
         SUCCESS(vkCreateBuffer(device, &bufferInfo, nullptr, &buffer));
-        VkMemoryRequirements requirements{};
-        vkGetBufferMemoryRequirements(device, buffer, &requirements);
+        VkMemoryDedicatedRequirements dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+        dedicated.prefersDedicatedAllocation = dedicated.requiresDedicatedAllocation = VK_TRUE;
+        VkMemoryRequirements2 requirements2{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated};
+        VkBufferMemoryRequirementsInfo2 bufferRequirements{VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2};
+        bufferRequirements.buffer = buffer;
+        vkGetBufferMemoryRequirements2(device, &bufferRequirements, &requirements2);
+        REQUIRE(!dedicated.prefersDedicatedAllocation && !dedicated.requiresDedicatedAllocation);
+        const auto& requirements = requirements2.memoryRequirements;
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocation.allocationSize = requirements.size + 256; allocation.memoryTypeIndex = 1;
         VkDeviceMemory memory{};
@@ -289,6 +803,7 @@ int main() {
         VkCommandBuffer command{};
         SUCCESS(vkAllocateCommandBuffers(device, &commandInfo, &command));
         CheckPhysicalAddressDispatch(device, queue, command, buffer, address);
+        CheckDynamicDepthStencil(device, queue, command, buffer);
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         SUCCESS(vkBeginCommandBuffer(command, &begin));
         vkCmdFillBuffer(command, buffer, 0, 4096, 0x1234ABCD);
@@ -334,11 +849,15 @@ int main() {
         imageInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         VkImage image{};
         SUCCESS(vkCreateImage(device, &imageInfo, nullptr, &image));
-        vkGetImageMemoryRequirements(device, image, &requirements);
-        allocation.allocationSize = requirements.size; allocation.memoryTypeIndex = 0;
+        VkImageMemoryRequirementsInfo2 imageRequirements{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
+        imageRequirements.image = image;
+        dedicated.requiresDedicatedAllocation = VK_TRUE;
+        vkGetImageMemoryRequirements2(device, &imageRequirements, &requirements2);
+        REQUIRE(dedicated.prefersDedicatedAllocation && !dedicated.requiresDedicatedAllocation);
+        allocation.allocationSize = requirements.size + requirements.alignment; allocation.memoryTypeIndex = 0;
         VkDeviceMemory imageMemory{};
         SUCCESS(vkAllocateMemory(device, &allocation, nullptr, &imageMemory));
-        SUCCESS(vkBindImageMemory(device, image, imageMemory, 0));
+        SUCCESS(vkBindImageMemory(device, image, imageMemory, requirements.alignment));
         VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         viewInfo.image = image; viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D; viewInfo.format = imageInfo.format;
         viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -377,6 +896,7 @@ int main() {
         vkDestroyBuffer(device, buffer, nullptr);
         vkFreeMemory(device, memory, nullptr);
         vkDestroySemaphore(device, semaphore, nullptr);
+        CheckMeshCapabilities(physical, device, deviceInfo);
         vkDestroyDevice(device, nullptr);
         vkDestroyInstance(instance, nullptr);
         std::puts("native Metal pipeline cache lifecycle, timeline/future-wait, BDA/macOS12 address path, fill, sync2, dynamic rendering pixels and extension aliases: PASS");

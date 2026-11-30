@@ -221,6 +221,7 @@ struct PassInfo {
 
     // Bumped during codegen to assign offsets to readconsts
     u16 dst_off_dw;
+    Xbyak::Label abort_walk;
 
     PtrUserList* GetUsesAsPointer(IR::Inst* inst) {
         auto it = pointer_uses.find(inst);
@@ -618,16 +619,47 @@ static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& p
     }
 }
 
+// R11 holds the effective source address. The caller uses SysV even on Windows,
+// as does SrtReadContext::prepare. Keep all live caller-saved walker state and
+// realign independently of the recursive pointer/offset stack depth.
+static void PrepareRead(Xbyak::CodeGenerator& c, PassInfo& pass_info, u32 size,
+                        Xbyak::Label& unavailable) {
+    Xbyak::Label ready;
+    c.test(r12, r12);
+    c.jz(ready, Xbyak::CodeGenerator::T_NEAR);
+    for (const auto reg : {rdi, rsi, rdx, rcx, r8, r9, r10, r11}) c.push(reg);
+    c.mov(r13, rsp);
+    c.and_(rsp, -16);
+    c.mov(rdi, r12);
+    c.mov(rsi, r11);
+    c.mov(edx, size);
+    c.call(ptr[r12]);
+    c.mov(rsp, r13);
+    for (const auto reg : {r11, r10, r9, r8, rcx, rdx, rsi, rdi}) c.pop(reg);
+    c.cmp(eax, 2);
+    c.je(pass_info.abort_walk, Xbyak::CodeGenerator::T_NEAR);
+    c.test(eax, eax);
+    c.jz(unavailable, Xbyak::CodeGenerator::T_NEAR);
+    c.L(ready);
+}
+
 static inline bool PushPtr(Xbyak::CodeGenerator& c, PassInfo& pass_info, const IR::Value& off_dw) {
     c.push(rdi);
     if (off_dw.IsImmediate()) {
-        c.mov(rdi, ptr[rdi + (off_dw.U32() << 2)]);
+        c.lea(r11, ptr[rdi + (off_dw.U32() << 2)]);
     } else {
         ABORT_ON_FAILURE(ComputeOffset(c, r10d, pass_info, off_dw));
         c.shl(r10d, 2);
         c.mov(r10d, r10d);
-        c.mov(rdi, ptr[rdi + r10]);
+        c.lea(r11, ptr[rdi + r10]);
     }
+    Xbyak::Label unavailable, loaded;
+    PrepareRead(c, pass_info, sizeof(u64), unavailable);
+    c.mov(rdi, ptr[r11]);
+    c.jmp(loaded, Xbyak::CodeGenerator::T_NEAR);
+    c.L(unavailable);
+    c.xor_(edi, edi);
+    c.L(loaded);
     c.mov(r10, 0xFFFFFFFFFFFFULL);
     c.and_(rdi, r10);
     return true;
@@ -659,7 +691,7 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
     // TODO if this subtree is dynamically indexed, don't compact it (keep it sparse)
     for (const auto& [src_off_dw, uses] : *use_list) {
         if (src_off_dw.IsImmediate()) {
-            c.mov(r10d, ptr[rdi + (src_off_dw.U32() << 2)]);
+            c.lea(r11, ptr[rdi + (src_off_dw.U32() << 2)]);
         } else {
             if (!ComputeOffset(c, r10d, pass_info, src_off_dw)) {
                 LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
@@ -667,8 +699,15 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
             }
             c.shl(r10d, 2);
             c.mov(r10d, r10d);
-            c.mov(r10d, dword[rdi + r10]);
+            c.lea(r11, ptr[rdi + r10]);
         }
+        Xbyak::Label unavailable, loaded;
+        PrepareRead(c, pass_info, sizeof(u32), unavailable);
+        c.mov(r10d, dword[r11]);
+        c.jmp(loaded, Xbyak::CodeGenerator::T_NEAR);
+        c.L(unavailable);
+        c.xor_(r10d, r10d);
+        c.L(loaded);
         c.mov(ptr[rsi + (pass_info.dst_off_dw << 2)], r10d);
 
         for (auto* use : uses) SetFlatbufOffset(use, pass_info.dst_off_dw);
@@ -704,6 +743,11 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
     }
 
     info.srt_info.walker_func = c.getCurr<PFN_SrtWalker>();
+    c.push(rbp);
+    c.mov(rbp, rsp);
+    c.push(r12);
+    c.push(r13);
+    c.mov(r12, rcx);
     pass_info.dst_off_dw = NUM_USER_DATA_REGS;
     ASSERT(pass_info.dst_off_dw == info.srt_info.flattened_bufsize_dw);
 
@@ -711,6 +755,11 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
         VisitPointer(IR::Value(static_cast<u32>(sgpr_base)), root, pass_info, c);
     }
 
+    c.L(pass_info.abort_walk);
+    c.lea(rsp, ptr[rbp - 16]);
+    c.pop(r13);
+    c.pop(r12);
+    c.pop(rbp);
     c.ret();
     c.ready();
 
@@ -888,6 +937,13 @@ void FlattenExtendedUserdataPass(IR::Program& program,
             inst && inst->GetOpcode() == IR::Opcode::ReadFirstLane) {
             continue;
         }
+        // The predecessor that supplies either pointer half can depend on live
+        // GPU data. Keep those Phi values and read at their selected address.
+        if (inst->GetOpcode() == IR::Opcode::ReadConst &&
+            (address[0].IsPhi() || address[1].IsPhi())) {
+            inst->SetFlags<u32>(Info::GpuAddressReadConst);
+            continue;
+        }
         ASSERT_MSG(IsReadConstSource(address[0]), "ReadConst base low not from constant memory");
         ASSERT_MSG(IsReadConstSource(address[1]), "ReadConst base high not from constant memory");
 
@@ -912,7 +968,11 @@ void FlattenExtendedUserdataPass(IR::Program& program,
     for (IR::Inst* readconst : all_readconsts) {
         ASSERT(pass_info.vn_to_inst.contains(pass_info.gvn_table.GetValueNumber(readconst)));
         IR::Inst* original = pass_info.DeduplicateInstruction(readconst);
-        SetFlatbufOffset(readconst, GetFlatbufOffset(original));
+        if (original->GetOpcode() == IR::Opcode::ReadConst) {
+            readconst->SetFlags(original->Flags<u32>());
+        } else {
+            SetFlatbufOffset(readconst, GetFlatbufOffset(original));
+        }
     }
 
     program.info.RefreshFlatBuf();
@@ -1000,16 +1060,19 @@ bool SrtWalkerSignalHandler(void* context, void* fault_address) {
 }
 
 bool IsArm64SrtWalker(const u8* ptr, size_t size) {
-    if (ptr == nullptr || size < sizeof(u32) * 3 || size % sizeof(u32) != 0) {
+    if (ptr == nullptr || size < sizeof(u32) * 10 || size % sizeof(u32) != 0) {
         return false;
     }
     u32 first{};
     u32 second{};
+    u32 frame{};
     u32 last{};
     std::memcpy(&first, ptr, sizeof(first));
     std::memcpy(&second, ptr + sizeof(u32), sizeof(second));
+    std::memcpy(&frame, ptr + sizeof(u32) * 2, sizeof(frame));
     std::memcpy(&last, ptr + size - sizeof(last), sizeof(last));
-    return first == Arm64MovX7X2 && second == Arm64MovX2X0 && last == Arm64Ret;
+    return first == Arm64MovX7X2 && second == Arm64MovX2X0 &&
+           frame == 0xa9be7bfdu && last == Arm64Ret;
 }
 
 class Arm64SrtEmitter {
@@ -1017,12 +1080,17 @@ public:
     void Begin() {
         Emit(Arm64MovX7X2);
         Emit(Arm64MovX2X0);
+        Emit(0xa9be7bfdu); // stp x29,x30,[sp,#-32]!
+        Emit(0xf9000bf3u); // str x19,[sp,#16]
+        Emit(0x910003fdu); // mov x29,sp
+        Emit(0xaa0303f3u); // mov x19,x3 (runtime-only read context)
     }
 
     void PushPointer(u32 offset_dw) {
         Emit(Arm64PushX2);
         MoveImmediate(4, static_cast<u64>(offset_dw) * sizeof(u32));
-        Emit(Arm64LoadPointer);
+        Emit(0x8b040046u); // add x6,x2,x4
+        PreparedLoad(Arm64LoadPointer, 2, 6, sizeof(u64));
         Emit(Arm64MaskPointer);
     }
 
@@ -1031,11 +1099,13 @@ public:
     }
 
     void CopyDword(u32 source_offset_dw, u32 destination_offset_dw) {
+        MoveImmediate(4, static_cast<u64>(source_offset_dw) * sizeof(u32));
+        Emit(0x8b040046u); // add x6,x2,x4
         if (source_offset_dw <= 0xfff) {
-            Emit(0xb9400043u | (source_offset_dw << 10));
+            PreparedLoad(0xb9400043u | (source_offset_dw << 10), 3, 6, sizeof(u32));
         } else {
             MoveImmediate(4, static_cast<u64>(source_offset_dw) * sizeof(u32));
-            Emit(Arm64LoadDataRegisterOffset);
+            PreparedLoad(Arm64LoadDataRegisterOffset, 3, 6, sizeof(u32));
         }
 
         if (destination_offset_dw <= 0xfff) {
@@ -1058,7 +1128,7 @@ public:
         Emit(0xd3607ca5u); // lsl x5, x5, #32
         Emit(0xaa0600a5u); // orr x5, x5, x6
         Emit(0x8b2448a5u); // add x5, x5, w4, uxtw #2
-        Emit(0xb94000a4u); // ldr w4, [x5]
+        PreparedLoad(0xb94000a4u, 4, 5, sizeof(u32)); // ldr w4,[x5]
     }
 
     void LoadFlatDword(u32 offset_dw) {
@@ -1074,18 +1144,23 @@ public:
     void PopOffset() { Emit(0xf84107e6u); } // ldr x6, [sp], #16
     void OffsetInstruction(u32 instruction) { Emit(instruction); }
     size_t Checkpoint() const { return code.size(); }
-    void Rewind(size_t checkpoint) { code.resize(checkpoint); }
+    void Rewind(size_t checkpoint) {
+        code.resize(checkpoint);
+        std::erase_if(abort_branches, [checkpoint](size_t branch) { return branch >= checkpoint; });
+    }
 
     void PushComputedPointer() {
         Emit(Arm64PushX2);
         Emit(0x531e7484u); // lsl w4, w4, #2
-        Emit(Arm64LoadPointer);
+        Emit(0x8b040046u); // add x6,x2,x4
+        PreparedLoad(Arm64LoadPointer, 2, 6, sizeof(u64));
         Emit(Arm64MaskPointer);
     }
 
     void CopyComputedDword(u32 destination_offset_dw) {
         Emit(0x531e7484u); // lsl w4, w4, #2
-        Emit(Arm64LoadDataRegisterOffset);
+        Emit(0x8b040046u); // add x6,x2,x4
+        PreparedLoad(Arm64LoadDataRegisterOffset, 3, 6, sizeof(u32));
         if (destination_offset_dw <= 0xfff) {
             Emit(0xb9000023u | (destination_offset_dw << 10));
         } else {
@@ -1106,6 +1181,10 @@ public:
     }
 
     void End() {
+        for (const size_t branch : abort_branches) PatchBranch(branch, code.size());
+        Emit(0x910003bfu); // mov sp,x29, also unwinds nested pointers/offsets on abort
+        Emit(0xf9400bf3u); // ldr x19,[sp,#16]
+        Emit(0xa8c27bfdu); // ldp x29,x30,[sp],#32
         Emit(Arm64Ret);
     }
 
@@ -1118,6 +1197,43 @@ public:
     }
 
 private:
+    void PatchBranch(size_t branch, size_t target) {
+        const s64 delta = static_cast<s64>(target) - static_cast<s64>(branch);
+        ASSERT(delta >= -(1 << 18) && delta < (1 << 18));
+        code[branch] |= (static_cast<u32>(delta) & 0x7ffffu) << 5;
+    }
+
+    void PreparedLoad(u32 instruction, u32 destination, u32 address, u32 size) {
+        const size_t no_context = code.size();
+        Emit(0xb4000013u); // cbz x19,load (patched below)
+        Emit(0xd10103ffu); // sub sp,sp,#64
+        Emit(0xa90007e0u); // stp x0,x1,[sp]
+        Emit(0xa9010fe2u); // stp x2,x3,[sp,#16]
+        Emit(0xa90217e4u); // stp x4,x5,[sp,#32]
+        Emit(0xa9031fe6u); // stp x6,x7,[sp,#48]
+        Emit(0xaa1303e0u); // mov x0,x19
+        Emit(0xaa0003e1u | (address << 16)); // mov x1,source_address
+        MoveImmediate(2, size);
+        Emit(0xf9400270u); // ldr x16,[x19] (function from runtime context)
+        Emit(0xd63f0200u); // blr x16
+        Emit(0xaa0003f0u); // mov x16,x0 (result)
+        Emit(0xa94007e0u); // ldp x0,x1,[sp]
+        Emit(0xa9410fe2u); // ldp x2,x3,[sp,#16]
+        Emit(0xa94217e4u); // ldp x4,x5,[sp,#32]
+        Emit(0xa9431fe6u); // ldp x6,x7,[sp,#48]
+        Emit(0x910103ffu); // add sp,sp,#64
+        Emit(0x71000a1fu); // cmp w16,#2
+        abort_branches.push_back(code.size());
+        Emit(0x54000000u); // b.eq abort epilogue
+        const size_t unavailable = code.size();
+        Emit(0xb4000010u); // cbz x16,zero, preserving the historical signal result
+        PatchBranch(no_context, code.size());
+        Emit(instruction);
+        Emit(0x14000002u); // b +2 instructions
+        PatchBranch(unavailable, code.size());
+        Emit((size == sizeof(u64) ? 0xaa1f03e0u : 0x2a1f03e0u) | destination);
+    }
+
     void Emit(u32 instruction) {
         code.push_back(instruction);
     }
@@ -1133,6 +1249,7 @@ private:
     }
 
     std::vector<u32> code;
+    std::vector<size_t> abort_branches;
 };
 
 using namespace Shader;
@@ -1749,6 +1866,13 @@ void FlattenExtendedUserdataPass(IR::Program& program,
             inst && inst->GetOpcode() == IR::Opcode::ReadFirstLane) {
             continue;
         }
+        // The predecessor that supplies either pointer half can depend on live
+        // GPU data. Keep those Phi values and read at their selected address.
+        if (inst->GetOpcode() == IR::Opcode::ReadConst &&
+            (address[0].IsPhi() || address[1].IsPhi())) {
+            inst->SetFlags<u32>(Info::GpuAddressReadConst);
+            continue;
+        }
         ASSERT_MSG(IsReadConstSource(address[0]), "ReadConst base low not from constant memory");
         ASSERT_MSG(IsReadConstSource(address[1]), "ReadConst base high not from constant memory");
 
@@ -1773,7 +1897,11 @@ void FlattenExtendedUserdataPass(IR::Program& program,
     for (IR::Inst* readconst : all_readconsts) {
         ASSERT(pass_info.vn_to_inst.contains(pass_info.gvn_table.GetValueNumber(readconst)));
         IR::Inst* original = pass_info.DeduplicateInstruction(readconst);
-        SetFlatbufOffset(readconst, GetFlatbufOffset(original));
+        if (original->GetOpcode() == IR::Opcode::ReadConst) {
+            readconst->SetFlags(original->Flags<u32>());
+        } else {
+            SetFlatbufOffset(readconst, GetFlatbufOffset(original));
+        }
     }
 
     if (late_readconst) {

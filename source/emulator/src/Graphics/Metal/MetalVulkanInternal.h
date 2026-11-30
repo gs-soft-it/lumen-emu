@@ -37,14 +37,9 @@
 #define LUMEN_A64_METAL_SHADER_FUNCTION_CACHE_COMPILED 0
 #endif
 
-// Build the depth/stencil cache only into the production-shaped native Apple
-// Silicon desktop adapter. Its exact-one runtime selector remains default-off.
-#if defined(__APPLE__) && defined(__aarch64__) && defined(NDEBUG) && \
-    TARGET_OS_OSX && !TARGET_OS_IPHONE
+// Native Metal state identity is shared by macOS and iOS, in every build
+// configuration. The process-latched selector permits an explicit rollback.
 #define LUMEN_A64_METAL_DEPTH_STENCIL_STATE_CACHE_COMPILED 1
-#else
-#define LUMEN_A64_METAL_DEPTH_STENCIL_STATE_CACHE_COMPILED 0
-#endif
 
 // Vulkan deliberately exposes these objects only as pointers to incomplete
 // structs.  This translation layer completes those structs with C++ objects
@@ -103,11 +98,25 @@ struct DrawableAcquisition
 	bool complete = false;
 };
 
+struct MetalColorAlias
+{
+	VkImageView view = VK_NULL_HANDLE;
+	NSUInteger primary = 0;
+	NSUInteger secondary = 0;
+	__strong id<MTLTexture> realBits = nil;
+	__strong id<MTLTexture> scratchBits = nil;
+	MTLColorWriteMask written[2] = {};
+};
+
 struct EncodingContext
 {
 	__strong id<MTLCommandBuffer> commandBuffer = nil;
 	__strong id<MTLRenderCommandEncoder> renderEncoder = nil;
 	__strong id<MTLComputeCommandEncoder> computeEncoder = nil;
+	// Reset on opening a physical encoder. Metal can reuse the same Objective-C
+	// object for successive encoders even while it is strongly referenced.
+	uint64_t addressRenderGeneration = 0, addressComputeGeneration = 0;
+	MTLRenderStages addressRenderStages = 0;
 	__strong id<MTLBlitCommandEncoder> blitEncoder = nil;
 	// A logical Vulkan pass may end while its eligible Metal encoder remains
 	// available for the next LOAD pass. Real execution boundaries clear this.
@@ -122,6 +131,10 @@ struct EncodingContext
 	VkFramebuffer retainedFramebuffer = VK_NULL_HANDLE;
 	VkRect2D retainedRenderArea {};
 	__strong MTLRenderPassDescriptor* retainedRenderDescriptor = nil;
+	MetalColorAlias colorAlias;
+	uint64_t traceId = 0, tracedCommands = 0, traceGroups = 0, traceLargestGroups = 0;
+	__strong NSString* traceLargestWork = nil;
+	__strong NSString* traceLastWork = nil;
 	uint64_t logicalRenderPasses = 0;
 	uint64_t physicalRenderEncoders = 0;
 	uint64_t mergedRenderPasses = 0;
@@ -144,8 +157,13 @@ struct ReplayFailure
 };
 
 MTLPixelFormat ToMTLPixelFormat(VkFormat format);
+bool MetalEncoderTraceEnabled();
 MTLTextureType ToMTLTextureType(VkImageType imageType, VkImageViewType viewType, uint32_t arrayLayers);
 MTLTextureUsage ToMTLTextureUsage(VkImageUsageFlags usage);
+bool SupportsNativeTextureAtomics(id<MTLDevice> device);
+bool SupportsMeshShaders(id<MTLDevice> device);
+void GetMeshShaderProperties(id<MTLDevice> device, VkPhysicalDeviceMeshShaderPropertiesEXT& properties);
+inline constexpr uint32_t MaxMeshWorkGroups = 65535;
 MTLResourceOptions ToMTLResourceOptions(VkMemoryPropertyFlags properties);
 MTLStorageMode ToMTLStorageMode(VkMemoryPropertyFlags properties);
 VkFormatFeatureFlags FormatFeatures(VkFormat format, VkImageTiling tiling);
@@ -250,6 +268,10 @@ struct VkDevice_T
 	VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
 	__strong id<MTLDevice> metalDevice = nil;
 	bool fragmentShaderBarycentricEnabled = false;
+	bool meshExtensionEnabled = false;
+	bool meshShaderEnabled = false;
+	__strong id<MTLLibrary> colorAliasLibrary = nil;
+	__strong id<MTLRenderPipelineState> colorAliasMerge[16] = {};
 	std::mutex mutex;
 	// Waiters hold this mutex while inspecting fences and entering the wait.
 	// SignalFence releases its fence mutex before taking it, so notification
@@ -260,6 +282,14 @@ struct VkDevice_T
 	std::condition_variable semaphoreCompletionCondition;
 	std::vector<std::unique_ptr<VkQueue_T>> queues;
 	std::unordered_set<VkBuffer> deviceAddressBuffers;
+	uint64_t deviceAddressGeneration = 1; // Protected by mutex.
+	// Borrowed from registered VkBuffers. Only read under mutex after checking
+	// the generation, so retirement never keeps native allocations alive.
+	std::vector<__unsafe_unretained id<MTLResource>> deviceAddressAllocations;
+	uint64_t deviceAddressAllocationGeneration = 0;
+	// Replay advances this generation before every potentially writing shader
+	// operation. Registered buffers materialize invalidation under their mutex.
+	std::atomic<uint64_t> deviceAddressShadowEpoch {1};
 	__strong id<MTLComputePipelineState> addressQueryPipeline = nil;
 	__strong id<MTLCommandQueue> addressQueryQueue = nil;
 #if LUMEN_A64_METAL_SHADER_FUNCTION_CACHE_COMPILED
@@ -332,9 +362,29 @@ struct VkBuffer_T
 	__strong id<MTLBuffer> metalBuffer = nil;
 	std::mutex mutex;
 	std::vector<MetalBufferShadowRange> cpuShadowRanges;
+	bool deviceAddressShadowRegistered = false;
+	uint64_t deviceAddressShadowEpoch = 0;
+	// Materialized state: synchronize the device-address epoch under mutex
+	// before inspecting this flag or reading/preserving CPU shadow ranges.
 	bool hostGpuWriteSeen = false;
 	std::atomic<bool> alive {true};
 };
+
+namespace Lumen::MetalVulkan {
+
+// Caller holds buffer->mutex. This does not acquire device->mutex, preserving
+// the existing device -> buffer lock order used for address registration.
+inline void SynchronizeDeviceAddressShadowLocked(VkBuffer buffer)
+{
+	if (!buffer->deviceAddressShadowRegistered) return;
+	const auto epoch = buffer->device->deviceAddressShadowEpoch.load(std::memory_order_acquire);
+	if (buffer->deviceAddressShadowEpoch == epoch) return;
+	buffer->hostGpuWriteSeen = true;
+	buffer->cpuShadowRanges.clear();
+	buffer->deviceAddressShadowEpoch = epoch;
+}
+
+} // namespace Lumen::MetalVulkan
 
 struct VkImage_T
 {

@@ -58,7 +58,8 @@ public:
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
 	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);
-	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
+	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc,
+	    std::optional<std::array<uint32_t, 4>>* clear = nullptr);
 	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] Image&        GetImage(ImageId id) {
 		auto& image = m_slot_images[id];
@@ -96,7 +97,16 @@ private:
 	};
 
 	using ImageIds       = InlinePageOwnerList<ImageId, 16>;
-	using ImagePageTable = MultiLevelPageTable<ImageIds, 20, 44, 14>;
+	struct ImagePageEntry {
+		uint64_t address;
+		uint64_t size;
+		ImageId  id;
+	};
+	struct alignas(64) ImageBucket {
+		InlinePageOwnerList<ImagePageEntry, 2> entries;
+	};
+	static_assert(sizeof(ImageBucket) == 64);
+	using ImagePageTable = MultiLevelPageTable<ImageBucket, 20, 44, 14>;
 
 	// Callers have validated the nonempty 44-bit range with TryGetPageRange.
 	template <typename Func>
@@ -115,6 +125,7 @@ private:
 		}
 	}
 
+	[[nodiscard]] ImageId FindStencilPlane(ImageId depth_id, GuestRange stencil) const;
 	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info);
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
@@ -183,7 +194,6 @@ private:
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t         m_critical_gc_memory     = 3ull * 1024 * 1024 * 1024;
 	uint64_t         m_gc_tick                = 0;
-	mutable uint32_t m_image_query_epoch      = 0;
 	bool             m_readback_linear_images = false;
 
 	friend struct TextureCacheTestAccess;

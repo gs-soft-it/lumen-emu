@@ -5802,6 +5802,20 @@ if(LUMEN_WITH_GRAPHICS_STATE_TEST)
 		add_test(NAME lumen_native_metal_modern_contract COMMAND $<TARGET_FILE:lumen_native_metal_modern_contract_test>)
 		set_tests_properties(lumen_native_metal_modern_contract PROPERTIES TIMEOUT 30
 			PASS_REGULAR_EXPRESSION "native Metal.*PASS")
+		add_test(NAME lumen_native_metal_empty_finalizers
+			COMMAND ${CMAKE_COMMAND} -E env
+				--unset=LUMEN_A64_METAL_STATE_ONLY_RECORD_ELISION
+				--unset=LUMEN_A64_METAL_DEPTH_STENCIL_STATE_CACHE
+				$<TARGET_FILE:lumen_native_metal_modern_contract_test> --empty-finalizers)
+		set_tests_properties(lumen_native_metal_empty_finalizers PROPERTIES TIMEOUT 15
+			PASS_REGULAR_EXPRESSION "native Metal empty optimization finalizers: PASS depth_cache=1")
+		add_test(NAME lumen_native_metal_empty_finalizers_rollback
+			COMMAND ${CMAKE_COMMAND} -E env
+				LUMEN_A64_METAL_STATE_ONLY_RECORD_ELISION=0
+				LUMEN_A64_METAL_DEPTH_STENCIL_STATE_CACHE=0
+				$<TARGET_FILE:lumen_native_metal_modern_contract_test> --empty-finalizers)
+		set_tests_properties(lumen_native_metal_empty_finalizers_rollback PROPERTIES TIMEOUT 15
+			PASS_REGULAR_EXPRESSION "native Metal empty optimization finalizers: PASS depth_cache=0")
 		add_executable(lumen_native_metal_sample_readback_test EXCLUDE_FROM_ALL
 			MetalSampleReadbackTest.mm
 			"${LUMEN_GEN4_DEPS_DIR}/glslang/glslang/ResourceLimits/ResourceLimits.cpp")
@@ -5813,7 +5827,7 @@ if(LUMEN_WITH_GRAPHICS_STATE_TEST)
 			"${LUMEN_GEN4_FULL_BUILD_DIR}/externals/glslang")
 		target_compile_definitions(lumen_native_metal_sample_readback_test PRIVATE
 			"LUMEN_SAMPLE_READBACK_SHADER_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/gen4/src/video_core/host_shaders/sample_readback.comp\"")
-		target_link_libraries(lumen_native_metal_sample_readback_test PRIVATE vulkan-1 Threads::Threads
+		target_link_libraries(lumen_native_metal_sample_readback_test PRIVATE vulkan-1 Lumen::SpirvCrossMsl Threads::Threads
 			"${LUMEN_GEN4_FULL_BUILD_DIR}/externals/glslang/glslang/libglslang.a")
 		add_dependencies(lumen_native_metal_sample_readback_test lumen_gen4_runtime)
 		add_test(NAME lumen_native_metal_sample_readback COMMAND $<TARGET_FILE:lumen_native_metal_sample_readback_test>)

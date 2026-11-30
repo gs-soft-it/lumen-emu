@@ -155,8 +155,8 @@ struct ShaderVertexInputInfo {
 	static constexpr int RES_MAX = 32;
 
 	ShaderBufferResource    resources[RES_MAX];
-	ShaderVertexDestination resources_dst[RES_MAX];
-	ShaderVertexInputBuffer buffers[RES_MAX];
+	ShaderVertexDestination resources_dst[RES_MAX] {};
+	ShaderVertexInputBuffer buffers[RES_MAX] {};
 	ShaderStageRuntime      stage;
 	ShaderType                  logical_stage        = ShaderType::Vertex;
 	int                     resources_num       = 0;
@@ -201,6 +201,8 @@ struct ShaderPixelInputInfo {
 	uint32_t                                       ps_perspective_center_vgpr   = UINT32_MAX;
 	uint32_t                                       ps_perspective_sample_vgpr   = UINT32_MAX;
 	uint32_t                                       ps_perspective_centroid_vgpr = UINT32_MAX;
+	// Native attachment sample count; zero keeps interpolation unspecialized.
+	uint32_t                                       rasterization_samples        = 0;
 	uint8_t                                        target_output_mode[8]        = {};
 	std::array<Prospero::TextureNumericClass, 8> target_numeric_class = [] {
 		std::array<Prospero::TextureNumericClass, 8> classes;

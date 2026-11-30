@@ -63,6 +63,48 @@ if(NOT TARGET spirv-cross-core OR
 	message(FATAL_ERROR "The pinned SPIRV-Cross core/GLSL/MSL targets are unavailable")
 endif()
 
+# The pinned MSL backend declares only one untyped buffer for a binding with
+# multiple typed aliases, even when the binding is a fixed descriptor array.
+# Compile patched translation units from a build-local overlay.
+find_program(LUMEN_MSL_PATCH_TOOL patch REQUIRED)
+set(_lumen_msl_source "${lumen_spirv_cross_msl_upstream_SOURCE_DIR}/spirv_msl.cpp")
+set(_lumen_msl_patch "${CMAKE_CURRENT_LIST_DIR}/spirv_cross_msl_buffer_alias_arrays.patch")
+set(_lumen_msl_mesh_patch "${CMAKE_CURRENT_LIST_DIR}/spirv_cross_msl_mesh_clip.patch")
+set(_lumen_msl_mesh_lane_patch "${CMAKE_CURRENT_LIST_DIR}/spirv_cross_msl_mesh_lane.patch")
+set(_lumen_msl_fragment_fence_patch "${CMAKE_CURRENT_LIST_DIR}/spirv_cross_msl_fragment_fence.patch")
+set(_lumen_msl_masked_mesh_patch "${CMAKE_CURRENT_LIST_DIR}/spirv_cross_msl_masked_mesh_output.patch")
+set(_lumen_msl_overlay "${CMAKE_CURRENT_BINARY_DIR}/lumen-spirv-cross-msl")
+file(MAKE_DIRECTORY "${_lumen_msl_overlay}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_lumen_msl_source}" "${_lumen_msl_patch}" "${_lumen_msl_mesh_patch}" "${_lumen_msl_mesh_lane_patch}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_lumen_msl_fragment_fence_patch}" "${_lumen_msl_masked_mesh_patch}")
+execute_process(COMMAND "${LUMEN_MSL_PATCH_TOOL}" -s -o "${_lumen_msl_overlay}/patched.cpp"
+	"${_lumen_msl_source}" -i "${_lumen_msl_patch}" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${LUMEN_MSL_PATCH_TOOL}" -s -o "${_lumen_msl_overlay}/mesh.cpp"
+	"${_lumen_msl_overlay}/patched.cpp" -i "${_lumen_msl_mesh_patch}" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${LUMEN_MSL_PATCH_TOOL}" -s -o "${_lumen_msl_overlay}/lane.cpp"
+	"${_lumen_msl_overlay}/mesh.cpp" -i "${_lumen_msl_mesh_lane_patch}" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${LUMEN_MSL_PATCH_TOOL}" -s -o "${_lumen_msl_overlay}/fence.cpp"
+	"${_lumen_msl_overlay}/lane.cpp" -i "${_lumen_msl_fragment_fence_patch}" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${LUMEN_MSL_PATCH_TOOL}" -s -o "${_lumen_msl_overlay}/masked-mesh.cpp"
+	"${_lumen_msl_overlay}/fence.cpp" -i "${_lumen_msl_masked_mesh_patch}" COMMAND_ERROR_IS_FATAL ANY)
+file(COPY_FILE "${_lumen_msl_overlay}/masked-mesh.cpp" "${_lumen_msl_overlay}/spirv_msl.cpp" ONLY_IF_DIFFERENT)
+get_target_property(_lumen_msl_sources spirv-cross-msl SOURCES)
+list(REMOVE_ITEM _lumen_msl_sources "${_lumen_msl_source}")
+set_property(TARGET spirv-cross-msl PROPERTY SOURCES
+	"${_lumen_msl_sources};${_lumen_msl_overlay}/spirv_msl.cpp")
+
+# Keep CFG construction off the runtime thread's bounded stack.
+set(_lumen_cfg_source "${lumen_spirv_cross_msl_upstream_SOURCE_DIR}/spirv_cfg.cpp")
+set(_lumen_cfg_patch "${CMAKE_CURRENT_LIST_DIR}/spirv_cross_cfg_postorder.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_lumen_cfg_source}" "${_lumen_cfg_patch}")
+execute_process(COMMAND "${LUMEN_MSL_PATCH_TOOL}" -s -o "${_lumen_msl_overlay}/cfg.cpp"
+	"${_lumen_cfg_source}" -i "${_lumen_cfg_patch}" COMMAND_ERROR_IS_FATAL ANY)
+file(COPY_FILE "${_lumen_msl_overlay}/cfg.cpp" "${_lumen_msl_overlay}/spirv_cfg.cpp" ONLY_IF_DIFFERENT)
+get_target_property(_lumen_core_sources spirv-cross-core SOURCES)
+list(REMOVE_ITEM _lumen_core_sources "${_lumen_cfg_source}")
+set_property(TARGET spirv-cross-core PROPERTY SOURCES
+	"${_lumen_core_sources};${_lumen_msl_overlay}/spirv_cfg.cpp")
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 	target_compile_options(spirv-cross-core PRIVATE
 		-Wno-unqualified-std-cast-call

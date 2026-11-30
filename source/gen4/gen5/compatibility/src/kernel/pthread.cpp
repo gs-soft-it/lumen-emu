@@ -387,7 +387,7 @@ struct PthreadAttrPrivate {
 	uint64_t       stack_map_addr;
 	size_t         stack_map_size;
 	int            policy;
-	int            guest_priority;
+	std::atomic<int> guest_priority {700};
 	int            inherit_sched;
 	int            solosched;
 	bool           detached;
@@ -551,6 +551,9 @@ static int DestroySyncObject(T** slot, std::vector<std::unique_ptr<T>>& retired,
 	std::lock_guard registry_lock(g_sync_objects_mutex);
 	auto slot_ref = std::atomic_ref<T*>(*slot);
 	auto* object = slot_ref.load(std::memory_order_acquire);
+	if constexpr (SyncType<T>() == SyncObjectType::Rwlock) {
+		if (object == nullptr) return OK; // An untouched static rwlock owns no resources.
+	}
 	const auto it = g_sync_objects.find(object);
 	if (it == g_sync_objects.end() || it->second != SyncType<T>()) return KERNEL_ERROR_EINVAL;
 	std::lock_guard object_lock(object->m);
@@ -615,25 +618,6 @@ static void SchedulerBackoffOnce() {
 #endif
 }
 
-static void SleepMicroWithSignalPoll(uint64_t microseconds) {
-	if (microseconds == 0) {
-		KernelDispatchPendingSignalForCurrentThread();
-		return;
-	}
-
-	while (microseconds > 0) {
-		const auto step = std::min<uint64_t>(microseconds, SIGNAL_APC_POLL_MICROS);
-		{
-			// The native sleep uses only the scalar duration. Restore its HLE
-			// reader before polling a signal that may invoke a guest callback.
-			Loader::GuestExecution::GuestHostWaitScope wait;
-			Common::Thread::SleepMicro(step);
-		}
-		microseconds -= step;
-		KernelDispatchPendingSignalForCurrentThread();
-	}
-}
-
 static void SleepNanoWithSignalPoll(uint64_t nanoseconds) {
 	if (nanoseconds == 0) {
 		KernelDispatchPendingSignalForCurrentThread();
@@ -641,14 +625,17 @@ static void SleepNanoWithSignalPoll(uint64_t nanoseconds) {
 	}
 
 	constexpr uint64_t poll_nanos = static_cast<uint64_t>(SIGNAL_APC_POLL_MICROS) * 1000ull;
-	while (nanoseconds > 0) {
-		const auto step = std::min<uint64_t>(nanoseconds, poll_nanos);
+	const auto start = std::chrono::steady_clock::now();
+	uint64_t elapsed = 0;
+	while (elapsed < nanoseconds) {
+		const auto step = std::min(nanoseconds - elapsed, poll_nanos);
 		{
 			Loader::GuestExecution::GuestHostWaitScope wait;
 			Common::Thread::SleepNano(step);
 		}
-		nanoseconds -= step;
 		KernelDispatchPendingSignalForCurrentThread();
+		elapsed = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		    std::chrono::steady_clock::now() - start).count());
 	}
 }
 
@@ -2202,15 +2189,14 @@ int KYTY_SYSV_ABI PthreadAttrGetschedparam(const PthreadAttr* attr, KernelSchedP
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	int result = pthread_attr_getschedparam(&(*attr)->p, param);
+	sched_param native_param {};
+	if (pthread_attr_getschedparam(&(*attr)->p, &native_param) != 0) {
+		return KERNEL_ERROR_EINVAL;
+	}
 
 	// Host priority mapping is lossy; return the exact guest value.
-	param->sched_priority = (*attr)->guest_priority;
-
-	if (result == 0) {
-		return OK;
-	}
-	return KERNEL_ERROR_EINVAL;
+	param->sched_priority = (*attr)->guest_priority.load(std::memory_order_relaxed);
+	return OK;
 }
 
 int KYTY_SYSV_ABI PthreadAttrGetschedpolicy(const PthreadAttr* attr, int* policy) {
@@ -2370,7 +2356,7 @@ int KYTY_SYSV_ABI PthreadAttrSetschedparam(PthreadAttr* attr, const KernelSchedP
 	}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	KernelSchedParam pparam {};
+	sched_param pparam {};
 	if (param->sched_priority <= 478) {
 		pparam.sched_priority = +2;
 	} else if (param->sched_priority >= 733) {
@@ -2384,7 +2370,7 @@ int KYTY_SYSV_ABI PthreadAttrSetschedparam(PthreadAttr* attr, const KernelSchedP
 	}
 #endif
 
-	attr_value->guest_priority = param->sched_priority;
+	attr_value->guest_priority.store(param->sched_priority, std::memory_order_relaxed);
 	return OK;
 }
 
@@ -3374,6 +3360,10 @@ bool PthreadHasPendingSignal(Pthread thread, int signum) {
 	return (thread->pending_signal_mask.load(std::memory_order_acquire) & mask) != 0;
 }
 
+bool PthreadHasAnyPendingSignal(Pthread thread) {
+	return thread != nullptr && thread->pending_signal_mask.load(std::memory_order_acquire) != 0;
+}
+
 bool PthreadTakePendingSignal(Pthread thread, int signum) {
 	if (thread == nullptr || signum < 0 || signum >= 64) {
 		return false;
@@ -3859,7 +3849,7 @@ int KYTY_SYSV_ABI PthreadGetprio(Pthread thread, int* prio) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	*prio = thread->attr->guest_priority;
+	*prio = thread->attr->guest_priority.load(std::memory_order_relaxed);
 	LOGF("\t PthreadGetprio: %d, %d\n", thread->unique_id, *prio);
 	return OK;
 }
@@ -3894,7 +3884,7 @@ int KYTY_SYSV_ABI PthreadSetprio(Pthread thread, int prio) {
 	}
 #endif
 
-	thread->attr->guest_priority = prio;
+	thread->attr->guest_priority.store(prio, std::memory_order_relaxed);
 	LOGF("\t PthreadSetprio: %d, %d\n", thread->unique_id, prio);
 	return OK;
 }
@@ -4258,12 +4248,12 @@ void KYTY_SYSV_ABI KernelSetThreadDtors(thread_dtors_func_t dtors) {
 }
 
 int KYTY_SYSV_ABI KernelUsleep(KernelUseconds microseconds) {
-	SleepMicroWithSignalPoll(microseconds);
+	SleepNanoWithSignalPoll(static_cast<uint64_t>(microseconds) * 1000);
 	return OK;
 }
 
 unsigned int KYTY_SYSV_ABI KernelSleep(unsigned int seconds) {
-	SleepMicroWithSignalPoll(static_cast<uint64_t>(seconds) * 1000000ull);
+	SleepNanoWithSignalPoll(static_cast<uint64_t>(seconds) * 1000000000);
 	return OK;
 }
 

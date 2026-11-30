@@ -42,6 +42,7 @@ struct sys_file_t {
 	// Buffered opens retain the legacy size path; only an explicitly
 	// unbuffered read-only open may certify this capability.
 	bool size_from_descriptor = false;
+	bool input_only = false;
 	union {
 		FILE*               f;
 		sys_file_mem_buf_t* buf;
@@ -191,6 +192,7 @@ sys_file_t* SysFileOpenR(const std::filesystem::path& file_name, sys_file_cache_
 
 	ret->f = f;
 
+	ret->input_only = true;
 	return ret;
 }
 
@@ -430,7 +432,9 @@ bool SysFileDeleteFile(const std::filesystem::path& name) {
 
 bool SysFileFlush(sys_file_t& f) {
 	if (f.type == SYS_FILE_FILE && f.f != nullptr) {
-		return fflush(f.f) == 0 && fsync(fileno(f.f)) == 0;
+		// Bionic rejects fflush on an input stream. fsync still publishes writes
+		// made to the same inode through another descriptor or a shared mapping.
+		return (f.input_only || fflush(f.f) == 0) && fsync(fileno(f.f)) == 0;
 	}
 
 	return false;

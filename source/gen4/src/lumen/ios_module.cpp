@@ -26,7 +26,7 @@ extern "C" void LumenMetalSetPresentCompletionCallback(void (*callback)(void*), 
 #include "lumen/session.h"
 #include "lumen/succi_benchmark.h"
 #else
-int LumenIOSGen5Run(const char* root);
+int LumenIOSGen5Run(const char* root, uint32_t width, uint32_t height);
 #endif
 
 namespace {
@@ -204,14 +204,15 @@ LUMEN_IOS_EXPORT int LumenIOSFexModuleLaunchV1(const char* root, const char* dat
         // scene, and its keyboard layout can then restore portrait bounds.
         SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
         LumenMetalSetPresentCompletionCallback(Presented, nullptr);
+        const auto render_size = LumenIOSCurrentRenderSize();
         if (host.progress) host.progress(host.context, 200, "Starting FEX runtime");
 #if defined(LUMEN_IOS_CONSOLE_PS4)
         Lumen::Gen4::SessionOptions options;
         options.root = content;
         options.data = writable;
         options.known_system = requested_profile == "known-system" || bundled_demo;
-        options.width = LumenIOSStandardRuntimeWidth;
-        options.height = LumenIOSStandardRuntimeHeight;
+        options.width = render_size.width;
+        options.height = render_size.height;
         // The bridge selects the bundled route explicitly. A title identifier,
         // ROM name or an ordinary known-system launch never enables this mode.
         // Reuse Android's admission of the exact isolated ROM and data paths;
@@ -225,7 +226,7 @@ LUMEN_IOS_EXPORT int LumenIOSFexModuleLaunchV1(const char* root, const char* dat
             throw std::runtime_error("Could not configure the PS4 NGS2 mixer.");
         return Lumen::Gen4::RunSession(options);
 #else
-        const auto result = LumenIOSGen5Run(content.c_str());
+        const auto result = LumenIOSGen5Run(content.c_str(), render_size.width, render_size.height);
         if (result != 0) Message("The PS5 FEX runtime could not initialize. Restart Lumen before retrying.");
         return result;
 #endif

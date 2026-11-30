@@ -25,6 +25,7 @@
 #include <cstring>
 #include <filesystem>
 #include <random>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -68,7 +69,7 @@ public:
 	void Umount(const std::string& folder_or_point);
 	void InvalidatePathCache();
 
-	[[nodiscard]] std::filesystem::path ResolvePath(const std::string& mounted_name);
+	[[nodiscard]] std::filesystem::path ResolvePath(std::string_view mounted_name);
 
 private:
 	std::vector<MountPair> m_mount_pairs;
@@ -116,7 +117,7 @@ private:
 static MountPoints*     g_mount_points = nullptr;
 static FileDescriptors* g_files        = nullptr;
 
-static bool IsRandomDevice(const std::string& path) {
+static bool IsRandomDevice(std::string_view path) {
 	return path == "/dev/random" || path == "/dev/urandom";
 }
 
@@ -416,7 +417,7 @@ static bool HasWindowsForbiddenFilenameCharacter(const std::string& relative_pat
 }
 #endif
 
-std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name) {
+std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name) {
 	Common::LockGuard lock(m_mutex);
 
 	// Match the entire guest path so a mount root works with or without a trailing slash.
@@ -438,7 +439,8 @@ std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name) 
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		if (HasWindowsForbiddenFilenameCharacter(rel_path)) {
-			::printf("FileSystem: Windows-incompatible guest filename: %s\n", mounted_name.c_str());
+			::printf("FileSystem: Windows-incompatible guest filename: %.*s\n",
+			         static_cast<int>(mounted_name.size()), mounted_name.data());
 		}
 		return p.dir / native_rel_path;
 #else
@@ -1333,6 +1335,12 @@ int KYTY_SYSV_ABI KernelFsync(int d) {
 		return KERNEL_ERROR_EBADF;
 	}
 
+	// Virtual directories and devices own no host file to sync. A regular file
+	// can still have pending writes through another descriptor or a mapping.
+	if (file->directory || file->special != SpecialFile::None) {
+		return OK;
+	}
+
 	Common::LockGuard lock(file->mutex);
 	if (file->f.IsInvalid() || !file->f.Flush()) {
 		return KERNEL_ERROR_EIO;
@@ -1354,15 +1362,12 @@ int KYTY_SYSV_ABI KernelUnlink(const char* path) {
 		return KERNEL_ERROR_EROFS;
 	}
 
-	bool is_dir  = Common::File::IsDirectoryExisting(real_file_name);
-	bool is_file = Common::File::IsFileExisting(real_file_name);
-
-	if (is_dir) {
-		return KERNEL_ERROR_EPERM;
-	}
-
-	if (!is_file) {
+	const auto info = Common::File::GetInfo(real_file_name);
+	if (!info) {
 		return KERNEL_ERROR_ENOENT;
+	}
+	if (!info->is_file) {
+		return KERNEL_ERROR_EPERM;
 	}
 
 	auto* open_file = g_files->GetFile(real_file_name);
@@ -1387,10 +1392,8 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	auto from_path = std::string(from);
-	auto to_path   = std::string(to);
-	auto real_from = g_mount_points->ResolvePath(from_path);
-	auto real_to   = g_mount_points->ResolvePath(to_path);
+	auto real_from = g_mount_points->ResolvePath(from);
+	auto real_to   = g_mount_points->ResolvePath(to);
 	if ((Common::IsArchivePath(real_from) || Lumen::Documents::IsMounted(real_from)) || (Common::IsArchivePath(real_to) || Lumen::Documents::IsMounted(real_to))) {
 		return KERNEL_ERROR_EROFS;
 	}
@@ -1476,7 +1479,7 @@ int KYTY_SYSV_ABI KernelMkdir(const char* path, uint16_t mode) {
 	     "\t mode = %04" PRIx16 "\n",
 	     path, mode);
 
-	auto real_name = g_mount_points->ResolvePath(std::string(path));
+	auto real_name = g_mount_points->ResolvePath(path);
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
 	}
@@ -1484,21 +1487,13 @@ int KYTY_SYSV_ABI KernelMkdir(const char* path, uint16_t mode) {
 		return KERNEL_ERROR_EROFS;
 	}
 
-	if (Common::File::IsDirectoryExisting(real_name)) {
+	if (Common::File::GetInfo(real_name)) {
 		return KERNEL_ERROR_EEXIST;
 	}
 
 	const bool created = Common::File::CreateDirectory(real_name);
 	g_mount_points->InvalidatePathCache();
-	if (!created) {
-		return KERNEL_ERROR_EIO;
-	}
-
-	if (!Common::File::IsDirectoryExisting(real_name)) {
-		return KERNEL_ERROR_ENOENT;
-	}
-
-	return OK;
+	return created ? OK : KERNEL_ERROR_EIO;
 }
 
 int KYTY_SYSV_ABI KernelRmdir(const char* path) {
@@ -1510,7 +1505,7 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 
 	LOGF("\t path = %s\n", path);
 
-	auto real_name = g_mount_points->ResolvePath(std::string(path));
+	auto real_name = g_mount_points->ResolvePath(path);
 	if (Common::IsArchivePath(real_name) || Lumen::Documents::IsMounted(real_name)) {
 		return KERNEL_ERROR_EROFS;
 	}
@@ -1541,19 +1536,13 @@ int KYTY_SYSV_ABI KernelCheckReachability(const char* path) {
 
 	LOGF("\t KernelCheckReachability: %s\n", path);
 
-	std::string mounted_path = std::string(path);
-
-	if (IsRandomDevice(mounted_path)) {
+	if (IsRandomDevice(path)) {
 		return OK;
 	}
 
-	auto real_name = g_mount_points->ResolvePath(mounted_path);
+	auto real_name = g_mount_points->ResolvePath(path);
 
-	if (Common::File::IsFileExisting(real_name) || Common::File::IsDirectoryExisting(real_name)) {
-		return OK;
-	}
-
-	return KERNEL_ERROR_ENOENT;
+	return Common::File::GetInfo(real_name) ? OK : KERNEL_ERROR_ENOENT;
 }
 
 } // namespace Libs::LibKernel::FileSystem

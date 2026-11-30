@@ -108,10 +108,20 @@ bool IsPrimitiveCulled(AmdGpu::PrimitiveType type) {
 
 float RasterizationLineWidth(AmdGpu::ShaderStageEnable::VgtStages stages,
                              AmdGpu::PrimitiveType primitive, AmdGpu::PolygonMode polygon_mode,
-                             float requested_width) {
-    // Geometry and guest tessellation can change the output topology. Preserve
-    // their line state unless that output is known, even for triangle inputs.
-    if (stages != AmdGpu::ShaderStageEnable::Vs) {
+                             float requested_width,
+                             std::optional<AmdGpu::GsOutputPrimitiveType> geometry_output) {
+    if ((stages == AmdGpu::ShaderStageEnable::EsGs || stages == AmdGpu::ShaderStageEnable::LsHsEsGs) &&
+        geometry_output) {
+        switch (*geometry_output) {
+        case AmdGpu::GsOutputPrimitiveType::PointList:
+            return 1.0f;
+        case AmdGpu::GsOutputPrimitiveType::TriangleStrip:
+            primitive = AmdGpu::PrimitiveType::TriangleStrip;
+            break;
+        default:
+            return requested_width;
+        }
+    } else if (stages != AmdGpu::ShaderStageEnable::Vs) {
         return requested_width;
     }
     switch (primitive) {
@@ -406,19 +416,6 @@ vk::SamplerReductionMode FilterMode(AmdGpu::FilterMode mode) {
         return vk::SamplerReductionMode::eMin;
     case AmdGpu::FilterMode::Max:
         return vk::SamplerReductionMode::eMax;
-    default:
-        UNREACHABLE();
-    }
-}
-
-vk::SamplerMipmapMode MipFilter(AmdGpu::MipFilter filter) {
-    switch (filter) {
-    case AmdGpu::MipFilter::Point:
-        return vk::SamplerMipmapMode::eNearest;
-    case AmdGpu::MipFilter::Linear:
-        return vk::SamplerMipmapMode::eLinear;
-    case AmdGpu::MipFilter::None:
-        return vk::SamplerMipmapMode::eNearest;
     default:
         UNREACHABLE();
     }

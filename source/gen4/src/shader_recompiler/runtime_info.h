@@ -217,7 +217,8 @@ struct ComputeRuntimeInfo {
     std::array<bool, 3> tgid_enable;
 
     bool operator==(const ComputeRuntimeInfo& other) const noexcept {
-        return workgroup_size == other.workgroup_size && tgid_enable == other.tgid_enable;
+        return shared_memory_size == other.shared_memory_size &&
+               workgroup_size == other.workgroup_size && tgid_enable == other.tgid_enable;
     }
 };
 
@@ -255,6 +256,7 @@ struct RuntimeInfo {
     }
 
     bool operator==(const RuntimeInfo& other) const noexcept {
+        if (stage != other.stage) return false;
         switch (stage) {
         case Stage::Fragment:
             return fs_info == other.fs_info;

@@ -180,19 +180,30 @@ struct PageManager::Impl {
         auto& owner = *fault_owner;
         const auto address = reinterpret_cast<VAddr>(fault_address);
         const bool write = Common::IsWriteError(context);
-        const auto blocked = [&] {
+        HostPageWatch::FaultSet blocked;
+        {
             std::scoped_lock lock{owner.watchers_mutex};
-            return owner.host_pages.FaultPages(address, write, [&](VAddr page) {
+            blocked = owner.host_pages.FaultPages(address, write, [&](VAddr page) {
                 const auto it = owner.cached_pages.find(page >> PM_PAGE_BITS);
                 if (it == owner.cached_pages.end()) return u8{};
                 return static_cast<u8>((it->second.num_read_watchers ? HostPageWatch::Read : 0) |
                                        (it->second.num_write_watchers ? HostPageWatch::Write : 0));
             });
-        }();
+            if (blocked.count == 0) {
+#if defined(__APPLE__) && defined(__aarch64__)
+                // Another CPU fault or the cache owner can retire the final
+                // watch after Darwin records this fault but before delivery.
+                return rasterizer->IsMapped(address, 1) &&
+                       Common::IsRestoredDataPageFault(context, fault_address);
+#else
+                return false;
+#endif
+            }
+        }
         // Resolve every watched subpage, including a neighbor of the actual
         // fault. Otherwise its watch would leave this host page protected and
         // retrying the original instruction would fault forever.
-        bool handled = blocked.count != 0;
+        bool handled = true;
         for (size_t index = 0; index < blocked.count; ++index) {
             const auto page = blocked.pages[index];
             handled &= write ? rasterizer->InvalidateMemory(page, PM_PAGE_SIZE, true)

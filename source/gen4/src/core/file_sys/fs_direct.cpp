@@ -91,11 +91,8 @@ void MntPoints::Mount(const std::filesystem::path& host_folder, const std::strin
                       bool read_only) {
     std::scoped_lock lock{m_mutex};
     const auto guest_folder_sanitized = RemoveTrailingSlashes(guest_folder);
-    // Build the backend stack for this mount.
+    // The selected root is authoritative; sibling mods/patches are not mounts.
     std::vector<std::shared_ptr<IBackend>> stack;
-    const bool eligible_for_overlays =
-        (guest_folder_sanitized == "/app0" || guest_folder_sanitized == "/hostapp") &&
-        !Lumen::Documents::IsMounted(host_folder);
     const auto make_backend = [](const std::filesystem::path& p,
                                  bool ro) -> std::shared_ptr<IBackend> {
         if (Lumen::HostFileSystem::is_directory(p)) {
@@ -118,32 +115,12 @@ void MntPoints::Mount(const std::filesystem::path& host_folder, const std::strin
         return try_zar(with_ext);
     };
 
-    const auto probe_overlay =
-        [&make_backend](const std::filesystem::path& base,
-                        std::string_view suffix) -> std::shared_ptr<IBackend> {
-        return make_backend(OverlayPath(base, suffix), /*ro=*/true);
-    };
-    // check for mods , updates,patch
-    if (eligible_for_overlays) {
-        if (auto mods = probe_overlay(host_folder, "-mods")) {
-            stack.push_back(std::move(mods));
-        }
-        if (!ignore_game_patches) {
-            auto patch = probe_overlay(host_folder, "-UPDATE");
-            if (!patch) {
-                patch = probe_overlay(host_folder, "-patch");
-            }
-            if (patch) {
-                stack.push_back(std::move(patch));
-            }
-        }
-    }
-
     std::shared_ptr<IBackend> base = make_backend(host_folder, read_only);
     ASSERT_MSG(base, "Mount: base path does not resolve to a backend: {}", host_folder.string());
     stack.push_back(std::move(base));
 
     m_mnt_pairs.emplace_back(host_folder, guest_folder_sanitized, read_only, std::move(stack));
+    path_cache.clear();
 }
 
 void MntPoints::Unmount(const std::filesystem::path& host_folder, const std::string& guest_folder) {
@@ -153,11 +130,13 @@ void MntPoints::Unmount(const std::filesystem::path& host_folder, const std::str
         return pair.mount == guest_folder_sanitized;
     });
     m_mnt_pairs.erase(it, m_mnt_pairs.end());
+    path_cache.clear();
 }
 
 void MntPoints::UnmountAll() {
     std::scoped_lock lock{m_mutex};
     m_mnt_pairs.clear();
+    path_cache.clear();
 }
 
 std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_read_only,
@@ -182,6 +161,10 @@ std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_rea
         *is_read_only = mount->read_only;
     }
 
+    if (path_type == HostPathType::Mod || path_type == HostPathType::Patch) {
+        return {};
+    }
+
     if (Lumen::Documents::IsMounted(mount->host_path)) {
         if (corrected_path == mount->mount) return mount->host_path;
         return mount->host_path / corrected_path.substr(mount->mount.size() + 1);
@@ -193,48 +176,13 @@ std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_rea
     const auto corrected_path_sanitized = RemoveTrailingSlashes(corrected_path);
     std::filesystem::path host_path = mount->host_path;
 
-    // Update folder is either mount + "-UPDATE" or mount + "-patch"
-    std::filesystem::path patch_path = OverlayPath(mount->host_path, "-UPDATE");
-    if (!Lumen::HostFileSystem::exists(patch_path)) {
-        patch_path = OverlayPath(mount->host_path, "-patch");
-    }
-
-    // Mods folder can only be at mount + "-mods"
-    std::filesystem::path mods_path = OverlayPath(mount->host_path, "-mods");
-
-    // If we're just retrieving the mount, return the correct mount path.
     if (corrected_path_sanitized == mount->mount) {
-        if (path_type == HostPathType::Mod) {
-            return mods_path;
-        } else if (path_type == HostPathType::Patch) {
-            return patch_path;
-        } else {
-            return host_path;
-        }
+        return host_path;
     }
 
     // Remove device (e.g /app0) from path to retrieve relative path.
     const auto rel_path = std::string_view{corrected_path}.substr(mount->mount.size() + 1);
     host_path /= rel_path;
-    patch_path /= rel_path;
-    mods_path /= rel_path;
-
-    if (path_type == HostPathType::Mod) {
-        return mods_path;
-    } else if (path_type == HostPathType::Patch) {
-        return patch_path;
-    }
-
-    if ((corrected_path.starts_with("/app0") || corrected_path.starts_with("/hostapp")) &&
-        path_type != HostPathType::Base && Lumen::HostFileSystem::exists(mods_path)) {
-        return mods_path;
-    }
-
-    if ((corrected_path.starts_with("/app0") || corrected_path.starts_with("/hostapp")) &&
-        path_type != HostPathType::Base && !ignore_game_patches &&
-        Lumen::HostFileSystem::exists(patch_path)) {
-        return patch_path;
-    }
 
     if (!NeedsCaseInsensitiveSearch || !host_backed) {
         return host_path;
@@ -247,6 +195,10 @@ std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_rea
         path_parts.clear();
         auto current_path = host_path;
         while (!current_path.empty() && !Lumen::HostFileSystem::exists(current_path)) {
+            // A missing root never authorizes searching its siblings.
+            if (current_path == mount->host_path) {
+                return std::optional<std::filesystem::path>{};
+            }
             // We have probably cached this if it's a folder.
             if (auto it = path_cache.find(current_path); it != path_cache.end()) {
                 current_path = it->second;
@@ -294,18 +246,6 @@ std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_rea
         return std::optional<std::filesystem::path>(current_path);
     };
 
-    if ((corrected_path.starts_with("/app0") || corrected_path.starts_with("/hostapp")) &&
-        path_type != HostPathType::Base) {
-        if (const auto path = search(mods_path)) {
-            return *path;
-        }
-    }
-
-    if (path_type != HostPathType::Base && !ignore_game_patches) {
-        if (const auto path = search(patch_path)) {
-            return *path;
-        }
-    }
     if (const auto path = search(host_path)) {
         return *path;
     }

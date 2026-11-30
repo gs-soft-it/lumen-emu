@@ -437,9 +437,38 @@ public:
 		return true;
 	}
 
+	bool TryCheckBackingByte(uint64_t vaddr, uint64_t size, uint8_t value, bool& matches) {
+		std::array<uint8_t, 4096> pattern;
+		pattern.fill(value);
+		matches = true;
+		return ReadBackingChunks(vaddr, size, [&](const uint8_t* address, uint64_t, size_t remaining) {
+			while (matches && remaining != 0) {
+				const auto bytes = std::min(remaining, pattern.size());
+				matches = std::memcmp(address, pattern.data(), bytes) == 0;
+				address += bytes;
+				remaining -= bytes;
+			}
+		});
+	}
+
+	bool TryFillBacking(uint64_t vaddr, uint64_t size, uint8_t value) {
+		return WriteBackingChunks(vaddr, size, [value](uint8_t* address, uint64_t, size_t bytes) {
+			std::memset(address, value, bytes);
+		});
+	}
+
 	bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
+		if (!data) return false;
+		const auto* source = static_cast<const uint8_t*>(data);
+		return WriteBackingChunks(vaddr, size, [source](uint8_t* address, uint64_t offset, size_t bytes) {
+			std::memcpy(address, source + offset, bytes);
+		});
+	}
+
+	template <typename Transfer>
+	bool WriteBackingChunks(uint64_t vaddr, uint64_t size, Transfer transfer) {
 		BackingMutationScope backing_mutation;
-		if (!IsAvailable() || data == nullptr || size == 0 || UINT64_MAX - vaddr < size) {
+		if (!IsAvailable() || size == 0 || UINT64_MAX - vaddr < size) {
 			return false;
 		}
 
@@ -468,7 +497,6 @@ public:
 #if defined(KYTY_BACKING_MUTATION_TESTS)
 		if (g_test_backing_write_phase != nullptr) g_test_backing_write_phase(false);
 #endif
-		const auto* source = static_cast<const uint8_t*>(data);
 		current = vaddr;
 		for (auto mapping = first; current < end; ++mapping) {
 			const auto& entry  = mapping->second;
@@ -477,7 +505,7 @@ public:
 #if defined(__APPLE__)
 			MarkBackingExposedUnlocked(offset, bytes);
 #endif
-			std::memcpy(m_backing_base + offset, source + (current - vaddr), bytes);
+			transfer(m_backing_base + offset, current - vaddr, bytes);
 			InvalidatePhysicalAliasesUnlocked(offset, bytes, mutation);
 			current += bytes;
 		}
@@ -500,7 +528,16 @@ public:
 	}
 
 	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
-		if (!IsAvailable() || data == nullptr || size == 0 || UINT64_MAX - vaddr < size) {
+		if (!data) return false;
+		auto* destination = static_cast<uint8_t*>(data);
+		return ReadBackingChunks(vaddr, size, [destination](const uint8_t* address, uint64_t offset, size_t bytes) {
+			std::memcpy(destination + offset, address, bytes);
+		});
+	}
+
+	template <typename Transfer>
+	bool ReadBackingChunks(uint64_t vaddr, uint64_t size, Transfer transfer) {
+		if (!IsAvailable() || size == 0 || UINT64_MAX - vaddr < size) {
 			return false;
 		}
 
@@ -530,13 +567,12 @@ public:
 			current += bytes;
 		}
 
-		auto* destination = static_cast<uint8_t*>(data);
 		current = vaddr;
 		for (auto mapping = first; current < end; ++mapping) {
 			const auto& entry  = mapping->second;
 			const auto  bytes  = std::min(end, entry.vaddr + entry.size) - current;
 			const auto  offset = entry.backing_offset + current - entry.vaddr;
-			std::memcpy(destination + (current - vaddr), m_backing_base + offset, bytes);
+			transfer(m_backing_base + offset, current - vaddr, bytes);
 			current += bytes;
 		}
 		return true;
@@ -1193,6 +1229,14 @@ public:
 		return true;
 	}
 
+	bool TryCheckBackingByte(uint64_t vaddr, uint64_t size, uint8_t value, bool& matches) {
+		return m_backing->TryCheckBackingByte(vaddr, size, value, matches);
+	}
+
+	bool TryFillBacking(uint64_t vaddr, uint64_t size, uint8_t value) {
+		return m_backing->TryFillBacking(vaddr, size, value);
+	}
+
 	bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 		return m_backing->TryWriteBacking(vaddr, data, size);
 	}
@@ -1842,6 +1886,8 @@ private:
 #if defined(__APPLE__)
 		std::vector<std::pair<uint64_t, uint64_t>> inaccessible;
 		uint64_t pagezero_end = 0;
+		uint64_t image_guest_start = 0;
+		uint64_t image_guest_size = 0;
 		// PAGEZERO is absent from mach_vm_region's inventory. Exclude its slid
 		// guard explicitly, as well as live host mappings, before reserving gaps.
 		const auto* header = _dyld_get_image_header(0);
@@ -1855,6 +1901,14 @@ private:
 			if (command->cmd == LC_SEGMENT_64) {
 				EXIT_IF(command->cmdsize < sizeof(segment_command_64));
 				const auto* segment = reinterpret_cast<const segment_command_64*>(command);
+				if (std::strncmp(segment->segname, "__LUMEN_GUEST", sizeof(segment->segname)) == 0) {
+					const auto slide = _dyld_get_image_vmaddr_slide(0);
+					EXIT_IF(slide < 0 || segment->filesize != 0 || segment->initprot != VM_PROT_NONE ||
+					        segment->maxprot != VM_PROT_NONE || segment->vmaddr > UINT64_MAX - uint64_t(slide));
+					image_guest_start = segment->vmaddr + uint64_t(slide);
+					EXIT_IF(image_guest_start < HOST_USER_MIN || image_guest_start > HOST_USER_MAX);
+					image_guest_size = std::min<uint64_t>(segment->vmsize, HOST_USER_MAX + 1 - image_guest_start);
+				}
 				if (std::strncmp(segment->segname, SEG_PAGEZERO, sizeof(segment->segname)) == 0) {
 					const auto slide = _dyld_get_image_vmaddr_slide(0);
 					EXIT_IF(slide < 0 || segment->vmsize > UINT64_MAX - segment->vmaddr ||
@@ -1880,6 +1934,20 @@ private:
 			EXIT_IF(status != KERN_SUCCESS || size == 0 || size > UINT64_MAX - address ||
 			        address + size <= cursor);
 			occupied.emplace_back(address, address + size);
+			// Only the main executable's explicit, zero-fill no-access arena belongs
+			// to the guest. All other live host mappings stay in the occupied set.
+			if (image_guest_size != 0 && address <= image_guest_start &&
+			    image_guest_start + image_guest_size <= address + size &&
+			    info.protection == VM_PROT_NONE && info.max_protection == VM_PROT_NONE) {
+				// On arm64 the linker sets maxprot to initprot. Convert just our
+				// zero-fill segment to the same private placeholder as the vacant
+				// intervals below so Commit can grant access to individual pages.
+				auto* guest = reinterpret_cast<void*>(image_guest_start);
+				EXIT_IF(mmap(guest, image_guest_size, PROT_NONE,
+				             MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != guest);
+				AddFreeUnlocked(image_guest_start, image_guest_size);
+				m_owned.emplace_back(image_guest_start, image_guest_size);
+			}
 #if defined(LUMEN_PS5_DIRECT_FEX) && defined(__aarch64__)
 			// Only permanent OS reservations are representable by fault translation.
 			// User guards, readable commpage PTEs and PAGEZERO remain host-owned.
@@ -1986,6 +2054,20 @@ private:
 		}
 #endif
 #if defined(__APPLE__) && defined(LUMEN_PS5_DIRECT_FEX) && defined(__aarch64__)
+		// The slid image segment can abut a separately reserved native gap. Treat
+		// adjacent identity spans as one ownership interval, just as m_free does.
+		if (image_guest_size != 0) {
+			std::sort(m_owned.begin(), m_owned.end());
+			size_t count = 0;
+			for (const auto [start, size] : m_owned) {
+				if (count && m_owned[count - 1].first + m_owned[count - 1].second == start) {
+					m_owned[count - 1].second += size;
+				} else {
+					m_owned[count++] = {start, size};
+				}
+			}
+			m_owned.resize(count);
+		}
 		for (const auto& [guest_begin, guest_end]: inaccessible) {
 			const auto bytes = guest_end - guest_begin;
 #if TARGET_OS_IPHONE

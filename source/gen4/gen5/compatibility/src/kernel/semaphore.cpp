@@ -55,11 +55,11 @@ private:
 	enum class Status { Set, Deleted };
 
 	struct WaitingThread {
-		int    id         = 0;
-		int    priority   = 700;
-		int    need_count = 0;
-		Result result     = Result::TimedOut;
-		bool   ready      = false;
+		int             priority   = 700;
+		int             need_count = 0;
+		Result          result     = Result::TimedOut;
+		bool            ready      = false;
+		Common::CondVar cond_var;
 	};
 
 	void AddWaiter(WaitingThread* waiter);
@@ -67,7 +67,6 @@ private:
 	void WakeWaiters();
 
 	Common::Mutex               m_mutex;
-	Common::CondVar             m_cond_var;
 	std::string                 m_name;
 	Status                      m_status = Status::Set;
 	std::vector<WaitingThread*> m_waiting_threads;
@@ -92,10 +91,9 @@ KernelSemaPrivate::~KernelSemaPrivate() {
 		if (!waiter->ready) {
 			waiter->result = Result::Deleted;
 			waiter->ready  = true;
+			waiter->cond_var.Signal();
 		}
 	}
-
-	m_cond_var.SignalAll();
 
 	while (!m_waiting_threads.empty()) {
 		m_mutex.Unlock();
@@ -127,10 +125,9 @@ KernelSemaPrivate::Result KernelSemaPrivate::Cancel(int set_count, int* num_wait
 		if (!waiter->ready) {
 			waiter->result = Result::Canceled;
 			waiter->ready  = true;
+			waiter->cond_var.Signal();
 		}
 	}
-
-	m_cond_var.SignalAll();
 
 	return Result::Ok;
 }
@@ -149,8 +146,6 @@ KernelSemaPrivate::Result KernelSemaPrivate::Signal(int signal_count) {
 	m_count += signal_count;
 
 	WakeWaiters();
-
-	m_cond_var.SignalAll();
 
 	return Result::Ok;
 }
@@ -181,6 +176,7 @@ void KernelSemaPrivate::WakeWaiters() {
 			m_count -= waiter->need_count;
 			waiter->result = Result::Ok;
 			waiter->ready  = true;
+			waiter->cond_var.Signal();
 		}
 	}
 }
@@ -209,12 +205,6 @@ KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_
 		infinitely = false;
 	}
 
-	uint32_t      elapsed = 0;
-	Common::Timer t;
-	t.Start();
-
-	int id = Common::Thread::GetThreadIdUnique();
-
 	if (m_count >= need_count) {
 		m_count -= need_count;
 		if (ptr_micros != nullptr) {
@@ -227,8 +217,11 @@ KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_
 		return Result::TimedOut;
 	}
 
+	uint32_t      elapsed = 0;
+	Common::Timer t;
+	t.Start();
+
 	WaitingThread waiter {};
-	waiter.id         = id;
 	waiter.priority   = (m_fifo_order ? 0 : Libs::LibKernel::PthreadGetCurrentPriorityForKernel());
 	waiter.need_count = need_count;
 	AddWaiter(&waiter);
@@ -251,16 +244,12 @@ KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_
 			// Signal/Cancel/Delete can run in the unlock/relock interval.
 			// Rechecking under the mutex prevents a lost notification.
 			if (!waiter.ready) {
-				m_cond_var.WaitFor(&m_mutex, infinitely ? SIGNAL_APC_POLL_MICROS
+				waiter.cond_var.WaitFor(&m_mutex, infinitely ? SIGNAL_APC_POLL_MICROS
 				                                         : micros - elapsed);
 			}
 		} // Native lock is released before host-memory readmission.
 #else
-		if (infinitely) {
-			m_cond_var.WaitFor(&m_mutex, SIGNAL_APC_POLL_MICROS);
-		} else {
-			m_cond_var.WaitFor(&m_mutex, micros - elapsed);
-		}
+		waiter.cond_var.WaitFor(&m_mutex, infinitely ? SIGNAL_APC_POLL_MICROS : micros - elapsed);
 		m_mutex.Unlock();
 #endif
 		// Signal delivery may Invoke guest code, so it follows readmission

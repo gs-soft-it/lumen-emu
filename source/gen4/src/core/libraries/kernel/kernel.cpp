@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <memory>
 #include <thread>
 #include <boost/asio/io_context.hpp>
 
@@ -29,6 +30,7 @@
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/network/sys_net.h"
+#include "core/memory.h"
 
 #ifdef _WIN64
 #include <Rpc.h>
@@ -352,12 +354,41 @@ void* PS4_SYSV_ABI _sceKernelSetThreadAtexitReport(s32 report) {
     return nullptr;
 }
 
-// AddressSanitizer new-replacement hook. When the sanitizer is disabled (the
-// normal case for shipped games) this must return nullptr to signal "no
-// override", not ENOSYS — callers treat the result as a function pointer.
-void* PS4_SYSV_ABI sceKernelGetSanitizerNewReplaceExternal() {
-    LOG_TRACE(Kernel, "(STUBBED) sanitizer disabled, returning nullptr");
-    return nullptr;
+// libc reads the size and the individual replacement function pointers even
+// when no sanitizer is active. Each writable table has process lifetime.
+template <size_t HookCount>
+struct SanitizerReplacementTable {
+    u64 size = sizeof(SanitizerReplacementTable);
+    u64 functions[HookCount]{};
+};
+
+struct SanitizerReplacements {
+    SanitizerReplacementTable<13> malloc_hooks;
+    SanitizerReplacementTable<12> new_hooks;
+};
+static_assert(sizeof(SanitizerReplacementTable<13>) == 112);
+static_assert(sizeof(SanitizerReplacementTable<12>) == 104);
+
+static SanitizerReplacements* sanitizer_replacements;
+
+void InitializeSanitizerReplacements() {
+    if (!sanitizer_replacements) {
+        void* storage{};
+        const auto result = Core::Memory::Instance()->MapMemory(
+            &storage, 0, 16_KB, Core::MemoryProt::CpuReadWrite, Core::MemoryMapFlags::NoCoalesce,
+            Core::VMAType::File, "libkernel sanitizer replacements");
+        ASSERT_MSG(result == ORBIS_OK, "Unable to allocate sanitizer replacement tables: {}", result);
+        sanitizer_replacements = static_cast<SanitizerReplacements*>(storage);
+    }
+    std::construct_at(sanitizer_replacements);
+}
+
+static void* PS4_SYSV_ABI sceKernelGetSanitizerMallocReplaceExternal() {
+    return &sanitizer_replacements->malloc_hooks;
+}
+
+static void* PS4_SYSV_ABI sceKernelGetSanitizerNewReplaceExternal() {
+    return &sanitizer_replacements->new_hooks;
 }
 
 s32 PS4_SYSV_ABI sceKernelGetAllowedSdkVersionOnSystem(s32* ver) {
@@ -677,14 +708,10 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("iKJMWrAumPE", "libkernel", 1, "libkernel", getargc);
     LIB_FUNCTION("FJmglmTMdr4", "libkernel", 1, "libkernel", getargv);
 
-    // Dark Souls Remastered (CUSA08692) calls these three libkernel NIDs early
-    // in init. They resolve only to STUB entries in aerolib, so on the FEX backend
-    // they fell back to UnsupportedHleCallAdapter returning ENOSYS(38); the guest
-    // then treated that value as a pointer and tripped an UNREACHABLE -> SIGTRAP
-    // -> exit 133 within ~400ms of launch. Registering the no-op shims above stops
-    // the deref. See diagnose-lumen_host skill: "HLE gap (the Fios2 class of bug)".
     LIB_FUNCTION("pB-yGZ2nQ9o", "libkernel", 1, "libkernel", _sceKernelSetThreadAtexitCount);
     LIB_FUNCTION("WhCc1w3EhSI", "libkernel", 1, "libkernel", _sceKernelSetThreadAtexitReport);
+    LIB_FUNCTION("py6L8jiVAN8", "libkernel", 1, "libkernel",
+                 sceKernelGetSanitizerMallocReplaceExternal);
     LIB_FUNCTION("bnZxYgAFeA0", "libkernel", 1, "libkernel",
                  sceKernelGetSanitizerNewReplaceExternal);
 }

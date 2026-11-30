@@ -1,7 +1,8 @@
 {
   "schema": 1,
+  "upstream_receipt_sha256": "dc20a116d0351b68e0b9b49443300bf3fc0d855e6a0615a4222cf7226ac2c272",
   "files": {
-    "SOURCE.json": "dc20a116d0351b68e0b9b49443300bf3fc0d855e6a0615a4222cf7226ac2c272",
+    "SOURCE.json": "3448d935d0fe2d50a6fab63ecfd9315f9a2ebfd17f84a5cf0c6172457546e9cf",
     "licenses/android-ndk-toolchain-NOTICE.txt": "f96f763beb66a7ba7a667647fc64c0226ace875e590c831fdd9579ec1c1d91e1",
     "licenses/bachata-driver-packaging-APACHE-2.0.txt": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
     "licenses/mesa/Apache-2.0": "7e4d3fba250d15e9e0afa380d4b611828fa2560cc8fdebe95bcf2f01a487de12",

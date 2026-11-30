@@ -60,6 +60,9 @@ uint32_t TessellationPointer(ValueEmitContext& ctx, const IR::Inst& inst) {
 
 void DefineTessellationInterfaces(EmitterState& state) {
 	using Attribute = IR::TessellationAttribute;
+	const auto stage = state.program.stage;
+	if (stage != ShaderType::Local && stage != ShaderType::TessellationControl &&
+	    stage != ShaderType::TessellationEvaluation) return;
 	std::array<bool, 6> used {};
 	uint32_t            patch_begin = UINT32_MAX, patch_end = 0;
 	for (const auto* block: state.program.blocks) {

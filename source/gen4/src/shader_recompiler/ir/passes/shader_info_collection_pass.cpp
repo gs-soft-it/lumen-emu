@@ -103,9 +103,18 @@ void Visit(Info& info, const IR::Inst& inst) {
     case IR::Opcode::ImageGather:
     case IR::Opcode::ImageGatherDref:
         info.has_image_gather = true;
+        [[fallthrough]];
+    case IR::Opcode::ImageSampleImplicitLod:
+    case IR::Opcode::ImageSampleExplicitLod:
+    case IR::Opcode::ImageSampleDrefImplicitLod:
+    case IR::Opcode::ImageSampleDrefExplicitLod:
+    case IR::Opcode::ImageGradient:
+    case IR::Opcode::ImageQueryLod:
+        // Queries load the sampler encoded in the handle just like regular samples.
+        info.sampler_usage.at(inst.Arg(0).U32() >> 16) = 1;
+        info.has_image_query |= inst.GetOpcode() == IR::Opcode::ImageQueryLod;
         break;
     case IR::Opcode::ImageQueryDimensions:
-    case IR::Opcode::ImageQueryLod:
         info.has_image_query = true;
         break;
     case IR::Opcode::ImageAtomicFMax32:
@@ -137,7 +146,12 @@ void Visit(Info& info, const IR::Inst& inst) {
             });
             info.has_readconst = true;
         }
-        if (inst.Flags<u32>() == 0) {
+        if (inst.Flags<u32>() == Info::GpuAddressReadConst) {
+            info.readconst_types |= Info::ReadConstType::Dynamic;
+            info.uses_dma = true;
+        } else if (!EmulatorSettings.IsDirectMemoryAccessEnabled()) {
+            break;
+        } else if (inst.Flags<u32>() == 0) {
             info.readconst_types |= Info::ReadConstType::Immediate;
             info.readconst_types |= Info::ReadConstType::Dynamic;
             info.uses_dma = true;
@@ -159,15 +173,11 @@ void Visit(Info& info, const IR::Inst& inst) {
 
 void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
     Info& info = program.info;
+    info.sampler_usage.assign(info.samplers.size(), 0);
     for (IR::Block* const block : program.post_order_blocks) {
         for (IR::Inst& inst : block->Instructions()) {
             Visit(info, inst);
         }
-    }
-
-    if (!EmulatorSettings.IsDirectMemoryAccessEnabled()) {
-        info.uses_dma = false;
-        info.readconst_types = Info::ReadConstType::None;
     }
 
     if (info.uses_dma) {
@@ -183,6 +193,19 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
         });
         LOG_ERROR(Render, "Enabling DMA for shader {:#x}", info.pgm_hash);
     }
+
+    // A reduced raster grid must not change externally visible writes, subgroup
+    // operations, or the pixel coordinates expected by a guest fragment shader.
+    info.supports_reduced_color_pass = info.l_stage == LogicalStage::Fragment &&
+        !info.loads.Get(IR::Attribute::FragCoord, 0) && !info.loads.Get(IR::Attribute::FragCoord, 1) &&
+        !info.loads.Get(IR::Attribute::SampleIndex) && !info.has_storage_images && !info.uses_dma &&
+        !info.uses_shader_clock && !info.uses_group_ballot && !info.uses_lane_id && !info.uses_group_quad &&
+        std::ranges::none_of(info.buffers, [](const auto& buffer) {
+            return buffer.is_written || buffer.buffer_type == BufferType::GdsBuffer ||
+                   buffer.buffer_type == BufferType::SharedMemory;
+        }) && std::ranges::none_of(info.images, [](const auto& image) {
+            return image.is_atomic || image.is_written;
+        });
 }
 
 } // namespace Shader::Optimization

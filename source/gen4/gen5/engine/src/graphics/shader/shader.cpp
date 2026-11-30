@@ -12,6 +12,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/barycentricFallback.h"
+#include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/Tessellation.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
@@ -81,7 +82,9 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 		     addr, data.code_size_bytes);
 	}
 	uint64_t host = 0;
-	EXIT_IF(!LibKernel::Memory::TranslateGuestMemory(addr, data.code_size_bytes, &host));
+	if (!LibKernel::Memory::TranslateGuestMemory(addr, data.code_size_bytes, &host)) {
+		EXIT("invalid shader code address 0x%016" PRIx64 " size=%u\n", addr, data.code_size_bytes);
+	}
 	const auto* binary = reinterpret_cast<const uint32_t*>(host);
 	auto mapped = data;
 	mapped.code_size_bytes = ShaderProgramSize(binary, data.code_size_bytes);
@@ -160,12 +163,30 @@ static void ShaderDetectBuffers(ShaderVertexInputInfo& info) {
 	}
 }
 
+template <size_t Words>
+static void ReadVertexTableEntry(uint64_t table, const uint32_t* direct, uint32_t index,
+                                 uint32_t (&entry)[Words]) {
+	if (direct != nullptr) {
+		std::memcpy(entry, direct + static_cast<size_t>(index) * Words, sizeof(entry));
+		return;
+	}
+	const auto bytes = sizeof(entry);
+	const auto offset = static_cast<uint64_t>(index) * bytes;
+	if (table > UINT64_MAX - offset) {
+		EXIT("vertex table entry address overflows, table=0x%016" PRIx64 " index=%u\n", table, index);
+	}
+	const auto address = table + offset;
+	LibKernel::Memory::ReadVertexDescriptor(address, entry, bytes);
+}
+
 static void ShaderApplyAttribSemantics(ShaderVertexInputInfo& info,
                                        std::span<const ShaderSemantic> input_semantics,
-                                       const uint32_t* attrib, const uint32_t* buffer) {
+                                       uint64_t attrib, uint64_t buffer) {
 	KYTY_PROFILER_FUNCTION();
 
-	EXIT_IF(attrib == nullptr || buffer == nullptr);
+	// Attribute semantics use an eight-bit index; buffer selectors use five bits.
+	const auto* direct_attrib = LibKernel::Memory::DirectVertexTable(attrib, 256 * sizeof(uint32_t));
+	const auto* direct_buffer = LibKernel::Memory::DirectVertexTable(buffer, 32 * 4 * sizeof(uint32_t));
 
 	const bool debug_dump = Config::GraphicsDebugDumpEnabled();
 
@@ -177,21 +198,21 @@ static void ShaderApplyAttribSemantics(ShaderVertexInputInfo& info,
 		uint32_t reg  = in.hardware_mapping;
 		uint32_t size = in.size_in_elements;
 
+		uint32_t input[1];
+		ReadVertexTableEntry(attrib, direct_attrib, in.semantic, input);
+		const auto attribute = input[0];
+
 		if (debug_dump) {
 			LOGF("reg = %u, size = %u, va[%u] = 0x%08" PRIx32 "\n", reg, size, i,
-			     attrib[in.semantic]);
+			     attribute);
 		}
 
-		size_t index = attrib[in.semantic] & 0x1fu;
-		auto   format =
-		    static_cast<Prospero::VertexAttribFormat>((attrib[in.semantic] >> 5u) & 0x1ffu);
-		uint32_t offset      = (attrib[in.semantic] >> 14u) & 0xfffu;
-		uint32_t fetch_index = (attrib[in.semantic] >> 26u) & 0x1u;
+		const uint32_t index = attribute & 0x1fu;
+		const auto format = static_cast<Prospero::VertexAttribFormat>((attribute >> 5u) & 0x1ffu);
+		uint32_t offset      = (attribute >> 14u) & 0xfffu;
+		uint32_t fetch_index = (attribute >> 26u) & 0x1u;
 
 		EXIT_NOT_IMPLEMENTED(index >= ShaderVertexInputInfo::RES_MAX);
-
-		const auto* sharp = &buffer[index * 4];
-
 		EXIT_NOT_IMPLEMENTED(info.resources_num >= ShaderVertexInputInfo::RES_MAX);
 
 		auto& r           = info.resources[info.resources_num];
@@ -200,10 +221,7 @@ static void ShaderApplyAttribSemantics(ShaderVertexInputInfo& info,
 		rd.registers_num  = static_cast<int>(size);
 		rd.attr_id        = static_cast<int>(in.semantic);
 		rd.fetch_index    = fetch_index;
-		r.fields[0]       = sharp[0];
-		r.fields[1]       = sharp[1];
-		r.fields[2]       = sharp[2];
-		r.fields[3]       = sharp[3];
+		ReadVertexTableEntry(buffer, direct_buffer, index, r.fields);
 		EXIT_NOT_IMPLEMENTED(r.AddTid());
 		EXIT_NOT_IMPLEMENTED(r.SwizzleEnabled());
 		if (format != Prospero::VertexAttribFormat::kInvalid) {
@@ -313,14 +331,14 @@ static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, const HW::UserS
 		info.fetch_attrib_reg = metadata.vertex_attrib_reg;
 		info.fetch_buffer_reg = metadata.vertex_buffer_reg;
 
-		const auto* attrib = reinterpret_cast<const uint32_t*>(
+		const auto attrib =
 		    static_cast<uint64_t>(user_sgpr.value[metadata.vertex_attrib_reg]) |
-		    (static_cast<uint64_t>(user_sgpr.value[metadata.vertex_attrib_reg + 1]) << 32u));
-		const auto* buffer = reinterpret_cast<const uint32_t*>(
+		    (static_cast<uint64_t>(user_sgpr.value[metadata.vertex_attrib_reg + 1]) << 32u);
+		const auto buffer =
 		    static_cast<uint64_t>(user_sgpr.value[metadata.vertex_buffer_reg]) |
-		    (static_cast<uint64_t>(user_sgpr.value[metadata.vertex_buffer_reg + 1]) << 32u));
+		    (static_cast<uint64_t>(user_sgpr.value[metadata.vertex_buffer_reg + 1]) << 32u);
 
-		if (attrib == nullptr || buffer == nullptr) {
+		if (attrib == 0 || buffer == 0) {
 			LOGF("ShaderGetVertexInputInfo(): null vertex table pointer shader=0x%016" PRIx64 "\n",
 			     shader_addr);
 			return false;
@@ -483,11 +501,21 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 			key.insert(key.end(), plan.ordinary_locations.begin(), plan.ordinary_locations.end());
 		}
 	}
-	key.push_back(info.tess.input_control_points);
-	if (info.tess.input_control_points != 0) {
-		const auto& tess = info.tess;
-		key.insert(key.end(), {tess.output_control_points, tess.ls_stride, tess.hs_stride,
-		                       tess.domain, tess.partitioning, tess.output_topology});
+	const auto& tess = info.tess;
+	switch (info.logical_stage) {
+		case ShaderType::Local:
+			key.push_back(tess.ls_stride);
+			break;
+		case ShaderType::TessellationControl:
+			key.insert(key.end(), {tess.input_control_points, tess.output_control_points,
+			                       tess.ls_stride, tess.hs_stride, tess.domain, tess.partitioning,
+			                       tess.output_topology});
+			break;
+		case ShaderType::TessellationEvaluation:
+			key.insert(key.end(), {tess.output_control_points, tess.hs_stride, tess.domain,
+			                       tess.partitioning, tess.output_topology});
+			break;
+		default: break;
 	}
 
 	for (int i = 0; i < info.resources_num; i++) {
@@ -495,7 +523,8 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 		const auto& destination = info.resources_dst[i];
 		key.push_back(destination.registers_num);
 		key.push_back(static_cast<uint32_t>(destination.attr_id));
-		key.push_back(resource.fields[3] & 0x7ffffu); // Channels and format used by embedded fetch.
+		key.push_back(resource.DstSelXYZW() |
+		              (ShaderRecompiler::Format::VertexFetchFormatKeys[resource.RawFormat()] << 12u));
 	}
 }
 
@@ -510,6 +539,7 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	key.push_back(info.ps_perspective_center_vgpr);
 	key.push_back(info.ps_perspective_sample_vgpr);
 	key.push_back(info.ps_perspective_centroid_vgpr);
+	key.push_back(info.rasterization_samples);
 	key.push_back(static_cast<uint32_t>(info.ps_pos_x));
 	key.push_back(static_cast<uint32_t>(info.ps_pos_y));
 	key.push_back(static_cast<uint32_t>(info.ps_pos_z));
@@ -555,8 +585,7 @@ void BuildStageStaticKey(const ShaderComputeInputInfo& info, std::vector<uint32_
 	key.push_back(info.thread_ids_num);
 	key.push_back(info.lds_size_dwords);
 	key.push_back(info.scratch_size_dwords);
-	key.push_back(static_cast<uint32_t>(info.dispatch_thread_dimensions) |
-	              (static_cast<uint32_t>(info.async_compute) << 1u));
+	key.push_back(static_cast<uint32_t>(info.dispatch_thread_dimensions));
 	for (int i = 0; i < 3; i++) {
 		key.push_back(info.threads_num[i]);
 		key.push_back(static_cast<uint32_t>(info.group_id[i]));
@@ -789,6 +818,7 @@ void ShaderDbgDumpInputInfo(const ShaderPixelInputInfo& info) {
 	     "\t ps_perspective_center_vgpr = %" PRIu32 "\n"
 	     "\t ps_perspective_sample_vgpr = %" PRIu32 "\n"
 	     "\t ps_perspective_centroid_vgpr = %" PRIu32 "\n"
+	     "\t rasterization_samples = %" PRIu32 "\n"
 	     "\t ps_pos_x             = %s\n"
 	     "\t ps_pos_y             = %s\n"
 	     "\t ps_pos_z             = %s\n"
@@ -803,7 +833,7 @@ void ShaderDbgDumpInputInfo(const ShaderPixelInputInfo& info) {
 	     "\t ps_execute_on_noop   = %s\n",
 	     info.input_num, info.ps_system_input_base, info.custom_interpolation_mask,
 	     info.ps_perspective_center_vgpr, info.ps_perspective_sample_vgpr,
-	     info.ps_perspective_centroid_vgpr, info.ps_pos_x ? "true" : "false",
+	     info.ps_perspective_centroid_vgpr, info.rasterization_samples, info.ps_pos_x ? "true" : "false",
 	     info.ps_pos_y ? "true" : "false", info.ps_pos_z ? "true" : "false",
 	     info.ps_pos_w ? "true" : "false", info.ps_front_face ? "true" : "false",
 	     info.ps_front_face_all_bits ? "true" : "false", info.ps_ancillary ? "true" : "false",

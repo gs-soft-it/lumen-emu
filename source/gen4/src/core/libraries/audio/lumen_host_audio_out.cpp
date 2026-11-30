@@ -7,7 +7,7 @@
 #include <memory>
 
 #include "common/logging/log.h"
-#include "core/emulator_settings.h"
+#include "core/libraries/audio/output_gain.h"
 #include "core/libraries/audio/audioout.h"
 #include "core/libraries/audio/audioout_backend.h"
 #include "platform/lumen_host/audio_transport.h"
@@ -41,7 +41,7 @@ public:
         if (!transport || source == nullptr) {
             return;
         }
-        const float global_gain = EmulatorSettings.GetVolumeSlider() * 0.01f;
+        const float global_gain = OutputGain();
         const auto pcm = Platform::LumenHost::ConvertPcmToStereo(
             source, buffer_frames, channels, is_float,
             std::clamp(channel_gain.load(std::memory_order_relaxed) * global_gain, 0.0f, 1.0f));

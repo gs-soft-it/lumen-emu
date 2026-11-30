@@ -78,6 +78,7 @@ struct ImageView {
     ImageView& operator=(ImageView&&) = default;
 
     ImageViewInfo info;
+    vk::ImageAspectFlags aspect_mask;
     vk::UniqueImageView image_view;
 };
 

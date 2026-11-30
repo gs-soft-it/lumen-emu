@@ -198,7 +198,7 @@ public:
     bool IsValidGpuMapping(VAddr virtual_addr, u64 size) {
         // The PS4's GPU can only handle 40 bit addresses.
         const VAddr max_gpu_address{0x10000000000};
-        return virtual_addr + size < max_gpu_address;
+        return virtual_addr < max_gpu_address && size <= max_gpu_address - virtual_addr;
     }
 
     bool IsValidMapping(const VAddr virtual_addr, const u64 size = 0) {
@@ -267,6 +267,11 @@ public:
     bool CompareSparseMemoryFromBacking(VAddr source, const u8* data, u64 size);
     u64 HashSparseMemoryFromBacking(VAddr source, u64 size);
 
+    // Snapshot a GPU resource wholly inside one readable VMA. Physical mappings
+    // are read via the backing alias even when GPU tracking protects the guest VA.
+    // The caller may consume dest only on success.
+    bool TryReadGpuBacking(VAddr address, void* dest, u64 size);
+
     // Optional output contains every mapped VA alias touched by the physical
     // write. It is cleared on entry and is valid for consumption only on success.
     bool TryWriteBacking(void* address, const void* data, u64 size,
@@ -326,9 +331,10 @@ public:
 
     s32 SetDirectMemoryType(VAddr addr, u64 size, s32 memory_type);
 
-    void NameVirtualRange(VAddr virtual_addr, u64 size, std::string_view name);
+    s32 NameVirtualRange(VAddr virtual_addr, u64 size, std::string_view name);
 
     s32 GetMemoryPoolStats(::Libraries::Kernel::OrbisKernelMemoryPoolBlockStats* stats);
+    s32 GetPageTableStats(s32* cpu_total, s32* cpu_available, s32* gpu_total, s32* gpu_available);
 
     void InvalidateMemory(VAddr addr, u64 size) const;
     // Explicit HLE read boundary, independent of global per-page readback policy.
@@ -351,7 +357,7 @@ private:
         return std::prev(fmem_map.upper_bound(target));
     }
 
-    bool HasPhysicalBacking(VirtualMemoryArea vma) {
+    bool HasPhysicalBacking(const VirtualMemoryArea& vma) {
         return vma.type == VMAType::Direct || vma.type == VMAType::Flexible ||
                vma.type == VMAType::Pooled;
     }

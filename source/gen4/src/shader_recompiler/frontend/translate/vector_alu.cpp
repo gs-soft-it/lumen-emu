@@ -1253,11 +1253,29 @@ void Translator::V_CMP_U32(ConditionOp op, bool is_signed, bool set_exec, const 
 
 void Translator::V_CMP_U64(ConditionOp op, bool is_signed, bool set_exec, const GcnInst& inst) {
     const bool is_zero = inst.src[1].field == OperandField::ConstZero;
-    const bool is_neg_one = inst.src[1].field == OperandField::SignedConstIntNeg;
-    ASSERT(is_zero || is_neg_one);
-    if (is_neg_one) {
-        ASSERT_MSG(-s32(inst.src[1].code) + SignedConstIntNegMin - 1 == -1,
-                   "SignedConstIntNeg must be -1");
+    const bool is_neg_one = inst.src[1].field == OperandField::SignedConstIntNeg &&
+                            inst.src[1].code == SignedConstIntNegMin;
+    // The existing wave-mask idioms use separate per-lane state. Ordinary
+    // integer comparisons read both words from each scalar or vector pair.
+    const bool scalar = inst.src[0].field == OperandField::ScalarGPR;
+    const bool mask_equality = (scalar || inst.src[0].field == OperandField::VccLo) &&
+        (is_zero || is_neg_one) && (op == ConditionOp::EQ || op == ConditionOp::LG);
+    const bool mask_any = scalar && is_zero && op == ConditionOp::GT;
+    const bool wave_mask = !is_signed && !set_exec && (mask_equality || mask_any);
+    if (!wave_mask) {
+        const auto lhs = GetSrc64<IR::U64>(inst.src[0]);
+        const auto rhs = GetSrc64<IR::U64>(inst.src[1]);
+        const auto result = [&]() -> IR::U1 {
+            switch (op) {
+            case ConditionOp::EQ: return ir.IEqual(lhs, rhs);
+            case ConditionOp::LG: return ir.INotEqual(lhs, rhs);
+            case ConditionOp::GT: return ir.IGreaterThan(lhs, rhs, is_signed);
+            default: UNREACHABLE();
+            }
+        }();
+        if (set_exec) ir.SetExec(result);
+        SetDst1(inst.dst[1], result);
+        return;
     }
 
     const IR::U1 src0 = [&] {
@@ -1284,12 +1302,6 @@ void Translator::V_CMP_U64(ConditionOp op, bool is_signed, bool set_exec, const 
         }
     }();
 
-    if (is_signed) {
-        UNREACHABLE_MSG("V_CMP_U64 with signed integers is not supported");
-    }
-    if (set_exec) {
-        UNREACHABLE_MSG("Exec setting for V_CMP_U64 is not supported");
-    }
     SetDst1(inst.dst[1], result);
 }
 

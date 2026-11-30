@@ -9,6 +9,8 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
+#include "video_core/texture_cache/image_copy_plan.h"
+#include "video_core/buffer_cache/buffer.h"
 
 #include <vk_mem_alloc.h>
 
@@ -599,82 +601,76 @@ void Image::CopyImage(Image& src_image) {
     Transit(vk::ImageLayout::eGeneral,
             vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead, {});
 }
-void Image::CopyImageWithBuffer(Image& src_image, vk::Buffer buffer, u64 offset) {
-    const auto& src_info = src_image.info;
-    const u32 num_mips = std::min(src_info.resources.levels, info.resources.levels);
-    const u32 num_layers = std::min(src_info.resources.layers, info.resources.layers);
-    ASSERT(src_info.resources.layers == info.resources.layers || num_mips == 1);
-
-    SetBackingSamples(info.num_samples, false);
-    src_image.SetBackingSamples(src_info.num_samples);
-
-    boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
-    for (u32 mip = 0; mip < num_mips; ++mip) {
-        const auto mip_w = std::max(src_info.size.width >> mip, 1u);
-        const auto mip_h = std::max(src_info.size.height >> mip, 1u);
-        const auto mip_d = std::max(src_info.size.depth >> mip, 1u);
-
-        buffer_copies.emplace_back(vk::BufferImageCopy{
-            .bufferOffset = offset,
-            .bufferRowLength = 0,
-            .bufferImageHeight = 0,
-            .imageSubresource{
-                .aspectMask = src_image.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
-                .mipLevel = mip,
-                .baseArrayLayer = 0,
-                .layerCount = num_layers,
-            },
-            .imageOffset = {0, 0, 0},
-            .imageExtent = {mip_w, mip_h, mip_d},
-        });
+static ImageBufferCopyPlan MakeImageBufferCopyPlan(const Image& source,
+                                                   const Image& destination, u64 offset) {
+    if (!source.backing || !destination.backing || source.info.num_samples != 1 ||
+        destination.info.num_samples != 1) {
+        throw std::runtime_error("Image buffer copy requires single-sample source/destination");
     }
+    auto source_ci = source.backing->image.image_ci;
+    auto destination_ci = destination.backing->image.image_ci;
+    // SetBackingSamples below restores the single-sample backing when another
+    // view temporarily selected multisampling. Extents and format stay identical.
+    source_ci.samples = destination_ci.samples = vk::SampleCountFlagBits::e1;
+    return PlanImageBufferCopy(source_ci, source.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
+                               destination_ci,
+                               destination.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
+                               offset);
+}
 
+u64 Image::CopyImageBufferSize(const Image& src_image) const {
+    return MakeImageBufferCopyPlan(src_image, *this, 0).scratch_bytes;
+}
+
+void Image::CopyImageWithBuffer(Image& src_image, Buffer& buffer, u64 offset) {
+    const auto plan = MakeImageBufferCopyPlan(src_image, *this, offset);
+    if (offset > buffer.SizeBytes() || plan.scratch_bytes > buffer.SizeBytes() - offset) {
+        throw std::runtime_error("Image copy scratch does not cover the transfer");
+    }
+    SetBackingSamples(1, false);
+    src_image.SetBackingSamples(1);
     const vk::BufferMemoryBarrier2 pre_copy_barrier = {
         .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
         .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
         .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
         .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
-        .buffer = buffer,
+        .buffer = buffer.Handle(),
         .offset = offset,
-        .size = VK_WHOLE_SIZE,
+        .size = plan.scratch_bytes,
     };
-
     const vk::BufferMemoryBarrier2 post_copy_barrier = {
         .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
         .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
-        .buffer = buffer,
+        .buffer = buffer.Handle(),
         .offset = offset,
-        .size = VK_WHOLE_SIZE,
+        .size = plan.scratch_bytes,
     };
-
     scheduler->EndRendering();
     src_image.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {});
     Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {});
-
-    auto cmdbuf = scheduler->CommandBuffer();
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .dependencyFlags = vk::DependencyFlagBits::eByRegion,
-        .bufferMemoryBarrierCount = 1,
-        .pBufferMemoryBarriers = &pre_copy_barrier,
-    });
-
-    cmdbuf.copyImageToBuffer(src_image.GetImage(), vk::ImageLayout::eTransferSrcOptimal, buffer,
-                             buffer_copies);
-
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .dependencyFlags = vk::DependencyFlagBits::eByRegion,
-        .bufferMemoryBarrierCount = 1,
-        .pBufferMemoryBarriers = &post_copy_barrier,
-    });
-
-    for (auto& copy : buffer_copies) {
-        copy.imageSubresource.aspectMask = aspect_mask & ~vk::ImageAspectFlagBits::eStencil;
+    const auto cmdbuf = scheduler->CommandBuffer();
+    for (const auto& source_copy : plan.regions) {
+        // The scratch is shared by all mips and later calls. Consume each mip
+        // before permitting the next image-to-buffer write to reuse its bytes.
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .dependencyFlags = vk::DependencyFlagBits::eByRegion,
+            .bufferMemoryBarrierCount = 1,
+            .pBufferMemoryBarriers = &pre_copy_barrier,
+        });
+        cmdbuf.copyImageToBuffer(src_image.GetImage(), vk::ImageLayout::eTransferSrcOptimal,
+                                 buffer.Handle(), source_copy);
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .dependencyFlags = vk::DependencyFlagBits::eByRegion,
+            .bufferMemoryBarrierCount = 1,
+            .pBufferMemoryBarriers = &post_copy_barrier,
+        });
+        auto destination_copy = source_copy;
+        destination_copy.imageSubresource.aspectMask = plan.destination_aspect;
+        cmdbuf.copyBufferToImage(buffer.Handle(), GetImage(), vk::ImageLayout::eTransferDstOptimal,
+                                 destination_copy);
     }
-
-    cmdbuf.copyBufferToImage(buffer, GetImage(), vk::ImageLayout::eTransferDstOptimal,
-                             buffer_copies);
     Transit(vk::ImageLayout::eGeneral,
             vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead, {});
 }

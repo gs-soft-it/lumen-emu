@@ -22,6 +22,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/stall_log.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/mobile_render_target.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/image.h"
@@ -43,6 +44,7 @@
 #include <span>
 #include <sstream>
 #include <system_error>
+#include <utility>
 #include <vector>
 #include <imgui.h>
 #include <png.h>
@@ -768,11 +770,13 @@ static void QueueFrameLedgerImage(const Instance& instance, Scheduler& scheduler
 #endif
 
 Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_)
-    : window{window_}, liverpool{liverpool_},
+    : mobile_720p{UseMobile720p()}, window{window_}, liverpool{liverpool_},
       instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
                EmulatorSettings.IsVkCrashDiagnosticEnabled()},
-      draw_scheduler{instance}, present_scheduler{instance}, flip_scheduler{instance},
+      draw_scheduler{instance}, present_scheduler{instance},
       swapchain{instance, window},
+      frame_format{swapchain.GetSurfaceFormat().format == vk::Format::eB8G8R8A8Unorm
+                       ? vk::Format::eB8G8R8A8Unorm : vk::Format::eR8G8B8A8Unorm},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
     const u32 num_images = swapchain.GetImageCount();
@@ -796,8 +800,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
 
     fsr_pass.Create(instance, draw_scheduler.GetMasterSemaphore(), device,
                     instance.GetAllocator(), num_images);
-    pp_pass.Create(instance, draw_scheduler.GetMasterSemaphore(),
-                   swapchain.GetSurfaceFormat().format);
+    pp_pass.Create(instance, draw_scheduler.GetMasterSemaphore(), frame_format);
 
     ImGui::Layer::AddLayer(Common::Singleton<Core::Devtools::Layer>::Instance());
 }
@@ -807,15 +810,13 @@ Presenter::~Presenter() {
 
     draw_scheduler.Finish();
     present_scheduler.Finish();
-    flip_scheduler.Finish();
     Check(draw_scheduler.CommandBuffer().reset());
     Check(present_scheduler.CommandBuffer().reset());
-    Check(flip_scheduler.CommandBuffer().reset());
 
     const vk::Device device = instance.GetDevice();
     for (auto& frame : present_frames) {
-        vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
         device.destroyImageView(frame.image_view);
+        vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
         device.destroyFence(frame.present_done);
     }
 }
@@ -836,11 +837,10 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
         vmaDestroyImage(instance.GetAllocator(), frame->image, frame->allocation);
     }
 
-    const vk::Format format = swapchain.GetSurfaceFormat().format;
     const vk::ImageCreateInfo image_info = {
         .flags = vk::ImageCreateFlagBits::eMutableFormat,
         .imageType = vk::ImageType::e2D,
-        .format = format,
+        .format = frame_format,
         .extent = {width, height, 1},
         .mipLevels = 1,
         .arrayLayers = 1,
@@ -874,7 +874,7 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     const vk::ImageViewCreateInfo view_info = {
         .image = frame->image,
         .viewType = vk::ImageViewType::e2D,
-        .format = format,
+        .format = frame_format,
         .subresourceRange{
             .aspectMask = vk::ImageAspectFlagBits::eColor,
             .baseMipLevel = 0,
@@ -893,11 +893,14 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
 }
 
 Frame* Presenter::PrepareLastFrame() {
-    if (last_submit_frame == nullptr) {
+    Frame* frame;
+    {
+        std::scoped_lock lock{free_mutex};
+        frame = std::exchange(last_submit_frame, nullptr);
+    }
+    if (!frame) {
         return nullptr;
     }
-
-    Frame* frame = last_submit_frame;
 
     while (true) {
         vk::Result result = instance.GetDevice().waitForFences(frame->present_done, false,
@@ -908,6 +911,9 @@ Frame* Presenter::PrepareLastFrame() {
         if (result == vk::Result::eTimeout) {
             continue;
         }
+#ifdef __ANDROID__
+        CheckAndroidPresentation(result, "The graphics driver could not finish the previous frame");
+#endif
         if (result == vk::Result::eErrorDeviceLost) {
             // Soft-fail: hard ASSERT became exit 133 on Mali after first game frame.
             // Returning the frame lets Present discover device-lost on acquire/present.
@@ -919,38 +925,7 @@ Frame* Presenter::PrepareLastFrame() {
         break;
     }
 
-    auto& scheduler = flip_scheduler;
-    scheduler.EndRendering();
-    const auto cmdbuf = scheduler.CommandBuffer();
-
-    const auto frame_subresources = vk::ImageSubresourceRange{
-        .aspectMask = vk::ImageAspectFlagBits::eColor,
-        .baseMipLevel = 0,
-        .levelCount = 1,
-        .baseArrayLayer = 0,
-        .layerCount = VK_REMAINING_ARRAY_LAYERS,
-    };
-
-    const auto pre_barrier =
-        vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
-                                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-                                .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                                .newLayout = vk::ImageLayout::eGeneral,
-                                .image = frame->image,
-                                .subresourceRange{frame_subresources}};
-
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .imageMemoryBarrierCount = 1,
-        .pImageMemoryBarriers = &pre_barrier,
-    });
-
-    // Flush frame creation commands.
-    frame->ready_semaphore = scheduler.GetMasterSemaphore()->Handle();
-    frame->ready_tick = scheduler.CurrentTick();
-    SubmitInfo info{};
-    scheduler.Flush(info);
+    // The prepared image stays shader-readable until GetRenderFrame recycles it.
     return frame;
 }
 
@@ -989,7 +964,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     const auto image_id = texture_cache.FindImage(desc);
     texture_cache.UpdateImage(image_id);
 
-    Frame* frame = GetRenderFrame();
+    auto& image = texture_cache.GetImage(image_id);
+    const vk::Extent2D image_size = {image.info.size.width, image.info.size.height};
+    Frame* frame = GetRenderFrame(image_size.width, image_size.height);
     if (!frame) {
         return nullptr;
     }
@@ -1025,9 +1002,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // Exclude alpha from output frame to avoid blending with UI.
     view_info.mapping.a = vk::ComponentSwizzle::eOne;
 
-    auto& image = texture_cache.GetImage(image_id);
     auto image_view = *image.FindView(view_info).image_view;
-    const vk::Extent2D image_size = {image.info.size.width, image.info.size.height};
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
 
     const u32 capture_game_only_count = VideoCore::ConsumeGameOnlyScreenshotRequests();
@@ -1175,7 +1150,7 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
         .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
         .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
         .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-        .newLayout = vk::ImageLayout::eGeneral,
+        .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
         .image = frame->image,
         .subresourceRange = simple_subresource,
     };
@@ -1218,14 +1193,13 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
 }
 
 bool Presenter::Present(Frame* frame, bool is_reusing_frame) {
-    // Free the frame for reuse
-    const auto free_frame = [&] {
-        if (!is_reusing_frame) {
-            last_submit_frame = frame;
-            std::scoped_lock fl{free_mutex};
-            free_queue.push(frame);
-            free_cv.notify_one();
+    const auto cache_frame = [&] {
+        std::scoped_lock lock{free_mutex};
+        if (last_submit_frame) {
+            free_queue.push(last_submit_frame);
         }
+        last_submit_frame = frame;
+        free_cv.notify_one();
     };
 
     // The in-game demo menu/controller use normal pacing. Reevaluate the
@@ -1238,11 +1212,30 @@ bool Presenter::Present(Frame* frame, bool is_reusing_frame) {
     }
 
     if (!swapchain.AcquireNextImage()) {
-        swapchain.Recreate(window.GetWidth(), window.GetHeight());
-        if (!swapchain.AcquireNextImage()) {
-            // User resizes the window too fast and GPU can't keep up. Skip this frame.
-            LOG_WARNING(Render_Vulkan, "Skipping frame!");
-            free_frame();
+        bool acquired = false;
+        if (swapchain.NeedsRecreation()) {
+            swapchain.Recreate(window.GetWidth(), window.GetHeight());
+            acquired = swapchain.AcquireNextImage();
+        }
+        if (!acquired) {
+            // No present submission will retire the producer's writes through present_done.
+            // Finish them before recycling the image, including when surface recovery is deferred.
+            const vk::SemaphoreWaitInfo ready{
+                .semaphoreCount = 1,
+                .pSemaphores = &frame->ready_semaphore,
+                .pValues = &frame->ready_tick,
+            };
+            const auto result =
+                instance.GetDevice().waitSemaphores(ready, std::numeric_limits<u64>::max());
+#ifdef __ANDROID__
+            CheckAndroidPresentation(result, "The graphics driver could not finish a skipped frame");
+#endif
+            if (result != vk::Result::eErrorDeviceLost) {
+                Check<"retire skipped presentation frame">(result);
+            }
+            LOG_WARNING(Render_Vulkan, "Skipping frame after swapchain recovery: producer={}",
+                        vk::to_string(result));
+            cache_frame();
             return false;
         }
     }
@@ -1250,9 +1243,12 @@ bool Presenter::Present(Frame* frame, bool is_reusing_frame) {
     // skip frame because of slow swapchain recreation. If a frame skip occurs, we skip signal
     // the frame's present fence and future GetRenderFrame() call will hang waiting for this frame.
     const auto reset_result = instance.GetDevice().resetFences(frame->present_done);
+#ifdef __ANDROID__
+    CheckAndroidPresentation(reset_result, "The graphics driver could not reset the frame fence");
+#endif
     if (reset_result == vk::Result::eErrorDeviceLost) {
         LOG_CRITICAL(Render_Vulkan, "Device lost while resetting present done fence");
-        free_frame();
+        cache_frame();
         return false;
     }
     ASSERT_MSG(reset_result == vk::Result::eSuccess,
@@ -1265,7 +1261,11 @@ bool Presenter::Present(Frame* frame, bool is_reusing_frame) {
 
     auto& scheduler = present_scheduler;
     const auto cmdbuf = scheduler.CommandBuffer();
-    const u32 capture_with_overlays_count = VideoCore::ConsumeWithOverlaysScreenshotRequests();
+    u32 capture_with_overlays_count = VideoCore::ConsumeWithOverlaysScreenshotRequests();
+    if (capture_with_overlays_count && !swapchain.SupportsReadback()) {
+        LOG_WARNING(Render_Vulkan, "Screenshot with overlays unavailable: the surface does not support readback");
+        capture_with_overlays_count = 0;
+    }
     std::vector<ScreenshotReadback> pending_screenshots;
     if (capture_with_overlays_count > 0) {
         pending_screenshots.reserve(1);
@@ -1283,38 +1283,20 @@ bool Presenter::Present(Frame* frame, bool is_reusing_frame) {
                           MarkersPalette::GpuMarkerColor, profiler_ctx != nullptr);
 
         const vk::Extent2D extent = swapchain.GetExtent();
-        const std::array pre_barriers{
-            vk::ImageMemoryBarrier{
-                .srcAccessMask = vk::AccessFlagBits::eNone,
-                .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
-                .oldLayout = vk::ImageLayout::eUndefined,
-                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = swapchain_image,
-                .subresourceRange{
-                    .aspectMask = vk::ImageAspectFlagBits::eColor,
-                    .baseMipLevel = 0,
-                    .levelCount = 1,
-                    .baseArrayLayer = 0,
-                    .layerCount = VK_REMAINING_ARRAY_LAYERS,
-                },
-            },
-            vk::ImageMemoryBarrier{
-                .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
-                .dstAccessMask = vk::AccessFlagBits::eColorAttachmentRead,
-                .oldLayout = vk::ImageLayout::eGeneral,
-                .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = frame->image,
-                .subresourceRange{
-                    .aspectMask = vk::ImageAspectFlagBits::eColor,
-                    .baseMipLevel = 0,
-                    .levelCount = 1,
-                    .baseArrayLayer = 0,
-                    .layerCount = VK_REMAINING_ARRAY_LAYERS,
-                },
+        const vk::ImageMemoryBarrier swapchain_barrier{
+            .srcAccessMask = vk::AccessFlagBits::eNone,
+            .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = swapchain_image,
+            .subresourceRange{
+                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = VK_REMAINING_ARRAY_LAYERS,
             },
         };
 
@@ -1322,7 +1304,7 @@ bool Presenter::Present(Frame* frame, bool is_reusing_frame) {
 
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
                                vk::PipelineStageFlagBits::eColorAttachmentOutput,
-                               vk::DependencyFlagBits::eByRegion, {}, {}, pre_barriers);
+                               vk::DependencyFlagBits::eByRegion, {}, {}, swapchain_barrier);
 
         { // Draw the game
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{0.0f});
@@ -1352,7 +1334,9 @@ bool Presenter::Present(Frame* frame, bool is_reusing_frame) {
                 }
 
                 ImVec2 contentArea = ImGui::GetContentRegionAvail();
-                SetExpectedGameSize((s32)contentArea.x, (s32)contentArea.y);
+                if (!mobile_720p) {
+                    SetExpectedGameSize((s32)contentArea.x, (s32)contentArea.y);
+                }
 
                 const auto imgRect =
                     FitImage(game_width, game_height, (s32)contentArea.x, (s32)contentArea.y);
@@ -1457,8 +1441,10 @@ bool Presenter::Present(Frame* frame, bool is_reusing_frame) {
     }
 
     SubmitInfo info{};
-    info.AddWait(swapchain.GetImageAcquiredSemaphore());
-    info.AddWait(frame->ready_semaphore, frame->ready_tick);
+    info.AddWait(swapchain.GetImageAcquiredSemaphore(),
+                 vk::PipelineStageFlagBits::eColorAttachmentOutput);
+    info.AddWait(frame->ready_semaphore, vk::PipelineStageFlagBits::eFragmentShader,
+                 frame->ready_tick);
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     info.AddSignal(frame->present_done);
     scheduler.Flush(info);
@@ -1473,32 +1459,32 @@ bool Presenter::Present(Frame* frame, bool is_reusing_frame) {
         }
     }
 
-    free_frame();
+    cache_frame();
     if (!is_reusing_frame) {
         DebugState.IncFlipFrameNum();
     }
     return presented;
 }
 
-Frame* Presenter::GetRenderFrame() {
+Frame* Presenter::GetRenderFrame(u32 source_width, u32 source_height) {
     // Wait for free presentation frames
     Frame* frame;
     const bool nonblock =
         liverpool && liverpool->IsGpuThread() && liverpool->InGfxTask();
     {
         std::unique_lock lock{free_mutex};
-        if (nonblock) {
-            if (free_queue.empty()) {
-                return nullptr;
-            }
-        } else {
-            free_cv.wait(lock, [this] { return !free_queue.empty(); });
+        const auto available = [this] { return !free_queue.empty() || last_submit_frame; };
+        if (nonblock && !available()) {
+            return nullptr;
         }
-        LOG_DEBUG(Render_Vulkan, "Got render frame, remaining {}", free_queue.size() - 1);
+        free_cv.wait(lock, available);
 
-        // Take the frame from the queue
-        frame = free_queue.front();
-        free_queue.pop();
+        if (free_queue.empty()) {
+            frame = std::exchange(last_submit_frame, nullptr);
+        } else {
+            frame = free_queue.front();
+            free_queue.pop();
+        }
     }
 
     const vk::Device device = instance.GetDevice();
@@ -1527,6 +1513,9 @@ Frame* Presenter::GetRenderFrame() {
             }
             continue;
         }
+#ifdef __ANDROID__
+        CheckAndroidPresentation(result, "The graphics driver could not finish a game frame");
+#endif
         if (result == vk::Result::eErrorDeviceLost) {
             // Soft-fail on Mali/Vortek: ASSERT_MSG here was exit 133 after the first
             // real EOP flip. Return the frame so Present can soft-fail acquire/present
@@ -1552,9 +1541,17 @@ Frame* Presenter::GetRenderFrame() {
         break;
     }
 
-    if (frame->width != expected_frame_width || frame->height != expected_frame_height ||
+    vk::Extent2D extent{expected_frame_width, expected_frame_height};
+    if (mobile_720p) {
+        // Keep the post-process attachment in pixels independent of the SDL/ImGui
+        // logical area. The final composite still fits the physical display.
+        extent = FitImage(source_width, source_height, MobileVideoMode::Width720p, MobileVideoMode::Height720p).extent;
+        extent.width = std::max(extent.width, 1u);
+        extent.height = std::max(extent.height, 1u);
+    }
+    if (frame->width != extent.width || frame->height != extent.height ||
         frame->is_hdr != swapchain.GetHDR()) {
-        RecreateFrame(frame, expected_frame_width, expected_frame_height);
+        RecreateFrame(frame, extent.width, extent.height);
     }
 
     return frame;

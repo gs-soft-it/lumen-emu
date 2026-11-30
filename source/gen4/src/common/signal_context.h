@@ -15,4 +15,8 @@ void IncrementRip(void* ctx, u64 length);
 
 bool IsWriteError(void* ctx);
 
+#if defined(__APPLE__) && defined(__aarch64__)
+bool IsRestoredDataPageFault(void* ctx, const void* fault_address);
+#endif
+
 } // namespace Common

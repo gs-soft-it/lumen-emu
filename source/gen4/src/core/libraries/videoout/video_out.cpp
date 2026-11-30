@@ -344,7 +344,7 @@ s32 PS4_SYSV_ABI sceVideoOutGetBufferLabelAddress(s32 handle, uintptr_t* label_a
     if (!port) {
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
-    *label_addr = reinterpret_cast<uintptr_t>(port->buffer_labels.data());
+    *label_addr = reinterpret_cast<uintptr_t>(port->flip_labels.Data());
     return 16;
 }
 
@@ -355,23 +355,14 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, voi
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
 
+    if (buf_id >= MaxDisplayBuffers) {
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_INDEX;
+    }
+
     Platform::IrqC::Instance()->RegisterOnce(
         Platform::InterruptId::GfxFlip, flip_token, [=](Platform::InterruptId irq) {
             ASSERT_MSG(irq == Platform::InterruptId::GfxFlip, "An unexpected IRQ occured");
-            if (port->buffer_labels[buf_id] != 1) {
-                // The guest may not have written the label yet when the flip
-                // IRQ fires; real hardware completes the flip regardless.
-                LOG_WARNING(Lib_VideoOut,
-                            "Out of order flip IRQ: index={} label={} prev_index={} pending={}",
-                            buf_id, port->buffer_labels[buf_id], port->prev_index,
-                            port->flip_status.flip_pending_num);
-            }
-            u64 lock_generation = FlipLabelTracker::kInvalidGeneration;
-            {
-                std::scoped_lock lock{port->port_mutex};
-                lock_generation = port->flip_labels.Generation(static_cast<s32>(buf_id));
-            }
-            const auto result = driver->SubmitFlip(port, buf_id, flip_arg, true, lock_generation);
+            const auto result = driver->SubmitFlip(port, buf_id, flip_arg, true);
             ASSERT_MSG(result, "EOP flip submission failed");
         });
 

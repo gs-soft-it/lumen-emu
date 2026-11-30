@@ -13,7 +13,7 @@ namespace Libraries::Http {
 
 // cpp-httplib's Mbed TLS backend returns the entire presented chain. Mbed TLS
 // owns these certificates for the duration of the verifier callback.
-inline bool VerifyIosHttpsPeer(httplib::tls::session_t session, const std::string& host) {
+inline bool VerifyPlatformHttpsPeer(httplib::tls::session_t session, const std::string& host) {
     if (host.empty() || host.find('\0') != std::string::npos) {
         return false;
     }
@@ -57,21 +57,6 @@ inline bool VerifyIosHttpsPeer(httplib::tls::session_t session, const std::strin
         trust_ref, CFRelease);
     return trust && SecTrustSetNetworkFetchAllowed(trust.get(), false) == errSecSuccess &&
            SecTrustEvaluateWithError(trust.get(), nullptr);
-}
-
-inline void ConfigureIosHttpsVerification(httplib::Client& client, const std::string& host,
-                                          bool verify_server) {
-    if (verify_server) {
-        // Run Apple's trust and hostname checks after the handshake and before
-        // cpp-httplib can send any HTTP headers or body.
-        client.set_session_verifier([host](httplib::tls::session_t session) {
-            return VerifyIosHttpsPeer(session, host)
-                       ? httplib::SSLVerifierResponse::CertificateAccepted
-                       : httplib::SSLVerifierResponse::CertificateRejected;
-        });
-    }
-    // The backend has no iOS trust store of its own.
-    client.enable_server_certificate_verification(false);
 }
 
 } // namespace Libraries::Http

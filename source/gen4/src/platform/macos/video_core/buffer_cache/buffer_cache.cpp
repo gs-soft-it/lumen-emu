@@ -18,6 +18,7 @@
 #include "video_core/buffer_cache/buffer_pending_write_resolve.h"
 #include "video_core/buffer_cache/buffer_copy_resolve.h"
 #include "video_core/buffer_cache/memory_tracker.h"
+#include "video_core/buffer_cache/staging_buffer_policy.h"
 #include "video_core/buffer_cache/vertex_buffer_bind_path.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -46,10 +47,36 @@ bool CompareCpuOwnedMemory(Core::MemoryManager* memory, VAddr address, const u8*
 } // namespace
 
 static constexpr size_t DataShareBufferSize = 64_KB;
-static constexpr size_t StagingBufferSize = 512_MB;
 static constexpr size_t DownloadBufferSize = 32_MB;
 static constexpr size_t UboStreamBufferSize = 64_MB;
-static constexpr size_t DeviceBufferSize = 128_MB;
+
+StreamBuffer& BufferCache::GetUtilityBuffer(MemoryUsage usage) {
+    if (usage == MemoryUsage::Stream) return stream_buffer;
+    if (usage == MemoryUsage::Download) {
+        if (!download_buffer) {
+            download_buffer = std::make_unique<StreamBuffer>(instance, scheduler, usage,
+                                                             DownloadBufferSize);
+        }
+        return *download_buffer;
+    }
+    ASSERT_MSG(usage == MemoryUsage::Upload, "Device scratch needs an explicit transfer size");
+    return staging_buffer;
+}
+
+Buffer& BufferCache::GetImageCopyBuffer(u64 required_bytes) {
+    ASSERT_MSG(required_bytes != 0, "Image copy scratch cannot be empty");
+    if (!device_buffer || device_buffer->SizeBytes() < required_bytes) {
+        auto replacement = std::make_unique<Buffer>(
+            instance, scheduler, MemoryUsage::DeviceLocal, 0,
+            vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst,
+            required_bytes);
+        if (device_buffer) {
+            scheduler.DeferOperation([old = std::move(device_buffer)] {});
+        }
+        device_buffer = std::move(replacement);
+    }
+    return *device_buffer;
+}
 
 BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                          AmdGpu::Liverpool* liverpool_, TextureCache& texture_cache_,
@@ -59,10 +86,10 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
       fault_manager{instance, scheduler, *this, CACHING_PAGEBITS, CACHING_NUMPAGES},
       staging_buffer{instance, scheduler, MemoryUsage::Upload, StagingBufferSize},
       stream_buffer{instance, scheduler, MemoryUsage::Stream, UboStreamBufferSize},
-      download_buffer{instance, scheduler, MemoryUsage::Download, DownloadBufferSize},
-      device_buffer{instance, scheduler, MemoryUsage::DeviceLocal, DeviceBufferSize},
       gds_buffer{instance, scheduler, MemoryUsage::Stream, 0, AllFlags, DataShareBufferSize} {
     (void)ResourcePublicationTrace::Enabled();
+    LOG_INFO(Render_Vulkan, "[STAGING_BUFFER] capacity_bytes={} oversized_image_path=tracked_buffer",
+             StagingBufferSize);
     LOG_INFO(Render_Vulkan, "[BUFFER_PENDING_WRITE_RESOLVE] enabled={} default=1",
              BufferPendingWriteResolveEnabled() ? 1 : 0);
     LOG_INFO(Render_Vulkan, "[BUFFER_CONSUMER_BARRIER] enabled={} default=1",
@@ -94,16 +121,16 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     }
 
     const s64 device_local_memory = static_cast<s64>(instance.GetTotalMemoryBudget());
-    const s64 min_spacing_expected = device_local_memory - 1_GB;
-    const s64 min_spacing_critical = device_local_memory - 512_MB;
+    const s64 min_spacing_expected = device_local_memory - static_cast<s64>(1_GB);
+    const s64 min_spacing_critical = device_local_memory - static_cast<s64>(512_MB);
     const s64 mem_threshold = std::min<s64>(device_local_memory, TARGET_GC_THRESHOLD);
     const s64 min_vacancy_expected = (6 * mem_threshold) / 10;
     const s64 min_vacancy_critical = (2 * mem_threshold) / 10;
     trigger_gc_memory = static_cast<u64>(
-        std::max<u64>(std::min(device_local_memory - min_vacancy_expected, min_spacing_expected),
+        std::max<s64>(std::min(device_local_memory - min_vacancy_expected, min_spacing_expected),
                       DEFAULT_TRIGGER_GC_MEMORY));
     critical_gc_memory = static_cast<u64>(
-        std::max<u64>(std::min(device_local_memory - min_vacancy_critical, min_spacing_critical),
+        std::max<s64>(std::min(device_local_memory - min_vacancy_critical, min_spacing_critical),
                       DEFAULT_CRITICAL_GC_MEMORY));
 }
 
@@ -112,7 +139,7 @@ BufferCache::~BufferCache() = default;
 Buffer* BufferCache::GetBdaPageTableBuffer() {
     if (!bda_pagetable_buffer) {
         auto& table = bda_pagetable_buffer.emplace(instance, scheduler, MemoryUsage::DeviceLocal,
-                                                   0, AllFlags, BDA_PAGETABLE_SIZE);
+            0, AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, BDA_PAGETABLE_SIZE);
         Vulkan::SetObjectName(instance.GetDevice(), table.Handle(), "BDA Page Table Buffer");
         // Unmapped pages are represented by zero, including before any buffer was registered.
         table.Fill(0, BDA_PAGETABLE_SIZE, 0);
@@ -125,12 +152,46 @@ Buffer* BufferCache::GetBdaPageTableBuffer() {
     return &*bda_pagetable_buffer;
 }
 
-void BufferCache::InvalidateMemory(VAddr device_addr, u64 size) {
-    if (!IsRegionRegistered(device_addr, size)) {
-        return;
+Buffer* BufferCache::GetBdaPageTableRootBuffer() {
+    auto* table = GetBdaPageTableBuffer();
+    if (!bda_pagetable_root_buffer) {
+        auto& root = bda_pagetable_root_buffer.emplace(instance, scheduler, MemoryUsage::DeviceLocal,
+            0, AllFlags, sizeof(vk::DeviceAddress));
+        Vulkan::SetObjectName(instance.GetDevice(), root.Handle(), "BDA Page Table Root");
+        const auto address = table->BufferDeviceAddress();
+        // The ordinary transfer upload publishes the pointer to all shader
+        // stages after the table's zeroing and active mapping publications.
+        WriteDataBuffer(root, 0, &address, sizeof(address));
     }
-    memory_tracker->InvalidateRegion(
-        device_addr, size, [this, device_addr, size] { ReadMemory(device_addr, size, true); });
+    return &*bda_pagetable_root_buffer;
+}
+
+bool BufferCache::InvalidateMemory(VAddr device_addr, u64 size) {
+    if (!size || !IsRegionRegistered(device_addr, size)) return true;
+    return memory_tracker->InvalidateRegion(device_addr, size, [this](VAddr address, u64 bytes) {
+        bool success{};
+        liverpool->SendCommand<true>([&] {
+            auto& buffer = slot_buffers[FindBuffer(address, bytes)];
+            success = DownloadBufferMemoryDirect(buffer, address, bytes, true);
+        });
+        return success;
+    });
+}
+
+bool BufferCache::NotifyCpuWrite(VAddr device_addr, u64 size) {
+    if (!size || !IsRegionRegistered(device_addr, size)) return true;
+    return memory_tracker->InvalidateRegion(device_addr, size, [this](VAddr address, u64 bytes) {
+        bool success{};
+        liverpool->SendCommand<true>([&] {
+            auto& buffer = slot_buffers[FindBuffer(address, bytes)];
+            // Image publication has already replaced these exact backing bytes.
+            // Download the rest of each tracked page without restoring stale data
+            // over the CPU write. Vulkan transfer ranges stay naturally aligned.
+            success = DownloadBufferMemoryDirect(buffer, address, bytes, true, nullptr,
+                                                   address, bytes);
+        });
+        return success;
+    });
 }
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write) {
@@ -194,7 +255,8 @@ void BufferCache::PreserveGuestWrite(VAddr address, u32 size) {
 
 bool BufferCache::WriteReadbackCopies(const Buffer& buffer,
                                      std::span<const vk::BufferCopy> copies, const u8* source,
-                                     bool source_is_buffer) {
+                                     bool source_is_buffer, VAddr cpu_written_address,
+                                     u64 cpu_written_size) {
     struct SavedWrite { PreservedWrite range; std::array<u8, 8> bytes; };
     boost::container::small_vector<SavedWrite, 1> saved;
     {
@@ -206,19 +268,31 @@ bool BufferCache::WriteReadbackCopies(const Buffer& buffer,
                 if (range.address < end && range.address + range.size > begin) {
                     auto& item = saved.emplace_back();
                     item.range = range;
-                    CopyCpuOwnedMemory(memory, range.address, item.bytes.data(), range.size);
+                    memory->CopySparseMemoryFromBacking(range.address, item.bytes.data(), range.size);
                 }
             }
         }
     }
     bool success = true;
     for (const auto& copy : copies) {
-        success &= tracker.PublishBackingWrite(
-            buffer.CpuAddr() + copy.srcOffset,
-            source + (source_is_buffer ? copy.srcOffset : copy.dstOffset), copy.size);
+        const VAddr begin = buffer.CpuAddr() + copy.srcOffset;
+        const VAddr end = begin + copy.size;
+        const auto* data = source + (source_is_buffer ? copy.srcOffset : copy.dstOffset);
+        const VAddr keep_begin = std::max(begin, cpu_written_address);
+        const VAddr keep_end = std::min<VAddr>(end, cpu_written_address + cpu_written_size);
+        if (cpu_written_size && keep_begin < keep_end) {
+            if (keep_begin != begin)
+                success &= tracker.PublishBackingWrite(begin, data,
+                                                    keep_begin - begin);
+            if (keep_end != end)
+                success &= tracker.PublishBackingWrite(keep_end,
+                                                    data + keep_end - begin, end - keep_end);
+        } else {
+            success &= tracker.PublishBackingWrite(begin, data, copy.size);
+        }
     }
     for (const auto& item : saved) {
-        tracker.PublishBackingWrite(item.range.address, item.bytes.data(),
+        success &= tracker.PublishBackingWrite(item.range.address, item.bytes.data(),
                                 item.range.size);
     }
     return success;
@@ -226,7 +300,8 @@ bool BufferCache::WriteReadbackCopies(const Buffer& buffer,
 
 bool BufferCache::DownloadBufferMemoryDirect(Buffer& buffer, VAddr device_addr, u64 size,
                                              bool is_write,
-                                             const std::function<void()>* before_read) {
+                                             const std::function<void()>* before_read,
+                                             VAddr cpu_written_address, u64 cpu_written_size) {
     scheduler.BeginReadback();
     SCOPE_EXIT { scheduler.EndReadback(); };
     u8* mapped = before_read ? buffer.MapReadback() : nullptr;
@@ -242,7 +317,8 @@ bool BufferCache::DownloadBufferMemoryDirect(Buffer& buffer, VAddr device_addr, 
         if (mapped) {
             (*before_read)();
             buffer.InvalidateReadback();
-            success &= WriteReadbackCopies(buffer, batch, mapped, true);
+            success &= WriteReadbackCopies(buffer, batch, mapped, true,
+                                             cpu_written_address, cpu_written_size);
             return;
         }
         auto temporary = std::move(readback_buffer);
@@ -273,7 +349,8 @@ bool BufferCache::DownloadBufferMemoryDirect(Buffer& buffer, VAddr device_addr, 
                                                   .pBufferMemoryBarriers = &after});
         scheduler.Wait(scheduler.CurrentTick());
         temporary->InvalidateReadback();
-        success &= WriteReadbackCopies(buffer, batch, temporary->mapped_data.data(), false);
+        success &= WriteReadbackCopies(buffer, batch, temporary->mapped_data.data(), false,
+                                         cpu_written_address, cpu_written_size);
         readback_buffer = std::move(temporary);
     };
     std::vector<vk::BufferCopy> batch;
@@ -339,18 +416,19 @@ void BufferCache::DownloadBufferMemory(Buffer& buffer, VAddr device_addr, u64 si
     if (total_size_bytes == 0) {
         return;
     }
+    auto& download_ring = GetUtilityBuffer(MemoryUsage::Download);
     std::unique_ptr<Buffer> large_download;
     u8* download;
     u64 offset;
-    if (total_size_bytes > download_buffer.SizeBytes()) {
+    if (total_size_bytes > download_ring.SizeBytes()) {
         large_download = std::make_unique<Buffer>(instance, scheduler, MemoryUsage::Download,
             0, vk::BufferUsageFlagBits::eTransferDst, total_size_bytes);
         download = large_download->mapped_data.data();
         offset = 0;
     } else {
-        std::tie(download, offset) = download_buffer.Map(total_size_bytes);
+        std::tie(download, offset) = download_ring.Map(total_size_bytes);
     }
-    auto& destination = large_download ? *large_download : static_cast<Buffer&>(download_buffer);
+    auto& destination = large_download ? *large_download : static_cast<Buffer&>(download_ring);
     for (auto& copy : copies) {
         // Modify copies to have the staging offset in mind
         copy.dstOffset += offset;
@@ -642,6 +720,7 @@ void BufferCache::BindIndexBuffer(u32 index_offset) {
 void BufferCache::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
     ASSERT_MSG(address % 4 == 0, "GDS offset must be dword aligned");
     if (!is_gds) {
+        texture_cache.PrepareStencilBuffer(address, num_bytes, TextureCache::StencilBufferAccess::Overwrite);
         texture_cache.ClearMeta(address);
         if (!IsRegionGpuModified(address, num_bytes)) {
             u32* buffer = std::bit_cast<u32*>(address);
@@ -668,6 +747,12 @@ void BufferCache::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gd
 }
 
 void BufferCache::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+    if (!src_gds) {
+        texture_cache.PrepareStencilBuffer(src, num_bytes, TextureCache::StencilBufferAccess::Read);
+    }
+    if (!dst_gds) {
+        texture_cache.PrepareStencilBuffer(dst, num_bytes, TextureCache::StencilBufferAccess::Overwrite);
+    }
     if (!dst_gds && !IsRegionGpuModified(dst, num_bytes)) {
         if (!src_gds && !IsRegionGpuModified(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {
@@ -873,8 +958,9 @@ std::pair<Buffer*, u32> BufferCache::ObtainBufferForImage(VAddr gpu_addr, u32 si
             return {&buffer, buffer.Offset(gpu_addr)};
         }
     }
-    // If some buffer within was GPU modified create a full buffer to avoid losing GPU data.
-    if (IsRegionGpuModified(gpu_addr, size)) {
+    // Preserve GPU-owned bytes and route images larger than the upload ring
+    // through the tracked buffer path, whose upload supports temporary buffers.
+    if (size > staging_buffer.SizeBytes() || IsRegionGpuModified(gpu_addr, size)) {
         return ObtainBuffer(gpu_addr, size, false, false);
     }
 
@@ -1129,6 +1215,8 @@ void BufferCache::ChangeRegister(BufferId buffer_id) {
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, VAddr device_addr, u32 size, bool is_written,
                                     bool is_texel_buffer) {
+    // Reused clean buffers are active too; uploads alone do not describe LRU use.
+    TouchBuffer(buffer);
     if (BufferPendingWriteResolveEnabled()) {
         const u32 changed_regions = memory_tracker->ResolvePendingCpuWrites(device_addr, size);
         if (changed_regions != 0 && ResourcePublicationTrace::Enabled()) {
@@ -1164,21 +1252,76 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, VAddr device_addr, u32 size,
     boost::container::small_vector<vk::BufferCopy, 4> copies;
     size_t total_size_bytes = 0;
     VAddr buffer_start = buffer.CpuAddr();
-    vk::Buffer src_buffer = VK_NULL_HANDLE;
     memory_tracker->ForEachUploadRange(
         device_addr, size, is_written,
         [&](u64 device_addr_out, u64 range_size) {
             copies.emplace_back(total_size_bytes, device_addr_out - buffer_start, range_size);
             total_size_bytes += range_size;
         },
-        [&] { src_buffer = UploadCopies(buffer, copies, total_size_bytes); },
+        [&] { UploadCopies(buffer, copies); },
         is_written ? nullptr : &generations);
     if (!is_written) {
         buffer.upload_cache.Store(device_addr, size, std::move(generations));
     }
 
-    if (src_buffer) {
-        scheduler.EndRendering();
+    if (is_texel_buffer && !is_written) {
+        return SynchronizeBufferFromImage(buffer, device_addr, size);
+    }
+    return false;
+}
+
+void BufferCache::UploadCopies(Buffer& buffer, std::span<const vk::BufferCopy> copies) {
+    UploadBufferData(buffer, copies, [&](u8* destination, const vk::BufferCopy& copy) {
+        CopyCpuOwnedMemory(memory, buffer.CpuAddr() + copy.dstOffset, destination, copy.size);
+    });
+}
+
+void BufferCache::UploadBufferData(
+    Buffer& buffer, std::span<const vk::BufferCopy> copies,
+    const std::function<void(u8*, const vk::BufferCopy&)>& read_source) {
+    if (std::none_of(copies.begin(), copies.end(),
+                     [](const auto& copy) { return copy.size != 0; })) {
+        return;
+    }
+    // Ring wrap can submit and wait while a tracker region lock is held. Keep
+    // deferred callbacks (including buffer deletion) out of this whole upload.
+    scheduler.BeginReadback();
+    SCOPE_EXIT { scheduler.EndReadback(); };
+    scheduler.EndRendering();
+    const u64 capacity = staging_buffer.SizeBytes();
+    ASSERT(capacity != 0);
+    size_t copy_index{};
+    u64 copy_offset{};
+    boost::container::small_vector<vk::BufferCopy, 16> batch;
+    while (copy_index < copies.size()) {
+        batch.clear();
+        u64 batch_bytes{};
+        while (copy_index < copies.size() && batch_bytes < capacity) {
+            const auto& copy = copies[copy_index];
+            if (copy_offset == copy.size) {
+                ++copy_index;
+                copy_offset = 0;
+                continue;
+            }
+            const u64 bytes = std::min(copy.size - copy_offset, capacity - batch_bytes);
+            batch.emplace_back(copy.srcOffset + copy_offset, copy.dstOffset + copy_offset, bytes);
+            batch_bytes += bytes;
+            copy_offset += bytes;
+        }
+        if (batch.empty()) {
+            continue;
+        }
+        const auto [staging, offset] = staging_buffer.Map(batch_bytes, 4);
+        ASSERT_MSG(staging != nullptr, "Upload batch exceeds staging ring capacity");
+        u64 packed_offset{};
+        for (auto& copy : batch) {
+            read_source(staging + packed_offset, copy);
+            copy.srcOffset = offset + packed_offset;
+            packed_offset += copy.size;
+        }
+        // Commit flushes noncoherent memory and associates these bytes with the
+        // current tick. Record their GPU use before another Map can wrap/wait.
+        staging_buffer.Commit();
         const auto cmdbuf = scheduler.CommandBuffer();
         const vk::BufferMemoryBarrier2 pre_barrier = {
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
@@ -1205,50 +1348,12 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, VAddr device_addr, u32 size,
             .bufferMemoryBarrierCount = 1,
             .pBufferMemoryBarriers = &pre_barrier,
         });
-        cmdbuf.copyBuffer(src_buffer, buffer.buffer, copies);
+        cmdbuf.copyBuffer(staging_buffer.Handle(), buffer.Handle(), batch);
         cmdbuf.pipelineBarrier2(vk::DependencyInfo{
             .dependencyFlags = vk::DependencyFlagBits::eByRegion,
             .bufferMemoryBarrierCount = 1,
             .pBufferMemoryBarriers = &post_barrier,
         });
-        TouchBuffer(buffer);
-    }
-    if (is_texel_buffer && !is_written) {
-        return SynchronizeBufferFromImage(buffer, device_addr, size);
-    }
-    return false;
-}
-
-vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
-                                     size_t total_size_bytes) {
-    if (copies.empty()) {
-        return VK_NULL_HANDLE;
-    }
-    const auto [staging, offset] = staging_buffer.Map(total_size_bytes);
-    if (staging) {
-        for (auto& copy : copies) {
-            u8* const src_pointer = staging + copy.srcOffset;
-            const VAddr device_addr = buffer.CpuAddr() + copy.dstOffset;
-            CopyCpuOwnedMemory(memory, device_addr, src_pointer, copy.size);
-            // Apply the staging offset
-            copy.srcOffset += offset;
-        }
-        staging_buffer.Commit();
-        return staging_buffer.Handle();
-    } else {
-        // For large one time transfers use a temporary host buffer.
-        auto temp_buffer =
-            std::make_unique<Buffer>(instance, scheduler, MemoryUsage::Upload, 0,
-                                     vk::BufferUsageFlagBits::eTransferSrc, total_size_bytes);
-        const vk::Buffer src_buffer = temp_buffer->Handle();
-        u8* const staging = temp_buffer->mapped_data.data();
-        for (const auto& copy : copies) {
-            u8* const src_pointer = staging + copy.srcOffset;
-            const VAddr device_addr = buffer.CpuAddr() + copy.dstOffset;
-            CopyCpuOwnedMemory(memory, device_addr, src_pointer, copy.size);
-        }
-        scheduler.DeferOperation([buffer = std::move(temp_buffer)]() mutable { buffer.reset(); });
-        return src_buffer;
     }
 }
 
@@ -1269,7 +1374,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, VAddr device_addr, 
         const u32 width = std::max(image.info.size.width >> mip, 1u);
         const u32 height = std::max(image.info.size.height >> mip, 1u);
         const u32 depth = std::max(image.info.size.depth >> mip, 1u);
-        if (buf_offset + mip_info.offset + mip_info.size > buffer.SizeBytes()) {
+        if (u64{buf_offset} + mip_info.offset + mip_info.size > buffer.SizeBytes()) {
             break;
         }
         buffer_copies.push_back(vk::BufferImageCopy{
@@ -1291,7 +1396,8 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, VAddr device_addr, 
         return false;
     }
     auto& tile_manager = texture_cache.GetTileManager();
-    tile_manager.TileImage(image, buffer_copies, buffer.Handle(), buf_offset, copy_size);
+    tile_manager.TileImage(image, buffer_copies, buffer.Handle(), buf_offset, copy_size,
+                           buffer.SizeBytes(), false, nullptr, buffer.buffer.bda_addr);
     return true;
 }
 
@@ -1307,59 +1413,16 @@ void BufferCache::SynchronizeBuffersInRange(VAddr device_addr, u64 size) {
 }
 
 void BufferCache::WriteDataBuffer(Buffer& buffer, VAddr address, const void* value, u32 num_bytes) {
-    vk::BufferCopy copy = {
+    const vk::BufferCopy copy{
         .srcOffset = 0,
         .dstOffset = buffer.Offset(address),
         .size = num_bytes,
     };
-    vk::Buffer src_buffer = staging_buffer.Handle();
-    if (num_bytes < StagingBufferSize) {
-        const auto [staging, offset] = staging_buffer.Map(num_bytes);
-        std::memcpy(staging, value, num_bytes);
-        copy.srcOffset = offset;
-        staging_buffer.Commit();
-    } else {
-        // For large one time transfers use a temporary host buffer.
-        // RenderDoc can lag quite a bit if the stream buffer is too large.
-        Buffer temp_buffer{
-            instance, scheduler, MemoryUsage::Upload, 0, vk::BufferUsageFlagBits::eTransferSrc,
-            num_bytes};
-        src_buffer = temp_buffer.Handle();
-        u8* const staging = temp_buffer.mapped_data.data();
-        std::memcpy(staging, value, num_bytes);
-        scheduler.DeferOperation([buffer = std::move(temp_buffer)]() mutable {});
-    }
-    scheduler.EndRendering();
-    const auto cmdbuf = scheduler.CommandBuffer();
-    const vk::BufferMemoryBarrier2 pre_barrier = {
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eMemoryRead,
-        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
-        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
-        .buffer = buffer.Handle(),
-        .offset = buffer.Offset(address),
-        .size = num_bytes,
-    };
-    const vk::BufferMemoryBarrier2 post_barrier = {
-        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
-        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-        .buffer = buffer.Handle(),
-        .offset = buffer.Offset(address),
-        .size = num_bytes,
-    };
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .dependencyFlags = vk::DependencyFlagBits::eByRegion,
-        .bufferMemoryBarrierCount = 1,
-        .pBufferMemoryBarriers = &pre_barrier,
-    });
-    cmdbuf.copyBuffer(src_buffer, buffer.Handle(), copy);
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .dependencyFlags = vk::DependencyFlagBits::eByRegion,
-        .bufferMemoryBarrierCount = 1,
-        .pBufferMemoryBarriers = &post_barrier,
-    });
+    const auto* source = static_cast<const u8*>(value);
+    UploadBufferData(buffer, std::span<const vk::BufferCopy>{&copy, 1},
+                     [&](u8* destination, const vk::BufferCopy& part) {
+                         std::memcpy(destination, source + part.srcOffset, part.size);
+                     });
 }
 
 void BufferCache::RunGarbageCollector() {
@@ -1373,18 +1436,26 @@ void BufferCache::RunGarbageCollector() {
         return;
     }
     const bool aggressive = total_used_memory >= critical_gc_memory;
-    const u64 ticks_to_destroy = std::min<u64>(aggressive ? 80 : 160, gc_tick);
+    const u64 ticks_to_destroy = aggressive ? 80 : 160;
+    if (gc_tick < ticks_to_destroy) {
+        return;
+    }
     int max_deletions = aggressive ? 64 : 32;
     const auto clean_up = [&](BufferId buffer_id) {
         if (max_deletions == 0) {
-            return;
+            return true;
         }
         --max_deletions;
         Buffer& buffer = slot_buffers[buffer_id];
-        // InvalidateMemory(buffer.CpuAddr(), buffer.SizeBytes());
-        DownloadBufferMemory(buffer, buffer.CpuAddr(), buffer.SizeBytes(), true);
-        DeleteBuffer(buffer_id);
+        // Retire GPU writes before dropping the cache mapping. The direct
+        // path batches large downloads and leaves ownership intact on a
+        // failed guest writeback, so that buffer must remain resident.
+        if (DownloadBufferMemoryDirect(buffer, buffer.CpuAddr(), buffer.SizeBytes(), true)) {
+            DeleteBuffer(buffer_id);
+        }
+        return false;
     };
+    lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
 }
 
 void BufferCache::TouchBuffer(const Buffer& buffer) {

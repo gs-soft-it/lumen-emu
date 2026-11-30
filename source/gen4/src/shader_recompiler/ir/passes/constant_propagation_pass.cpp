@@ -93,13 +93,59 @@ void FoldBitCast(IR::Inst& inst, IR::Opcode reverse) {
     }
 }
 
-std::optional<IR::Value> FoldCompositeExtractImpl(IR::Value inst_value, IR::Opcode insert,
-                                                  IR::Opcode construct, u32 first_index) {
+struct CompositeShape {
+    IR::Opcode construct;
+    IR::Opcode insert;
+    IR::Opcode shuffle;
+    IR::Type element;
+    u32 size;
+};
+
+std::optional<CompositeShape> GetCompositeShape(IR::Type type) {
+#define COMPOSITE_SHAPE(scalar, count)                                                            \
+    case IR::Type::scalar##x##count:                                                               \
+        return CompositeShape{IR::Opcode::CompositeConstruct##scalar##x##count,                    \
+                              IR::Opcode::CompositeInsert##scalar##x##count,                       \
+                              IR::Opcode::CompositeShuffle##scalar##x##count, IR::Type::scalar, count}
+    switch (type) {
+        COMPOSITE_SHAPE(U32, 2);
+        COMPOSITE_SHAPE(U32, 3);
+        COMPOSITE_SHAPE(U32, 4);
+        COMPOSITE_SHAPE(F32, 2);
+        COMPOSITE_SHAPE(F32, 3);
+        COMPOSITE_SHAPE(F32, 4);
+    default:
+        return std::nullopt;
+    }
+#undef COMPOSITE_SHAPE
+}
+
+std::optional<IR::Value> FoldCompositeExtractImpl(IR::Value inst_value, u32 first_index) {
+    if (inst_value.IsImmediate()) {
+        return std::nullopt;
+    }
+    const auto shape = GetCompositeShape(inst_value.Type());
+    if (!shape || first_index >= shape->size) {
+        return std::nullopt;
+    }
     IR::Inst* const inst{inst_value.InstRecursive()};
-    if (inst->GetOpcode() == construct) {
+    if (inst->GetOpcode() == shape->construct) {
         return inst->Arg(first_index);
     }
-    if (inst->GetOpcode() != insert) {
+    if (inst->GetOpcode() == shape->shuffle) {
+        const auto selector = inst->Arg(first_index + 2);
+        const auto left = GetCompositeShape(inst->Arg(0).Type());
+        const auto right = GetCompositeShape(inst->Arg(1).Type());
+        if (!selector.IsImmediate() || !left || !right || left->element != shape->element ||
+            right->element != shape->element || selector.U32() >= left->size + right->size) {
+            return std::nullopt;
+        }
+        // The split follows the input vector width, not the shuffle result width.
+        const u32 index = selector.U32();
+        return index < left->size ? FoldCompositeExtractImpl(inst->Arg(0), index)
+                                  : FoldCompositeExtractImpl(inst->Arg(1), index - left->size);
+    }
+    if (inst->GetOpcode() != shape->insert) {
         return std::nullopt;
     }
     IR::Value value_index{inst->Arg(2)};
@@ -112,12 +158,12 @@ std::optional<IR::Value> FoldCompositeExtractImpl(IR::Value inst_value, IR::Opco
         if (value_composite.IsImmediate()) {
             return std::nullopt;
         }
-        return FoldCompositeExtractImpl(value_composite, insert, construct, first_index);
+        return FoldCompositeExtractImpl(value_composite, first_index);
     }
     return inst->Arg(1);
 }
 
-void FoldCompositeExtract(IR::Inst& inst, IR::Opcode construct, IR::Opcode insert) {
+void FoldCompositeExtract(IR::Inst& inst) {
     const IR::Value value_1{inst.Arg(0)};
     const IR::Value value_2{inst.Arg(1)};
     if (value_1.IsImmediate()) {
@@ -127,7 +173,7 @@ void FoldCompositeExtract(IR::Inst& inst, IR::Opcode construct, IR::Opcode inser
         return;
     }
     const u32 first_index{value_2.U32()};
-    const std::optional result{FoldCompositeExtractImpl(value_1, insert, construct, first_index)};
+    const std::optional result{FoldCompositeExtractImpl(value_1, first_index)};
     if (!result) {
         return;
     }
@@ -568,23 +614,12 @@ void ConstantPropagation(IR::Block& block, IR::Inst& inst) {
         });
         return;
     case IR::Opcode::CompositeExtractU32x2:
-        return FoldCompositeExtract(inst, IR::Opcode::CompositeConstructU32x2,
-                                    IR::Opcode::CompositeInsertU32x2);
     case IR::Opcode::CompositeExtractU32x3:
-        return FoldCompositeExtract(inst, IR::Opcode::CompositeConstructU32x3,
-                                    IR::Opcode::CompositeInsertU32x3);
     case IR::Opcode::CompositeExtractU32x4:
-        return FoldCompositeExtract(inst, IR::Opcode::CompositeConstructU32x4,
-                                    IR::Opcode::CompositeInsertU32x4);
     case IR::Opcode::CompositeExtractF32x2:
-        return FoldCompositeExtract(inst, IR::Opcode::CompositeConstructF32x2,
-                                    IR::Opcode::CompositeInsertF32x2);
     case IR::Opcode::CompositeExtractF32x3:
-        return FoldCompositeExtract(inst, IR::Opcode::CompositeConstructF32x3,
-                                    IR::Opcode::CompositeInsertF32x3);
     case IR::Opcode::CompositeExtractF32x4:
-        return FoldCompositeExtract(inst, IR::Opcode::CompositeConstructF32x4,
-                                    IR::Opcode::CompositeInsertF32x4);
+        return FoldCompositeExtract(inst);
     case IR::Opcode::ConvertF32F16:
         return FoldConvert(inst, IR::Opcode::ConvertF16F32);
     case IR::Opcode::ConvertF16F32:

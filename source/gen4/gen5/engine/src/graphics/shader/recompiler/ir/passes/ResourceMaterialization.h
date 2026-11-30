@@ -24,6 +24,7 @@ struct ResourceSpecialization {
 		Prospero::TextureNumericClass numeric_class = Prospero::TextureNumericClass::Unsupported;
 		Decoder::ImageDimension       dimension     = Decoder::ImageDimension::Unknown;
 		uint32_t                      mip_count     = 1;
+		uint32_t                      min_lod_group = UINT32_MAX;
 		Prospero::BufferFormat        conversion_format          = Prospero::BufferFormat::kInvalid;
 		uint32_t                      shader_swizzle             = ShaderImageIdentitySwizzle;
 		uint32_t                      indirect_root              = ImageResource::NoIndirectImage;

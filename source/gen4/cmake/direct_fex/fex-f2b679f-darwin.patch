@@ -433,6 +433,33 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Inte
    else {
      // If on Windows and TPIDRRO isn't supported (like in wine), then this is a programming error.
      ERROR_AND_DIE_FMT("Unsupported");
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -5038,4 +5038,5 @@
+   // This instruction is not an execution fence, so subsequent instructions can execute after this
+   //  - Explicitly use an LFENCE after RDTSCP if you want to block this behaviour
++#if !defined(__APPLE__)
+   if (CTX->HostFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux && !CTX->HostFeatures.SupportsCPUIndexInTPIDRRO) {
+     // RDTSCP is unsupported on Win32 platforms if TPIDRRO isn't supported.
+@@ -5043,4 +5044,5 @@
+     return;
+   }
++#endif
+   auto Counter = CycleCounter(true);
+ 
+@@ -5052,4 +5054,5 @@
+ 
+ void OpDispatchBuilder::RDPIDOp(OpcodeArgs) {
++#if !defined(__APPLE__)
+   if (CTX->HostFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux && !CTX->HostFeatures.SupportsCPUIndexInTPIDRRO) {
+     // RDTSCP is unsupported on Win32 platforms if TPIDRRO isn't supported.
+@@ -5057,4 +5060,5 @@
+     return;
+   }
++#endif
+   StoreResultGPR(Op, _ProcessorID());
+ }
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
 --- a/FEXCore/Source/Interface/Core/LookupCache.cpp
 +++ b/FEXCore/Source/Interface/Core/LookupCache.cpp

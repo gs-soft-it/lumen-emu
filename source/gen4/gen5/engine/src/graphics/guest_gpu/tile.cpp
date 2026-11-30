@@ -17,6 +17,10 @@ static uint32_t ShiftCeil(uint32_t value, uint32_t shift) {
 	return static_cast<uint32_t>((static_cast<uint64_t>(value) + (1ull << shift) - 1ull) >> shift);
 }
 
+static uint32_t AlignToBlock(uint32_t value, uint32_t block) {
+	return (value + block - 1u) & ~(block - 1u);
+}
+
 static uint32_t CalcLinearBlockWidth(uint32_t bytes_per_element) {
 	return 256u / bytes_per_element;
 }
@@ -259,18 +263,6 @@ static bool GetMipTailLayout(const TileBlockLayout& block, MipTailLayout& out) {
 	return false;
 }
 
-bool TileGetTextureElementLayout(Prospero::BufferFormat format, TileTextureElementLayout& out) {
-	if (const auto bytes = Prospero::NumBytesPerElement(format); std::has_single_bit(bytes)) {
-		out = {bytes, 1, 1};
-		return true;
-	}
-	if (const auto bytes = Prospero::BlockCompressedBytesPerBlock(format); bytes != 0) {
-		out = {bytes, 4, 4};
-		return true;
-	}
-	return false;
-}
-
 bool TileGetTextureBlockLayout(Prospero::BufferFormat format, Prospero::TileMode tile, bool volume,
                                TileTextureBlockLayout& out) {
 	TileBlockFamily family = TileBlockFamily::Count;
@@ -330,8 +322,8 @@ bool TileGetTiledTextureLayout(const TileSurfaceDescription& description, TileSu
 		return false;
 	}
 	const auto& block   = texture.block;
-	const auto  width0  = (description.width + texture.texel_width - 1u) / texture.texel_width;
-	const auto  height0 = (description.height + texture.texel_height - 1u) / texture.texel_height;
+	const auto  width0  = ShiftCeil(description.width, std::countr_zero(texture.texel_width));
+	const auto  height0 = ShiftCeil(description.height, std::countr_zero(texture.texel_height));
 
 	TileSurfaceLayout result {};
 	result.description      = description;
@@ -354,43 +346,33 @@ bool TileGetTiledTextureLayout(const TileSurfaceDescription& description, TileSu
 		}
 	}
 
-	for (uint32_t level = 0; level < result.first_tail_level; ++level) {
+	// A shared tail occupies the first block. Build the remaining mip offsets
+	// from the smallest level up, so each active record is written once.
+	uint64_t offset = result.first_tail_level < description.levels ? block.block_size : 0;
+	const auto texel_x_shift = std::countr_zero(texture.texel_width);
+	const auto texel_y_shift = std::countr_zero(texture.texel_height);
+	for (uint32_t level = description.levels; level-- > 0;) {
 		auto& mip = result.mips[level];
-		mip.width = std::max(
-		    ((description.width >> level) + texture.texel_width - 1u) / texture.texel_width, 1u);
-		mip.height = std::max(
-		    ((description.height >> level) + texture.texel_height - 1u) / texture.texel_height, 1u);
-		mip.padded_width  = Common::AlignUp(std::max(ShiftCeil(width0, level), 1u), block.block_width);
-		mip.padded_height = Common::AlignUp(std::max(ShiftCeil(height0, level), 1u), block.block_height);
+		mip.width = std::max(ShiftCeil(description.width >> level, texel_x_shift), 1u);
+		mip.height = std::max(ShiftCeil(description.height >> level, texel_y_shift), 1u);
+		if (level >= result.first_tail_level) {
+			mip.padded_width  = block.block_width;
+			mip.padded_height = block.block_height;
+			mip.size          = block.block_size;
+			mip.tail_x        = tail.locations[level - result.first_tail_level].x;
+			mip.tail_y        = tail.locations[level - result.first_tail_level].y;
+			continue;
+		}
+		mip.offset        = offset;
+		mip.padded_width  = AlignToBlock(ShiftCeil(width0, level), block.block_width);
+		mip.padded_height = AlignToBlock(ShiftCeil(height0, level), block.block_height);
 		mip.size = static_cast<uint64_t>(block.block_depth) * mip.padded_width * mip.padded_height *
 		           block.bytes_per_element;
-		result.block_slice_size += mip.size;
+		if (mip.size > UINT64_MAX - offset) return false;
+		offset += mip.size;
 	}
-
-	if (result.first_tail_level < description.levels) {
-		result.block_slice_size += block.block_size;
-	}
-	for (uint32_t level = result.first_tail_level; level < description.levels; ++level) {
-		auto& mip = result.mips[level];
-		mip.width = std::max(
-		    ((description.width >> level) + texture.texel_width - 1u) / texture.texel_width, 1u);
-		mip.height = std::max(
-		    ((description.height >> level) + texture.texel_height - 1u) / texture.texel_height, 1u);
-		mip.padded_width  = block.block_width;
-		mip.padded_height = block.block_height;
-		mip.size          = block.block_size;
-		mip.tail_x        = tail.locations[level - result.first_tail_level].x;
-		mip.tail_y        = tail.locations[level - result.first_tail_level].y;
-	}
-
-	uint64_t offset = result.first_tail_level < description.levels ? block.block_size : 0;
-	for (int32_t level = static_cast<int32_t>(result.first_tail_level) - 1; level >= 0; --level) {
-		result.mips[level].offset = offset;
-		offset += result.mips[level].size;
-	}
-	if (offset != result.block_slice_size || result.block_slice_size > UINT64_MAX / block_slices) {
-		return false;
-	}
+	if (offset > UINT64_MAX / block_slices) return false;
+	result.block_slice_size = offset;
 	result.total_size = result.block_slice_size * block_slices;
 	out               = result;
 	return true;

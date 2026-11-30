@@ -181,5 +181,17 @@
         "subject": "shader: retain resource guards for 64-bit scalar comparisons"
       }
     ]
+  },
+  "selective_updates_20261122": {
+    "reviewed_revision": "613317216495ad7c98ea0e3743cded89d4596062",
+    "previous_review": "dfec14aa8c59f8ea2bc4d87eba9854fc370161c6",
+    "date": "2026-11-22",
+    "manifest": "engine/UPSTREAM.json#selective_updates",
+    "compatibility_mesh_source": {
+      "lumen_revision": "407ad2505f720a3a778c4fc0266351924aa8f5b2",
+      "later_fix": "d40401760f89117018e106558583916bf6ee5372",
+      "reason": "The facade uses its original mesh emitter and the local 9-bit NGG field fix. The DIRECT mesh emitter depends on native Metal barycentric fallback absent in the facade."
+    },
+    "scope": "Performance adaptations shared with, or explicitly ported to, the compatibility source composition. Individual entries identify direct-only and partial scope."
   }
 }

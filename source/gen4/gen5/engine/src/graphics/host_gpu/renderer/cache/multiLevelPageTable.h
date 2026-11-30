@@ -107,7 +107,7 @@ private:
 // Inline owner storage for page-table entries. Texture pages normally have only a
 // handful of owners, so avoid a heap allocation on the first 16 registrations.
 //
-// Owners are packed into live uint64_t objects instead of being constructed in
+// Owners are packed into live byte arrays instead of being constructed in
 // raw storage. This keeps sparse bucket construction cheap without relying on
 // subtle implicit-lifetime or pointer-provenance rules.
 template <typename OwnerT, size_t InlineCapacity = 16>
@@ -138,7 +138,7 @@ public:
 	static_assert(std::is_default_constructible_v<OwnerT>);
 	static_assert(std::is_trivially_copyable_v<OwnerT>);
 	static_assert(std::has_unique_object_representations_v<OwnerT>);
-	static_assert(sizeof(OwnerT) <= sizeof(uint64_t));
+	using Packed = std::array<std::byte, sizeof(OwnerT)>;
 
 	InlinePageOwnerList() noexcept {}
 	InlinePageOwnerList(const InlinePageOwnerList&)            = delete;
@@ -172,7 +172,7 @@ public:
 	[[nodiscard]] OwnerT operator[](size_type index) const noexcept { return At(index); }
 
 	void push_back(const OwnerT& owner) {
-		const uint64_t packed = Pack(owner);
+		const auto packed = Pack(owner);
 		if (m_overflow != nullptr) {
 			m_overflow->push_back(packed);
 			return;
@@ -182,7 +182,7 @@ public:
 			++m_inline_size;
 			return;
 		}
-		auto overflow = std::make_unique<std::vector<uint64_t>>();
+		auto overflow = std::make_unique<std::vector<Packed>>();
 		overflow->reserve(InlineCapacity * 2);
 		overflow->assign(m_inline.begin(), m_inline.end());
 		overflow->push_back(packed);
@@ -190,7 +190,7 @@ public:
 	}
 
 	[[nodiscard]] bool Contains(const OwnerT& owner) const noexcept {
-		const uint64_t packed = Pack(owner);
+		const auto packed = Pack(owner);
 		if (m_overflow != nullptr) {
 			return std::find(m_overflow->begin(), m_overflow->end(), packed) != m_overflow->end();
 		}
@@ -199,7 +199,7 @@ public:
 	}
 
 	[[nodiscard]] bool Erase(const OwnerT& owner) noexcept {
-		const uint64_t packed = Pack(owner);
+		const auto packed = Pack(owner);
 		if (m_overflow != nullptr) {
 			const auto found = std::find(m_overflow->begin(), m_overflow->end(), packed);
 			if (found == m_overflow->end()) {
@@ -226,7 +226,7 @@ public:
 	template <typename Func>
 	void ForEach(Func&& func) const {
 		if (m_overflow != nullptr) {
-			for (const uint64_t owner: *m_overflow) {
+			for (const auto& owner: *m_overflow) {
 				func(Unpack(owner));
 			}
 			return;
@@ -240,20 +240,20 @@ private:
 	[[nodiscard]] OwnerT At(size_type index) const noexcept {
 		return Unpack(m_overflow == nullptr ? m_inline[index] : (*m_overflow)[index]);
 	}
-	[[nodiscard]] static uint64_t Pack(const OwnerT& owner) noexcept {
-		uint64_t packed = 0;
+	[[nodiscard]] static Packed Pack(const OwnerT& owner) noexcept {
+		Packed packed;
 		std::memcpy(&packed, &owner, sizeof(owner));
 		return packed;
 	}
-	[[nodiscard]] static OwnerT Unpack(uint64_t packed) noexcept {
+	[[nodiscard]] static OwnerT Unpack(const Packed& packed) noexcept {
 		OwnerT owner {};
 		std::memcpy(&owner, &packed, sizeof(owner));
 		return owner;
 	}
 
-	std::array<uint64_t, InlineCapacity>   m_inline;
-	std::unique_ptr<std::vector<uint64_t>> m_overflow;
-	size_type                              m_inline_size = 0;
+	std::array<Packed, InlineCapacity>   m_inline;
+	std::unique_ptr<std::vector<Packed>> m_overflow;
+	size_type                            m_inline_size = 0;
 };
 
 } // namespace Libs::Graphics

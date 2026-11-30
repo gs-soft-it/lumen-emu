@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include <algorithm>
 #include <bit>
+#include <functional>
+#include <stdexcept>
 #include <span>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -43,6 +46,8 @@ struct InfoPersistent {
     BufferResourceList buffers;
     ImageResourceList images;
     SamplerResourceList samplers;
+    // Indexed by original resource slot, including holes left by dead samples.
+    boost::container::small_vector<u8, NUM_SAMPLERS> sampler_usage;
     FMaskResourceList fmasks;
 
     struct UserDataMask {
@@ -117,6 +122,8 @@ struct Info : InfoPersistent {
         Dynamic = 1 << 1,
     };
 
+    static constexpr u32 GpuAddressReadConst = 1u << 30;
+
     struct Interpolation {
         Qualifier primary;
         Qualifier auxiliary;
@@ -128,8 +135,80 @@ struct Info : InfoPersistent {
     std::vector<u16> flattened_ud_ignored_source_indices;
     PersistentSrtInfo srt_info;
 
+    using GuestSourceReader = std::function<bool(VAddr, u64)>;
+    // Runtime-only owner callback and page cache, reset before each cache query.
+    // A source readback may submit/wait, so this must precede consumer binds.
+    GuestSourceReader guest_source_reader;
+    mutable std::vector<VAddr> prepared_source_pages;
+
+    void BeginGuestSourceReads(const GuestSourceReader& reader) {
+        guest_source_reader = reader;
+        prepared_source_pages.clear();
+    }
+
+    static constexpr VAddr GuestSourcePageSize = 4096;
+
+    bool PrepareGuestSource(VAddr address, u64 size) const {
+        if (!guest_source_reader) return true;
+        if (!size || address > UINT64_MAX - size) return false;
+        const auto ud_begin = reinterpret_cast<VAddr>(user_data.data());
+        if (address >= ud_begin && address - ud_begin <= user_data.size_bytes() &&
+            size <= user_data.size_bytes() - (address - ud_begin)) return true;
+        const VAddr first = address & ~(GuestSourcePageSize - 1);
+        const VAddr last = (address + size - 1) & ~(GuestSourcePageSize - 1);
+        for (VAddr page = first;; page += GuestSourcePageSize) {
+            if (std::ranges::find(prepared_source_pages, page) == prepared_source_pages.end()) {
+                if (!guest_source_reader(page, GuestSourcePageSize)) return false;
+                prepared_source_pages.push_back(page);
+            }
+            if (page == last) break;
+        }
+        return true;
+    }
+
+    void RequireGuestSource(VAddr address, u64 size) const {
+        if (!PrepareGuestSource(address, size))
+            throw std::runtime_error("Shader CPU source is not mapped");
+    }
+
+    static u32 PS4_SYSV_ABI PrepareWalkerSource(SrtReadContext* context, VAddr address,
+                                               u64 size) noexcept {
+        try {
+            return static_cast<const Info*>(context->owner)->PrepareGuestSource(address, size) ? 1 : 0;
+        } catch (...) {
+            context->failure = std::current_exception();
+            return 2;
+        }
+    }
+
     AttributeFlags loads{};
     AttributeFlags stores{};
+
+    // Published from the selected permutation, including disk-loaded modules.
+    // The transient loads flags above describe analysis and are not serialized.
+    u32 active_fragment_input_mask{};
+    u32 active_vertex_input_mask{};
+
+    u32 FragmentInputMask() const {
+        static_assert(IR::NumParams <= 32);
+        if (l_stage != LogicalStage::Fragment) return 0;
+        u32 mask{};
+        for (u32 i = 0; i < IR::NumParams; ++i) {
+            if (loads.GetAny(IR::Attribute::Param0 + i)) mask |= u32{1} << i;
+        }
+        return mask;
+    }
+
+    u32 VertexInputMask() const {
+        static_assert(IR::NumParams <= 32);
+        if (l_stage != LogicalStage::Vertex) return 0;
+        u32 mask{};
+        for (u32 i = 0; i < IR::NumParams; ++i) {
+            if (loads.GetAny(IR::Attribute::Param0 + i)) mask |= u32{1} << i;
+        }
+        return mask;
+    }
+
 
     ReadConstType readconst_types{};
     CopyShaderData gs_copy_data;
@@ -145,6 +224,12 @@ struct Info : InfoPersistent {
     bool uses_image_atomic_float_min_max{};
     bool uses_lane_id{};
     bool uses_shader_clock{};
+    // Replacement SPIR-V can consume any sampler in the original pipeline layout.
+    bool external_sampler_usage{};
+    bool IsSamplerUsed(size_t slot) const {
+        return external_sampler_usage || sampler_usage.empty() || sampler_usage[slot] != 0;
+    }
+    bool supports_reduced_color_pass{};
     bool uses_group_quad{};
     bool uses_group_ballot{};
     IR::Type shared_types{};
@@ -171,13 +256,16 @@ struct Info : InfoPersistent {
     }
 
     template <typename T>
-    T ReadUdReg(u32 ptr_index, u32 dword_offset) const noexcept {
+    T ReadUdReg(u32 ptr_index, u32 dword_offset) const {
         T data;
         const u32* base = user_data.data();
         if (ptr_index != IR::NumScalarRegs) {
+            if (ptr_index >= user_data.size() || user_data.size() - ptr_index < 2)
+                throw std::runtime_error("Shader source pointer exceeds user data");
             std::memcpy(&base, &user_data[ptr_index], sizeof(base));
             base = reinterpret_cast<const u32*>(VAddr(base) & 0xFFFFFFFFFFFFULL);
         }
+        RequireGuestSource(reinterpret_cast<VAddr>(base) + u64(dword_offset) * sizeof(u32), sizeof(T));
         std::memcpy(&data, base + dword_offset, sizeof(T));
         return data;
     }
@@ -204,8 +292,11 @@ struct Info : InfoPersistent {
         ASSERT(user_data.size() <= NUM_USER_DATA_REGS);
         std::memcpy(flattened_ud_buf.data(), user_data.data(), user_data.size_bytes());
         if (srt_info.walker_func) {
+            SrtReadContext context{PrepareWalkerSource, this, {}};
             srt_info.walker_func(user_data.data(), flattened_ud_buf.data(),
-                                 flattened_ud_source_addresses.data());
+                                 flattened_ud_source_addresses.data(),
+                                 guest_source_reader ? &context : nullptr);
+            if (context.failure) std::rethrow_exception(context.failure);
             for (const u16 index : flattened_ud_ignored_source_indices) {
                 flattened_ud_source_addresses[index] = 0;
             }
@@ -217,13 +308,14 @@ struct Info : InfoPersistent {
         auto buf = ReadUdReg<AmdGpu::Buffer>(static_cast<u32>(tess_consts_ptr_base),
                                              static_cast<u32>(tess_consts_dword_offset));
         VAddr tess_constants_addr = buf.base_address;
+        RequireGuestSource(tess_constants_addr, sizeof(tess_constants));
         memcpy(&tess_constants,
                reinterpret_cast<TessellationDataConstantBuffer*>(tess_constants_addr),
                sizeof(tess_constants));
     }
 
     void Serialize(Serialization::Archive& ar) const;
-    bool Deserialize(Serialization::Archive& ar);
+    bool Deserialize(Serialization::Archive& ar, bool has_sampler_usage = true);
 };
 DECLARE_ENUM_FLAG_OPERATORS(Info::ReadConstType);
 

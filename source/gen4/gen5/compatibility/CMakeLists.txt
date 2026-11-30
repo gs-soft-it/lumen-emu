@@ -256,6 +256,9 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 	include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/IOSFFmpeg.cmake")
 endif()
+if(ANDROID AND LUMEN_PS5_DIRECT_FEX)
+	set(LUMEN_ANDROID_SPIRV_PROGRAMS ON)
+endif()
 add_subdirectory("${KYTY_THIRD_PARTY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty")
 if(LUMEN_PS5_UPSTREAM_20261018 OR LUMEN_PS5_DIRECT_FEX)
 	add_compile_definitions(XBYAK_NO_EXCEPTION)
@@ -412,8 +415,8 @@ if (KYTY_CLANG_CL)
 endif()
 
 set(kyty_emulator_link_libraries common Vulkan::Headers SDL3::SDL3-static imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak)
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
-	list(APPEND kyty_emulator_link_libraries kyty_spirv_tools_opt kyty_spirv_tools)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT LUMEN_ANDROID_SPIRV_PROGRAMS)
+	list(APPEND kyty_emulator_link_libraries kyty_spirv_tools)
 endif()
 
 # Linux system libraries.
@@ -433,12 +436,20 @@ set(inc_headers
 	${KYTY_THIRD_PARTY_DIR}/stb
 )
 
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT LUMEN_ANDROID_SPIRV_PROGRAMS)
 	list(APPEND inc_headers "${KYTY_THIRD_PARTY_DIR}/SPIRV-Tools/include")
 endif()
 
 if(LUMEN_PS5_DIRECT_FEX)
 	list(APPEND inc_headers "${CMAKE_CURRENT_SOURCE_DIR}/../direct_fex")
+endif()
+
+add_executable(videodec2_frame_memory_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/VideoDec2FrameMemoryTests.cpp"
+)
+target_include_directories(videodec2_frame_memory_tests PRIVATE ${inc_headers})
+if(BUILD_TESTING)
+	add_test(NAME videodec2_frame_memory COMMAND $<TARGET_FILE:videodec2_frame_memory_tests>)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND LUMEN_PS5_DIRECT_FEX)
@@ -480,6 +491,14 @@ if(ANDROID)
 			"${KYTY_SOURCE_DIR}/loader/fexGpuTests.cpp")
 	endif()
 	add_library(lumen_android_ps5 SHARED ${kyty_emulator_src})
+	if(LUMEN_ANDROID_SPIRV_PROGRAMS)
+		include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/SpirvOperandGrammar.cmake")
+		target_sources(lumen_android_ps5 PRIVATE "${spirv_grammar_header}"
+			"${KYTY_SOURCE_DIR}/graphics/shader/spirvBinary/reader.cpp"
+			"${KYTY_SOURCE_DIR}/graphics/shader/spirvBinary/androidTools.cpp")
+		target_compile_definitions(lumen_android_ps5 PRIVATE LUMEN_ANDROID_SPIRV_PROGRAMS=1)
+		add_dependencies(lumen_android_ps5 spirv-val spirv-dis)
+	endif()
 	if(NOT LUMEN_PS5_DIRECT_FEX)
 		target_sources(lumen_android_ps5 PRIVATE
 			$<TARGET_OBJECTS:lumen_android_fexcore_lab_admission>)
@@ -881,6 +900,7 @@ if(BUILD_TESTING)
 		shader_cfg_tests
 		scalar_provenance_tests
 		image_page_table_tests
+		videodec2_frame_memory_tests
 		memory_tracker_tests
 		page_manager_tests
 		archive_file_tests
@@ -931,6 +951,9 @@ if(LUMEN_PS5_FEXCORE)
 		"${KYTY_SOURCE_DIR}/loader/redZonePatcher.cpp")
 endif()
 add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" ${kyty_emulator_src})
+# The desktop launcher validates its content identity with the throwing filesystem API.
+set_property(SOURCE "${KYTY_SOURCE_DIR}/main.cpp" APPEND PROPERTY COMPILE_OPTIONS
+	"$<$<COMPILE_LANG_AND_ID:CXX,AppleClang,Clang,GNU>:-fexceptions>")
 if(LUMEN_PS5_FEXCORE)
 	target_link_libraries(kyty_emulator lumen_ps5_fex_embedding)
 	target_sources(kyty_emulator PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../fex/GameCache.cpp")

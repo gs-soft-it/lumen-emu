@@ -37,7 +37,7 @@ public:
 	// One extra workgroup of bitmap words keeps the parser dispatch aligned and
 	// gives unrepresentable addresses a fault bit outside every legal guest page.
 	static constexpr uint64_t BDA_INVALID_FAULT_PAGE = CACHING_NUMPAGES;
-	static constexpr uint64_t BDA_FAULT_BUFFER_SIZE = CACHING_NUMPAGES / 8 + 64 * sizeof(uint32_t);
+	static constexpr uint64_t BDA_FAULT_BUFFER_SIZE = CACHING_NUMPAGES / 8 + 64 * 4 * sizeof(uint32_t);
 
 	static constexpr uint64_t PageIndex(uint64_t address) {
 		return (address < LOWER_ADDRESS_SIZE
@@ -141,9 +141,12 @@ private:
 	void DeleteBuffer(BufferId id);
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	                                     bool is_written, bool is_texel_buffer);
-	void SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size);
-	[[nodiscard]] vk::Buffer UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
-	                                      uint64_t total_size);
+	struct BufferUpload {
+		Buffer* buffer;
+		size_t  end;
+	};
+	[[nodiscard]] vk::Buffer UploadCopies(std::span<const BufferUpload> uploads,
+	                                      std::span<vk::BufferCopy> copies, uint64_t total_size);
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	template <bool async>

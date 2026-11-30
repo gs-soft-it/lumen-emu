@@ -60,6 +60,19 @@ int main() {
     std::filesystem::create_directories(root);
     std::ofstream(root / "eboot.bin", std::ios::binary) << "not guest code";
     std::ofstream(work / "patch.json") << "{}";
+    std::filesystem::create_directory(root / "sce_sys");
+    std::ofstream(root / "sce_sys/param.json") << "{}";
+    Lumen::Gen5::Desktop::Launch managed;
+    managed.eboot_digest = sha256::SHA256::Hex("not guest code");
+    managed.param_digest = sha256::SHA256::Hex("{}");
+    managed.event_token = "fixture-good";
+    if (!managed.Validate(root)) return 1;
+    std::ofstream(root / "eboot.bin", std::ios::binary) << "changed guest code";
+    if (managed.Validate(root)) return 1;
+    std::ofstream(root / "eboot.bin", std::ios::binary) << "not guest code";
+    std::filesystem::rename(root / "sce_sys/param.json", work / "param.json");
+    std::filesystem::create_symlink(work / "param.json", root / "sce_sys/param.json");
+    if (managed.Validate(root)) return 1;
     if (!CheckForwarding(root / ".", false) || !CheckForwarding(root / ".", true)) return 1;
     std::printf("DIRECT_CLI_FORWARDING PASS: canonical root and config reached engine ABI; "
                 "no guest execution\n");

@@ -1728,6 +1728,16 @@ uint64_t BackingMutationGeneration() noexcept {
 	return ReadBackingMutationGeneration();
 }
 
+bool TryCheckBackingByte(uint64_t vaddr, uint64_t size, uint8_t value, bool& matches) {
+	return g_guest_address_space != nullptr &&
+	       g_guest_address_space->TryCheckBackingByte(vaddr, size, value, matches);
+}
+
+bool TryFillBacking(uint64_t vaddr, uint64_t size, uint8_t value) {
+	return g_guest_address_space != nullptr &&
+	       g_guest_address_space->TryFillBacking(vaddr, size, value);
+}
+
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	return g_guest_address_space != nullptr &&
 	       g_guest_address_space->TryWriteBacking(vaddr, data, size);

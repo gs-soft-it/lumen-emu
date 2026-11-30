@@ -1,0 +1,16 @@
+Mesa Turnip Banners Standard for Adreno 6xx and 7xx
+
+Lumen includes the unmodified Android/AdrenoTools Standard driver from
+The412Banner/Banners-Turnip release v27.0.0-20261018-r3. The Standard build
+uses Mesa revision c823a83e8f373a5c36c2b9ed1d7dc98a4f3360ee and upstream
+recipe revision 7be393dd160769eb36d9962a2605ed18fd90c2ed.
+https://github.com/The412Banner/Banners-Turnip/releases/tag/v27.0.0-20261018-r3
+
+Mesa and its contributors retain their component copyrights and licences.
+The412Banner distributes the build recipe under GPL-3.0. The recipe uses
+Android NDK r29 and statically links the C++ runtime. The matching shared
+licence texts, NDK notices, recipe, workflow and Mesa revision record are
+included alongside this package in Legal/Vulkan/turnip-banners. The Standard
+build uses upstream Mesa without the A8xx-specific patches.
+
+source-lock.json records the exact upstream archive and component hashes.

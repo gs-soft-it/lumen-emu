@@ -22,6 +22,7 @@ struct SrtRuntime {
 	uint64_t                  indirect_args_address = 0;
 	bool                      null_descriptor_fallback = false;
 	bool                      explicit_image_bounds = false;
+	bool                      shader_image_view_min_lod = false;
 };
 
 class SrtReadCapture {

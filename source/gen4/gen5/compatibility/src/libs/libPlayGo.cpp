@@ -10,6 +10,8 @@
 #include "loader/systemContent.h"
 
 #include <algorithm>
+#include <atomic>
+#include <optional>
 
 namespace Libs {
 
@@ -28,7 +30,7 @@ static constexpr uint32_t PLAYGO_DEFAULT_CHUNKS_NUM     = 1000;
 static constexpr uint64_t PLAYGO_LANGUAGE_MASK_ALL      = 0xffffffffffffffffull;
 static constexpr uint64_t PLAYGO_SCENARIO_MASK_ALL      = 0x1full;
 
-static uint32_t g_chunks_num = 0;
+static std::atomic<uint32_t> g_chunks_num {0};
 
 struct PlayGoInitParams {
 	const void* buf_addr;
@@ -53,12 +55,19 @@ union PlayGoOptionalChunk {
 	uint64_t scenarios;
 };
 
-static bool ensure_chunks_loaded() {
-	return g_chunks_num != 0 || Loader::SystemContentGetChunksNum(&g_chunks_num);
-}
-
-static bool is_valid_chunk(uint16_t chunk_id) {
-	return ensure_chunks_loaded() && chunk_id < g_chunks_num;
+static std::optional<uint32_t> chunk_count() {
+	auto cached = g_chunks_num.load(std::memory_order_relaxed);
+	if (cached != 0) {
+		return cached;
+	}
+	uint32_t count = 0;
+	if (!Loader::SystemContentGetChunksNum(&count)) {
+		return std::nullopt; // Metadata may become available on a later request.
+	}
+	if (count != 0 && !g_chunks_num.compare_exchange_strong(cached, count, std::memory_order_relaxed)) {
+		return cached;
+	}
+	return count;
 }
 
 static bool is_valid_locus(int8_t locus) {
@@ -98,9 +107,11 @@ int KYTY_SYSV_ABI PlayGoInitialize(const PlayGoInitParams* init) {
 	     "\t reserved = %" PRId32 "\n",
 	     reinterpret_cast<uint64_t>(init->buf_addr), init->buf_size, init->reserved);
 
-	if (Config::PlayGoHackEnabled() && !ensure_chunks_loaded()) {
-		g_chunks_num = PLAYGO_DEFAULT_CHUNKS_NUM;
-		LOGF("\t playgo_hack chunks = %" PRIu32 "\n", g_chunks_num);
+	if (Config::PlayGoHackEnabled() && !chunk_count()) {
+		uint32_t empty = 0;
+		if (g_chunks_num.compare_exchange_strong(empty, PLAYGO_DEFAULT_CHUNKS_NUM, std::memory_order_relaxed)) {
+			LOGF("\t playgo_hack chunks = %" PRIu32 "\n", PLAYGO_DEFAULT_CHUNKS_NUM);
+		}
 	}
 
 	return OK;
@@ -121,7 +132,7 @@ int KYTY_SYSV_ABI PlayGoOpen(int* out_handle, const void* param) {
 	if (param != nullptr) {
 		return PLAYGO_ERROR_INVALID_ARGUMENT;
 	}
-	if (!ensure_chunks_loaded()) {
+	if (!chunk_count()) {
 		return PLAYGO_ERROR_NOT_SUPPORT_PLAYGO;
 	}
 
@@ -155,12 +166,12 @@ int KYTY_SYSV_ABI PlayGoGetLocus(int handle, const uint16_t* chunk_ids, uint32_t
 	if (number_of_entries == 0) {
 		return PLAYGO_ERROR_BAD_SIZE;
 	}
-	ensure_chunks_loaded();
+	const auto chunks = chunk_count().value_or(0);
 
 	for (uint32_t i = 0; i < number_of_entries; i++) {
 		LOGF("\t chunk_ids[%u] = %" PRIu16 "\n", i, chunk_ids[i]);
 
-		if (is_valid_chunk(chunk_ids[i])) {
+		if (chunk_ids[i] < chunks) {
 			out_loci[i] = PLAYGO_LOCUS_LOCAL_FAST;
 		} else {
 			return PLAYGO_ERROR_BAD_CHUNK_ID;
@@ -224,9 +235,9 @@ int KYTY_SYSV_ABI PlayGoGetChunkId(int handle, uint16_t* out_chunk_id_list,
 	if (number_of_entries != 0 && out_chunk_id_list == nullptr) {
 		return PLAYGO_ERROR_BAD_POINTER;
 	}
-	ensure_chunks_loaded();
+	const auto chunks = chunk_count().value_or(0);
 
-	const uint32_t entries = std::min(number_of_entries, g_chunks_num);
+	const uint32_t entries = std::min(number_of_entries, chunks);
 	for (uint32_t i = 0; i < entries; i++) {
 		out_chunk_id_list[i] = static_cast<uint16_t>(i);
 	}
@@ -278,8 +289,9 @@ int KYTY_SYSV_ABI PlayGoSetToDoList(int handle, const PlayGoToDo* todo_list,
 	if (number_of_entries == 0) {
 		return PLAYGO_ERROR_BAD_SIZE;
 	}
+	const auto chunks = chunk_count().value_or(0);
 	for (uint32_t i = 0; i < number_of_entries; i++) {
-		if (!is_valid_chunk(todo_list[i].chunk_id)) {
+		if (todo_list[i].chunk_id >= chunks) {
 			return PLAYGO_ERROR_BAD_CHUNK_ID;
 		}
 		if (!is_valid_locus(todo_list[i].locus)) {
@@ -312,8 +324,9 @@ int KYTY_SYSV_ABI PlayGoPrefetch(int handle, const uint16_t* chunk_ids, uint32_t
 	if (!is_valid_locus(minimum_locus)) {
 		return PLAYGO_ERROR_BAD_LOCUS;
 	}
+	const auto chunks = chunk_count().value_or(0);
 	for (uint32_t i = 0; i < number_of_entries; i++) {
-		if (!is_valid_chunk(chunk_ids[i])) {
+		if (chunk_ids[i] >= chunks) {
 			return PLAYGO_ERROR_BAD_CHUNK_ID;
 		}
 	}
@@ -334,8 +347,9 @@ int KYTY_SYSV_ABI PlayGoGetEta(int handle, const uint16_t* chunk_ids, uint32_t n
 	if (number_of_entries == 0) {
 		return PLAYGO_ERROR_BAD_SIZE;
 	}
+	const auto chunks = chunk_count().value_or(0);
 	for (uint32_t i = 0; i < number_of_entries; i++) {
-		if (!is_valid_chunk(chunk_ids[i])) {
+		if (chunk_ids[i] >= chunks) {
 			return PLAYGO_ERROR_BAD_CHUNK_ID;
 		}
 	}
@@ -372,8 +386,9 @@ int KYTY_SYSV_ABI PlayGoGetProgress(int handle, const uint16_t* chunk_ids,
 	if (number_of_entries == 0) {
 		return PLAYGO_ERROR_BAD_SIZE;
 	}
+	const auto chunks = chunk_count().value_or(0);
 	for (uint32_t i = 0; i < number_of_entries; i++) {
-		if (!is_valid_chunk(chunk_ids[i])) {
+		if (chunk_ids[i] >= chunks) {
 			return PLAYGO_ERROR_BAD_CHUNK_ID;
 		}
 	}

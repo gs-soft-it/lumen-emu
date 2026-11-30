@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
+#include "gen4/mobileVideoMode.h"
 #include "common/loadingTrace.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -362,11 +363,11 @@ void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source) {
 	               command);
 	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
 	vk::ImageCopy copy {};
-	copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, source.backing.layers};
-	copy.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, image.layers};
+	// A flip selects the first layer even when the texture cache holds an array.
+	copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	copy.dstSubresource = copy.srcSubresource;
 	copy.extent         = {std::min(source.backing.extent.width, image.extent.width),
 	                       std::min(source.backing.extent.height, image.extent.height), 1};
-	EXIT_IF(copy.srcSubresource.layerCount != copy.dstSubresource.layerCount);
 	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, image.image,
 	                  vk::ImageLayout::eTransferDstOptimal, copy);
 }
@@ -503,8 +504,9 @@ bool Swapchain::Create() {
 		Common::LockGuard lock(m_window.mutex);
 		m_window_extent = {graphics.screen_width, graphics.screen_height};
 	}
-	EXIT_IF(m_window_extent.width == 0);
-	EXIT_IF(m_window_extent.height == 0);
+	if (m_window_extent.width == 0 || m_window_extent.height == 0) {
+		return false;
+	}
 	if (!m_window.RefreshSurfaceCapabilities()) {
 		m_surface_lost = true;
 		return false;
@@ -520,6 +522,20 @@ bool Swapchain::Create() {
 		m_extent.height =
 		    std::clamp(m_window_extent.height, surface.capabilities.minImageExtent.height,
 		               surface.capabilities.maxImageExtent.height);
+	}
+	if (m_extent.width == 0 || m_extent.height == 0) {
+		return false;
+	}
+	// Android's compositor scales a swapchain to the window. The iOS Metal
+	// backend applies imageExtent to CAMetalLayer.drawableSize.
+	if (MobileVideoMode::Is720p(Config::GetScreenWidth(), Config::GetScreenHeight())) {
+		const auto& caps = surface.capabilities;
+		if (caps.minImageExtent.width <= MobileVideoMode::Width720p &&
+		    caps.maxImageExtent.width >= MobileVideoMode::Width720p &&
+		    caps.minImageExtent.height <= MobileVideoMode::Height720p &&
+		    caps.maxImageExtent.height >= MobileVideoMode::Height720p) {
+			m_extent = {MobileVideoMode::Width720p, MobileVideoMode::Height720p};
+		}
 	}
 	uint32_t image_count = surface.capabilities.minImageCount + 1;
 	if (surface.capabilities.maxImageCount != 0) {
@@ -720,7 +736,7 @@ bool Swapchain::Recreate(bool surface_lost) {
 
 bool Swapchain::NeedsResize() const {
 	Common::LockGuard lock(m_window.mutex);
-	return m_window_extent.width != m_window.graphic_ctx.screen_width ||
+	return m_handle == nullptr || m_window_extent.width != m_window.graphic_ctx.screen_width ||
 	       m_window_extent.height != m_window.graphic_ctx.screen_height;
 }
 

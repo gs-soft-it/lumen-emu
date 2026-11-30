@@ -226,6 +226,27 @@ public:
 		return true;
 	}
 
+	bool TryCheckBackingByte(uint64_t vaddr, uint64_t size, uint8_t value, bool& matches) {
+		std::array<uint8_t, 4096> pattern;
+		pattern.fill(value);
+		matches = true;
+		return TryTransferBacking<true>(vaddr, size, [&](const uint8_t* address, uint64_t, size_t remaining) {
+			while (matches && remaining != 0) {
+				const auto bytes = std::min(remaining, pattern.size());
+				matches = std::memcmp(address, pattern.data(), bytes) == 0;
+				address += bytes;
+				remaining -= bytes;
+			}
+		});
+	}
+
+	bool TryFillBacking(uint64_t vaddr, uint64_t size, uint8_t value) {
+		BackingMutationScope backing_mutation;
+		return TryTransferBacking<false>(vaddr, size, [value](uint8_t* address, uint64_t, size_t bytes) {
+			std::memset(address, value, bytes);
+		});
+	}
+
 	bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 		BackingMutationScope backing_mutation;
 		if (data == nullptr) {
@@ -891,6 +912,14 @@ public:
 		return std::any_of(m_owned.begin(), m_owned.end(), [vaddr, size](const auto& range) {
 			return VirtualRangesOverlap(vaddr, size, range.first, range.second);
 		});
+	}
+
+	bool TryCheckBackingByte(uint64_t vaddr, uint64_t size, uint8_t value, bool& matches) {
+		return m_backing->TryCheckBackingByte(vaddr, size, value, matches);
+	}
+
+	bool TryFillBacking(uint64_t vaddr, uint64_t size, uint8_t value) {
+		return m_backing->TryFillBacking(vaddr, size, value);
 	}
 
 	bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {

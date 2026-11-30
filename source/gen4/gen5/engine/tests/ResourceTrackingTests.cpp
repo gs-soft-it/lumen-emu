@@ -19,6 +19,10 @@
 #include <type_traits>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
+
 namespace {
 
 using namespace Libs::Graphics::ShaderRecompiler::IR;
@@ -7561,6 +7565,15 @@ void TestLoopCycleEnteredThroughRuntimeValue() {
         "runtime-rooted invariant loop lost its buffer source");
 }
 
+// An image operation folded away before tracking leaves its memory entry with its T#'s SGPR
+// quad index, here 2 for s[8:15], in a shader with no image.
+void TestFoldedImageOperationMemory() {
+  Fixture fixture;
+  fixture.AddMemory({.kind = ResourceKind::Image, .resource = 2}, 0);
+  fixture.PlanAndTrack();
+  ApplyResourceSpecialization(fixture.program, {});
+}
+
 void TestInvariantLoopPhi() {
   Fixture fixture;
   auto *entry = fixture.block;
@@ -7590,6 +7603,60 @@ void TestInvariantLoopPhi() {
             descriptor.dwords[0] == user_data[0],
         "loop-invariant descriptor phi was not evaluated through typed SSA");
 }
+
+#if !defined(_WIN32)
+void TestDescriptorBehindLongPhiChain() {
+  // The descriptor word passes through far more loop phis than a 64 KiB stack
+  // holds frames of a recursive walk.
+  constexpr uint32_t depth = 4096;
+  Fixture fixture;
+  auto word = fixture.UserData(0);
+  for (uint32_t i = 0; i < depth; ++i) {
+    auto *loop = fixture.AddBlock();
+    fixture.block->AddBranch(loop);
+    loop->AddBranch(loop);
+    auto &phi = loop->AppendNewInst(ValueOpcode::Phi, {},
+                                    static_cast<uint64_t>(Type::U32));
+    phi.AddPhiOperand(fixture.block, word);
+    phi.AddPhiOperand(loop, Value(&phi));
+    fixture.block = loop;
+    word = Value(&phi);
+  }
+  const auto handle =
+      fixture.Buffer({word, Value(0u), Value(64u), Value(0u)}, 4);
+  MemoryInfo memory;
+  memory.kind = ResourceKind::Buffer;
+  fixture.Emit(ValueOpcode::LoadBufferU32,
+               {handle, Value(0u), Value(0u), Value(0u), Value(true)},
+               fixture.AddMemory(memory, 4));
+
+  pthread_attr_t attributes;
+  Check(pthread_attr_init(&attributes) == 0 &&
+            pthread_attr_setstacksize(&attributes, 64 * 1024) == 0,
+        "configure a small translation stack");
+  pthread_t thread;
+  Check(pthread_create(
+            &thread, &attributes,
+            [](void *opaque) -> void * {
+              static_cast<Fixture *>(opaque)->PlanAndTrack();
+              return nullptr;
+            },
+            &fixture) == 0 &&
+            pthread_join(thread, nullptr) == 0,
+        "track resources on a 64 KiB stack");
+  pthread_attr_destroy(&attributes);
+
+  auto plan = ExtractResourcePlan(fixture.program);
+  const std::array<uint32_t, 1> user_data{0x12345678u};
+  DescriptorValue descriptor;
+  Check(fixture.program.info.buffers.size() == 1u &&
+            SrtWalker(plan, {.user_data = user_data}).EvaluateDescriptor(
+                                  fixture.program.info.buffers[0].source,
+                                  descriptor) &&
+            descriptor.dwords[0] == user_data[0],
+        "descriptor behind a long phi chain lost its user-data source");
+}
+#endif
 
 void TestBufferStoreUsesItsOwnActiveValue() {
   Fixture fixture;
@@ -8424,6 +8491,7 @@ int main() {
         throw std::runtime_error(std::string(name) + ": " + exception.what());
       }
     };
+    Run("folded image operation memory", TestFoldedImageOperationMemory);
     Run("dense buffers", TestDenseBufferTracking);
     Run("compute buffer fill", TestComputeBufferFill);
     Run("scalar/vector alias", TestScalarAndVectorBufferAlias);
@@ -8474,6 +8542,9 @@ int main() {
     Run("finite image bit scan sentinel", TestFiniteImageBitScanSentinel);
     Run("runtime-rooted loop", TestLoopCycleEnteredThroughRuntimeValue);
     Run("invariant loop phi", TestInvariantLoopPhi);
+#if !defined(_WIN32)
+    Run("descriptor behind a long phi chain", TestDescriptorBehindLongPhiChain);
+#endif
     Run("buffer store active value", TestBufferStoreUsesItsOwnActiveValue);
     Run("bounded relative register writes", TestBoundedRelativeRegisterWrites);
     Run("DMA address materialization", TestDmaAddressMaterialization);

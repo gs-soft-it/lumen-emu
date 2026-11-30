@@ -127,10 +127,7 @@ void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& w
         .queue = instance.GetPresentQueue(),
         .image_count = image_count,
         .min_allocation_size = 1024 * 1024,
-        .pipeline_rendering_create_info{
-            .colorAttachmentCount = 1,
-            .pColorAttachmentFormats = &surface_format,
-        },
+        .surface_format = surface_format,
         .allocator = allocator,
         .check_vk_result_fn = &CheckVkResult,
     };

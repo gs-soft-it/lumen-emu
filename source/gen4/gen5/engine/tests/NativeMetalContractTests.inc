@@ -92,6 +92,94 @@ std::vector<u32> NativeMetalBarycentricAdmissionFixture(
   return AssembleNativeMetalContract(source.c_str());
 }
 
+// Drive normal Vertex + Fragment stages through vkCreateGraphicsPipelines. The FS
+// observes three independent corner words and perspective weights in the same pixel.
+void CheckNativeMetalRawCorners(VulkanHarness& vulkan) {
+  GraphicsCase test{};
+  test.name = "NativeMetalRawCorners";
+  // Clip W = 1, 2, 4 gives center weights (8, 2, 1)/11. The ordinary
+  // stage-in fetches XY at offset 0 and all four payload words at offset 8.
+  const std::array<std::array<u32, 4>, 3> values{{
+      {0x3e810011, 0xbf102233, 0x40556677, 0x3f800000},
+      {0x3f248abb, 0x40113355, 0xbd887722, 0x40000000},
+      {0xbf40ddcc, 0x3dbe9988, 0x41335577, 0x40800000}}};
+  const std::array<std::array<float, 2>, 3> positions{{{-1, -1}, {6, -2}, {-4, 12}}};
+  for (u32 vertex = 0; vertex < 3; ++vertex) {
+    for (const auto coordinate : positions[vertex]) test.vertices.push_back(std::bit_cast<u32>(coordinate));
+    test.vertices.insert(test.vertices.end(), values[vertex].begin(), values[vertex].end());
+  }
+  const auto vertex = BarycentricGpuVertex(4, false);
+  for (bool indexed : {false, true}) {
+    const std::array<u32, 3> order = indexed ? std::array<u32, 3>{2, 0, 1} : std::array<u32, 3>{0, 1, 2};
+    if (indexed) test.indices.assign(order.begin(), order.end());
+    for (u32 component = 0; component < 4; ++component) {
+      CompiledShader fragment{};
+      fragment.spirv = BarycentricGpuFragment(false, true, component, 4);
+      const auto pixel = vulkan.RenderFragment(test, fragment, &vertex);
+      Require(test.name, "color readback", pixel.size() == 4, "one RGBA32F pixel is required");
+      for (u32 corner = 0; corner < 3; ++corner) {
+        Require(test.name, "raw vertex word", pixel[corner] == values[order[corner]][component],
+                fmt::format("indexed={} component={} corner={} expected={:08x} observed={:08x}",
+                            indexed, component, corner, values[order[corner]][component], pixel[corner]));
+      }
+      const float expected = (8.f * std::bit_cast<float>(values[0][component]) +
+                              2.f * std::bit_cast<float>(values[1][component]) +
+                              std::bit_cast<float>(values[2][component])) / 11.f;
+      Require(test.name, "native perspective weights",
+              std::abs(std::bit_cast<float>(pixel[3]) - expected) < 0.0001f,
+              fmt::format("indexed={} component={} expected={} observed={}",
+                          indexed, component, expected, std::bit_cast<float>(pixel[3])));
+    }
+  }
+  std::puts("[gpu] NativeMetalRawCorners PASS 8 draws, 24 exact corner words, 8 native barycentric dot products");
+
+  // Three adjacent triangles, two pixel centers per triangle and two outside.
+  // The first-vertex Vulkan order of the odd triangle is {1,3,2}.
+  const std::array<std::array<float, 2>, 5> ndc{{{-1,-1}, {-1,1}, {0,-1}, {0,1}, {1,-1}}};
+  const std::array<float, 5> clip_w{1.f, 2.f, 4.f, 8.f, 16.f};
+  const std::array<u32, 5> payload{0x3f804411, 0x40012543, 0x40681137, 0x40833b15, 0x4096ca55};
+  const std::array<std::array<u32,3>, 3> ordered{{{0,1,2}, {1,3,2}, {2,3,4}}};
+  const std::array<std::array<float,3>, 6> affine{{
+      {.375f,.5f,.125f}, {.125f,.5f,.375f}, {.375f,.125f,.5f},
+      {.125f,.375f,.5f}, {.375f,.5f,.125f}, {.125f,.5f,.375f}}};
+  CompiledShader strip_fragment{};
+  strip_fragment.spirv = BarycentricGpuFragment(false, true, 0, 4);
+  for (bool indexed : {false, true}) {
+    GraphicsCase strip{};
+    strip.name = "NativeMetalRawCornerStrip";
+    strip.width = 8;
+    strip.topology = vk::PrimitiveTopology::eTriangleStrip;
+    for (u32 slot = 0; slot < ndc.size(); ++slot) {
+      const u32 id = indexed ? u32(ndc.size()) - 1 - slot : slot;
+      for (const float position : ndc[id])
+        strip.vertices.push_back(std::bit_cast<u32>(position * clip_w[id]));
+      strip.vertices.insert(strip.vertices.end(), {payload[id], 0, 0, std::bit_cast<u32>(clip_w[id])});
+      if (indexed) strip.indices.push_back(id);
+    }
+    const auto pixels = vulkan.RenderFragment(strip, strip_fragment, &vertex);
+    Require(strip.name, "strip readback", pixels.size() == 32, "eight RGBA32F pixels required");
+    for (u32 pixel = 0; pixel < affine.size(); ++pixel) {
+      float sum = 0.f, weighted = 0.f;
+      for (u32 corner = 0; corner < 3; ++corner) {
+        const auto id = ordered[pixel / 2][corner];
+        const float weight = affine[pixel][corner] / clip_w[id];
+        sum += weight;
+        weighted += std::bit_cast<float>(payload[id]) * weight;
+        Require(strip.name, "strip corner order", pixels[4 * pixel + corner] == payload[id],
+                fmt::format("indexed={} pixel={} corner={} expected={:08x} observed={:08x}",
+                            indexed, pixel, corner, payload[id], pixels[4 * pixel + corner]));
+      }
+      Require(strip.name, "aligned native perspective weights",
+              std::abs(std::bit_cast<float>(pixels[4 * pixel + 3]) - weighted / sum) < 0.0001f,
+              fmt::format("indexed={} pixel={} expected={} observed={}", indexed, pixel,
+                          weighted / sum, std::bit_cast<float>(pixels[4 * pixel + 3])));
+    }
+    Require(strip.name, "uncovered area", std::all_of(pixels.begin() + 24, pixels.end(),
+            [](u32 word) { return word == 0; }), "last two pixels should remain clear");
+  }
+  std::puts("[gpu] NativeMetalRawCornerStrip PASS direct/indexed, three triangles, 36 exact corner words, 12 barycentric dot products");
+}
+
 void VulkanHarness::CheckNativeMetalContract() {
   constexpr const char *name = "NativeMetalContract";
   constexpr u32 count = 64;
@@ -247,9 +335,30 @@ OpFunctionEnd
     Require(name, "render readback", std::abs(std::bit_cast<float>(pixels[i]) - color[i % 4]) < 0.00001f,
             "vertex fetch, interpolation, fragment output or render target readback differed");
   }
+  GraphicsCase constant_color = draw;
+  constant_color.name = "NativeMetalZeroStrideColor";
+  constant_color.constant_vertex_color = true;
+  const std::array<float, 18> vertices{
+      -1.f, -1.f, color[0], color[1], color[2], color[3],
+       3.f, -1.f, 1.f,      0.f,      0.f,      0.f,
+      -1.f,  3.f, 0.f,      1.f,      0.f,      0.f};
+  for (const float word : vertices) constant_color.vertices.push_back(std::bit_cast<u32>(word));
+  Require(constant_color.name, "zero-stride color readback", RenderFragment(constant_color, fragment) == pixels,
+          "the color binding must fetch its first color at every vertex while the position binding advances");
+  GraphicsCase instanced_color = draw;
+  instanced_color.name = "NativeMetalPerInstanceColor";
+  instanced_color.vertices = constant_color.vertices;
+  instanced_color.color_instance = 1;
+  const auto instance_pixels = RenderFragment(instanced_color, fragment);
+  Require(instanced_color.name, "instance readback size", instance_pixels.size() == pixels.size(),
+          "expected one RGBA sample per pixel");
+  for (size_t i = 0; i < instance_pixels.size(); ++i) {
+    const float expected = vertices[8 + i % 4];
+    Require(instanced_color.name, "instance readback", std::bit_cast<float>(instance_pixels[i]) == expected,
+            "all three vertices must use the color of the selected instance");
+  }
   // Exercise native vertex fetch conversion, not only pipeline acceptance.
-  // Keep the 24-byte position/color stride, with NaN padding after each narrow
-  // attribute. A wrong offset, width or stride cannot silently read valid color.
+  // Poison the unused vertex words so wrong offsets, widths and strides are visible.
   struct NarrowVertexCase {
     const char *name;
     vk::Format format;
@@ -257,7 +366,22 @@ OpFunctionEnd
     std::array<float, 4> expected;
   };
   constexpr u32 poison = 0x7fc00000;
-  const std::array<NarrowVertexCase, 6> narrow_vertices{{
+  const std::array<NarrowVertexCase, 22> narrow_vertices{{
+      {"NativeMetalVertexUnorm1010102Channels", vk::Format::eA2B10G10R10UnormPack32,
+       {1u | (511u << 10) | (1023u << 20) | (2u << 30), poison, poison, poison},
+       {1.f / 1023.f, 511.f / 1023.f, 1.f, 2.f / 3.f}},
+      {"NativeMetalVertexUnorm1010102Endpoints", vk::Format::eA2B10G10R10UnormPack32,
+       {1023u | (1u << 20) | (3u << 30), poison, poison, poison}, {1.f, 0.f, 1.f / 1023.f, 1.f}},
+      {"NativeMetalVertexSnorm1010102Channels", vk::Format::eA2B10G10R10SnormPack32,
+       {0x200u | (0x100u << 10) | (0x300u << 20) | (3u << 30), poison, poison, poison},
+       {-1.f, 256.f / 511.f, -256.f / 511.f, -1.f}},
+      {"NativeMetalVertexSnorm1010102Endpoints", vk::Format::eA2B10G10R10SnormPack32,
+       {0x1ffu | (0x201u << 10) | (1u << 20) | (1u << 30), poison, poison, poison},
+       {1.f, -1.f, 1.f / 511.f, 1.f}},
+      {"NativeMetalVertexSnorm16x4", vk::Format::eR16G16B16A16Snorm,
+       {0x7fff8000, 0xc0002000, poison, poison}, {-1.f, 1.f, 8192.f / 32767.f, -16384.f / 32767.f}},
+      {"NativeMetalVertexHalf2SignedFraction", vk::Format::eR16G16Sfloat,
+       {0xb8003400, poison, poison, poison}, {0.25f, -0.5f, 0.f, 1.f}},
       {"NativeMetalVertexHalf4SignedFraction", vk::Format::eR16G16B16A16Sfloat,
        {0xbc003c00, 0x40003800, poison, poison}, {1.f, -1.f, 0.5f, 2.f}},
       {"NativeMetalVertexHalf4FractionZero", vk::Format::eR16G16B16A16Sfloat,
@@ -270,6 +394,26 @@ OpFunctionEnd
        {0x80000001, poison, poison, poison}, {1.f / 65535.f, 32768.f / 65535.f, 0.f, 1.f}},
       {"NativeMetalVertexUnorm2Fractions", vk::Format::eR16G16Unorm,
        {0xc0004000, poison, poison, poison}, {16384.f / 65535.f, 49152.f / 65535.f, 0.f, 1.f}},
+      {"NativeMetalVertexUint8x4Boundaries", vk::Format::eR8G8B8A8Uint,
+       {0xff807f00, poison, poison, poison}, {0.f, 127.f, 128.f, 255.f}},
+      {"NativeMetalVertexUint8x4Mixed", vk::Format::eR8G8B8A8Uint,
+       {0x1391f52a, poison, poison, poison}, {42.f, 245.f, 145.f, 19.f}},
+      {"NativeMetalVertexUint32HighBit", vk::Format::eR32Uint,
+       {0x80000000, poison, poison, poison}, {2147483648.f, 0.f, 0.f, 1.f}},
+      {"NativeMetalVertexUint32Mixed", vk::Format::eR32Uint,
+       {0x00fedcba, poison, poison, poison}, {float(0x00fedcbau), 0.f, 0.f, 1.f}},
+      {"NativeMetalVertexUint16Maximum", vk::Format::eR16Uint,
+       {0xa55affff, poison, poison, poison}, {65535.f, 0.f, 0.f, 1.f}},
+      {"NativeMetalVertexUint16HighBit", vk::Format::eR16Uint,
+       {0x5aa58001, poison, poison, poison}, {32769.f, 0.f, 0.f, 1.f}},
+      {"NativeMetalVertexUint16x4Endpoints", vk::Format::eR16G16B16A16Uint,
+       {0xffff0000, 0x80007fff, poison, poison}, {0.f, 65535.f, 32767.f, 32768.f}},
+      {"NativeMetalVertexUint16x4ChannelOrder", vk::Format::eR16G16B16A16Uint,
+       {0x23458001, 0xfedcabcd, poison, poison}, {32769.f, 9029.f, 43981.f, 65244.f}},
+      {"NativeMetalVertexUint16x2Endpoints", vk::Format::eR16G16Uint,
+       {0xffff0000, poison, poison, poison}, {0.f, 65535.f, 0.f, 1.f}},
+      {"NativeMetalVertexUint16x2ChannelOrder", vk::Format::eR16G16Uint,
+       {0x12348001, poison, poison, poison}, {32769.f, 4660.f, 0.f, 1.f}},
   }};
   for (const auto &test : narrow_vertices) {
     const auto properties = m_physical_device.getFormatProperties(test.format);
@@ -280,12 +424,19 @@ OpFunctionEnd
     narrow.name = test.name;
     narrow.width = 8;
     narrow.vertex_color_format = test.format;
+    if (test.format == vk::Format::eR16G16B16A16Uint) {
+      narrow.vertex_color_location = 5;
+      narrow.vertex_color_offset_words = 8;
+      narrow.vertex_stride_words = 10;
+    }
     constexpr std::array<std::array<float, 2>, 3> positions{{
         {-1.f, -1.f}, {3.f, -1.f}, {-1.f, 3.f}}};
     for (const auto &position : positions) {
       narrow.vertices.push_back(std::bit_cast<u32>(position[0]));
       narrow.vertices.push_back(std::bit_cast<u32>(position[1]));
-      narrow.vertices.insert(narrow.vertices.end(), test.words.begin(), test.words.end());
+      narrow.vertices.insert(narrow.vertices.end(), narrow.vertex_color_offset_words - 2, poison);
+      const u32 color_words = narrow.vertex_stride_words - narrow.vertex_color_offset_words;
+      narrow.vertices.insert(narrow.vertices.end(), test.words.begin(), test.words.begin() + color_words);
     }
     const auto rendered = RenderFragment(narrow, fragment);
     Require(test.name, "readback size", rendered.size() == narrow.width * 4,
@@ -293,11 +444,11 @@ OpFunctionEnd
     for (size_t i = 0; i < rendered.size(); ++i) {
       Require(test.name, "vertex conversion readback",
               std::abs(std::bit_cast<float>(rendered[i]) - test.expected[i % 4]) < 0.000001f,
-              "half/UNORM conversion, missing components, vertex stride or padding differed");
+              "vertex component values, stride or padding differed");
     }
   }
   for (const auto format : {vk::Format::eR16G16Snorm, vk::Format::eR16G16Sscaled,
-                             vk::Format::eR16G16B16A16Snorm, vk::Format::eR16G16B16A16Sscaled}) {
+                             vk::Format::eR16G16B16A16Sscaled}) {
     Require(name, "unsupported vertex capability",
             !static_cast<bool>(m_physical_device.getFormatProperties(format).bufferFeatures &
                                vk::FormatFeatureFlagBits::eVertexBuffer),
@@ -406,6 +557,18 @@ OpFunctionEnd
   // may make native barycentric support appear to pass.
   const auto barycentric_vertex = BarycentricGpuVertex();
   if (m_barycentric_enabled) {
+    // The same guest program reads I,J from the VGPR pair supplied by either
+    // interpolation mode. At one sample both use the pixel-center coordinates.
+    for (const bool centroid : {false, true}) {
+      auto single = GraphicsPerspectiveSample(false);
+      if (centroid) {
+        single.name = "GraphicsPerspectiveCentroid1x";
+        single.pixel_perspective_sample_vgpr = UINT32_MAX;
+        single.pixel_perspective_centroid_vgpr = 0;
+      }
+      const auto compiled = CompileFragmentCase(single);
+      CompareGraphicsWords(single, RenderFragment(single, compiled));
+    }
     struct BarycentricGeometry {
       const char *name;
       bool clipped;
@@ -500,7 +663,13 @@ OpFunctionEnd
             "unsupported barycentric interface must fail before Metal compilation with a null module");
   };
   if (m_barycentric_enabled) {
-    require_rejected(m_device, "PerVertexKHR admission", BarycentricGpuFragment(false, true));
+    // The Metal bridge uses the same hardware mesh assembly path for both
+    // interfaces. Raw corners do not require enabling Vulkan shaderCullDistance.
+    if (m_physical_device.getFeatures().shaderCullDistance) {
+      CheckNativeMetalRawCorners(*this);
+    } else {
+      require_rejected(m_device, "PerVertexKHR admission", BarycentricGpuFragment(false, true));
+    }
     require_rejected(m_device, "both barycentric builtins admission",
                      NativeMetalBarycentricAdmissionFixture("", true));
     require_rejected(m_device, "structured FragCoord admission",
@@ -510,7 +679,7 @@ OpFunctionEnd
     for (const char *interpolation : {"InterpolateAtCentroid", "InterpolateAtSample", "InterpolateAtOffset"})
       require_rejected(m_device, interpolation,
                        NativeMetalBarycentricAdmissionFixture("", false, interpolation));
-    std::printf("[host]    NativeMetalBarycentricAdmission ok (eight unsupported interfaces)\n");
+    std::printf("[host]    NativeMetalBarycentricAdmission ok (unsupported interfaces rejected)\n");
   }
   // Capability availability alone is insufficient: a second device deliberately
   // omits both the extension and its feature, while the main device stays enabled.

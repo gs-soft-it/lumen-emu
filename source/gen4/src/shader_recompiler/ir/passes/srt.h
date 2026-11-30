@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <exception>
 #include <boost/container/set.hpp>
 #include <boost/container/small_vector.hpp>
 #include "common/types.h"
@@ -13,8 +14,17 @@ struct Archive;
 
 namespace Shader {
 
+// Supplied by the caller on every walk, never embedded in serialized code.
+// 0 preserves the walker's historical unmapped-load zero result; 2 aborts
+// after capturing an exception, which is rethrown outside the JIT frame.
+struct SrtReadContext {
+    u32 PS4_SYSV_ABI (*prepare)(SrtReadContext*, VAddr, u64) noexcept;
+    const void* owner;
+    std::exception_ptr failure;
+};
+
 using PFN_SrtWalker = void PS4_SYSV_ABI (*)(const u32* /*user_data*/, u32* /*flat_dst*/,
-                                           u64* /*source_addresses*/);
+                                           u64* /*source_addresses*/, SrtReadContext*);
 PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size);
 
 struct PersistentSrtInfo {

@@ -21,8 +21,6 @@ namespace Libraries::VideoOut {
 struct VideoOutPort {
     SceVideoOutResolutionStatus resolution;
     std::array<VideoOutBuffer, MaxDisplayBuffers> buffer_slots;
-    std::array<u64, MaxDisplayBuffers> buffer_labels; // should be contiguous in memory
-    static_assert(sizeof(buffer_labels[0]) == 8u);
     std::array<BufferAttributeGroup, MaxDisplayBufferGroups> groups;
     FlipStatus flip_status;
     SceVideoOutVblankStatus vblank_status;
@@ -30,20 +28,11 @@ struct VideoOutPort {
     std::vector<Kernel::OrbisKernelEqueue> vblank_events;
     std::mutex vo_mutex;
     std::mutex port_mutex;
-    std::condition_variable vo_cv;
     std::condition_variable vblank_cv;
     int flip_rate = 0;
-    int prev_index = -1;
     bool is_open = false;
     bool is_hdr = false;
     FlipLabelTracker flip_labels;
-
-    s32 LabelIndex(const u64* address) const {
-        if (!IsVoLabel(address)) {
-            return -1;
-        }
-        return static_cast<s32>(address - &buffer_labels[0]);
-    }
 
     s32 FindFreeGroup() const {
         s32 index = 0;
@@ -51,22 +40,6 @@ struct VideoOutPort {
             index++;
         }
         return index;
-    }
-
-    bool IsVoLabel(const u64* address) const {
-        const u64* start = &buffer_labels[0];
-        const u64* end = &buffer_labels[MaxDisplayBuffers - 1];
-        return address >= start && address <= end;
-    }
-
-    void WaitVoLabel(auto&& pred) {
-        std::unique_lock lk{vo_mutex};
-        vo_cv.wait(lk, pred);
-    }
-
-    void SignalVoLabel() {
-        std::scoped_lock lk{vo_mutex};
-        vo_cv.notify_one();
     }
 
     [[nodiscard]] int NumRegisteredBuffers() const {
@@ -99,8 +72,7 @@ public:
     int ChangeBufferAttribute(VideoOutPort* port, s32 bufferIndex,
                               const BufferAttribute* attribute);
 
-    bool SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false,
-                    u64 lock_generation = FlipLabelTracker::kInvalidGeneration);
+    bool SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false);
 
 private:
     struct Request {
@@ -122,7 +94,6 @@ private:
     void SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop,
                             u64 lock_generation);
     void PresentThread(std::stop_token token);
-    void ApplyDueLabelRetirement();
 
     std::mutex mutex;
     std::condition_variable request_cv;

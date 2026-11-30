@@ -12,6 +12,7 @@
 
 #include <deque>
 #include <optional>
+#include <vector>
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 
@@ -81,6 +82,7 @@ public:
 constexpr Common::SlotId NULL_IMAGE_ID{0};
 
 class BlitHelper;
+class Buffer;
 
 struct Image {
     Image(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler, BlitHelper& blit_helper,
@@ -135,7 +137,8 @@ struct Image {
                   u64 offset, u64 download_size);
 
     void CopyImage(Image& src_image);
-    void CopyImageWithBuffer(Image& src_image, vk::Buffer buffer, u64 offset);
+    u64 CopyImageBufferSize(const Image& src_image) const;
+    void CopyImageWithBuffer(Image& src_image, Buffer& buffer, u64 offset = 0);
     void CopyMip(Image& src_image, u32 mip, u32 slice);
 
     void Resolve(Image& src_image, const VideoCore::SubresourceRange& mrt0_range,
@@ -154,6 +157,12 @@ public:
     vk::SampleCountFlags supported_samples = vk::SampleCountFlagBits::e1;
     ImageFlagBits flags = ImageFlagBits::Dirty;
     bool cpu_read_watched{};
+    bool stencil_current{};
+    bool stencil_modified{};
+    std::vector<u8> stencil_cpu_snapshot;
+    // The cache mutex guards CPU notifications. Rendering owns the snapshot and flags.
+    std::vector<std::pair<u32, u32>> stencil_cpu_writes;
+    bool stencil_cpu_accessed{};
     VAddr track_addr = 0;
     VAddr track_addr_end = 0;
     ImageId depth_id{};

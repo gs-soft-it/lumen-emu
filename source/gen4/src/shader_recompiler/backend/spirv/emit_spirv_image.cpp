@@ -85,7 +85,7 @@ Id LoadTexture(EmitContext& ctx, const EmitContext::TextureDefinition& texture) 
     return ctx.OpLoad(texture.image_type, pointer);
 }
 
-Id EmitImageHandle(EmitContext& ctx, Id, Id) {
+Id EmitImageHandle(EmitContext& ctx, Id, Id, Id) {
     UNREACHABLE_MSG("Unreachable instruction");
 }
 
@@ -192,8 +192,13 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod
     const Id image = LoadTexture(ctx, texture);
     const auto sharp = ctx.info.images[handle & 0xFFFF].GetSharp(ctx.info);
     const Id zero = ctx.u32_zero_value;
-    const auto mips{[&] { return has_mips ? ctx.OpImageQueryLevels(ctx.U32[1], image) : zero; }};
-    const bool uses_lod{texture.view_type != AmdGpu::ImageType::Color2DMsaa && !texture.is_storage};
+    const bool is_msaa = texture.view_type == AmdGpu::ImageType::Color2DMsaa ||
+                         texture.view_type == AmdGpu::ImageType::Color2DMsaaArray;
+    const auto mips{[&] {
+        return !has_mips ? zero : is_msaa ? ctx.ConstU32(1U)
+                                         : ctx.OpImageQueryLevels(ctx.U32[1], image);
+    }};
+    const bool uses_lod{!is_msaa && !texture.is_storage};
     const auto query{[&](Id type) {
         return uses_lod ? ctx.OpImageQuerySizeLod(type, image, lod)
                         : ctx.OpImageQuerySize(type, image);
@@ -212,6 +217,7 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod
     case AmdGpu::ImageType::Color2DMsaa:
         return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[2]), zero, mips());
     case AmdGpu::ImageType::Color2DArray:
+    case AmdGpu::ImageType::Color2DMsaaArray:
     case AmdGpu::ImageType::Color3D:
         return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[3]), mips());
     default:
@@ -251,7 +257,8 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod
     Id texel;
     if (!texture.is_storage) {
         const Id image = LoadTexture(ctx, texture);
-        if (texture.view_type != AmdGpu::ImageType::Color2DMsaa) {
+        if (texture.view_type != AmdGpu::ImageType::Color2DMsaa &&
+            texture.view_type != AmdGpu::ImageType::Color2DMsaaArray) {
             if (Sirit::ValidId(ms)) {
                 LOG_ERROR(Render_Recompiler, "image is not MS but ms operand is provided");
             }

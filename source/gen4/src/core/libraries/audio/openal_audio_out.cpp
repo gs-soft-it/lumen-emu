@@ -12,7 +12,7 @@
 #include <alext.h>
 #include <queue>
 #include "common/logging/log.h"
-#include "core/emulator_settings.h"
+#include "core/libraries/audio/output_gain.h"
 #include "core/libraries/audio/audioout.h"
 #include "core/libraries/audio/audioout_backend.h"
 #include "core/libraries/audio/openal_manager.h"
@@ -167,7 +167,7 @@ public:
             max_channel_gain = std::max(max_channel_gain, channel_gain);
         }
 
-        const float slider_gain = EmulatorSettings.GetVolumeSlider() * 0.01f;
+        const float slider_gain = OutputGain();
         const float total_gain = max_channel_gain * slider_gain;
 
         const float current = current_gain.load(std::memory_order_acquire);
@@ -255,7 +255,7 @@ private:
         }
 
         // Initialize current gain
-        current_gain.store(EmulatorSettings.GetVolumeSlider() * 0.01f, std::memory_order_relaxed);
+        current_gain.store(OutputGain(), std::memory_order_relaxed);
         alSourcef(source, AL_GAIN, current_gain.load(std::memory_order_relaxed));
 
         // Prime buffers with silence
@@ -332,7 +332,7 @@ private:
 
         last_volume_check_time = current_time;
 
-        const float config_volume = EmulatorSettings.GetVolumeSlider() * 0.01f;
+        const float config_volume = OutputGain();
         const float stored_gain = current_gain.load(std::memory_order_acquire);
 
         if (std::abs(config_volume - stored_gain) > VOLUME_EPSILON) {

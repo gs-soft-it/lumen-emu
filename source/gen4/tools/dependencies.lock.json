@@ -156,7 +156,6 @@
       "url": "https://github.com/shadexternals/libressl",
       "platforms": [
         "macos",
-        "android",
         "windows"
       ]
     },
@@ -185,7 +184,8 @@
       "commit": "068ff080b369adfac81509f9b57b2afabaf82dc5",
       "url": "https://github.com/Mbed-TLS/mbedtls.git",
       "platforms": [
-        "ios"
+        "ios",
+        "android"
       ]
     },
     {

@@ -75,8 +75,12 @@ struct Mapping {
         CHECK(Address() >= 0x100000000ULL && Address() + size <= 0x900000000ULL);
     }
 #else
-    unsigned char* base{static_cast<unsigned char*>(mmap(nullptr,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0))};
-    Mapping() { CHECK(base != MAP_FAILED); }
+    unsigned char* base{};
+    explicit Mapping(std::uintptr_t hint = 0)
+        : base{static_cast<unsigned char*>(mmap(reinterpret_cast<void*>(hint), size,
+                PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0))} {
+        CHECK(base != MAP_FAILED);
+    }
 #endif
     ~Mapping() { CHECK(munmap(base,size)==0); }
     std::uintptr_t Address() const { return reinterpret_cast<std::uintptr_t>(base); }
@@ -142,10 +146,40 @@ std::binary_semaphore wait_release{0};
 std::binary_semaphore callback_publication{0};
 bool publish_during_callback{};
 #ifdef LUMEN_GEN4_DIRECT_FEX
+bool signal_wait_blocked{};
 std::uint64_t AwaitSignal(std::uint64_t address) {
     auto* words = reinterpret_cast<std::uint64_t*>(address);
+    // Exercise the empty boundary repeatedly before the sender can queue a
+    // signal. This must not invoke the guest handler or alter HLE state.
+    for (unsigned i = 0; i < 256; ++i) {
+        Core::Fex::FlushPendingGuestOrbisSignal();
+        CHECK(words[1] == 0);
+    }
+    sigset_t previous_mask{};
+    if (signal_wait_blocked) {
+        sigset_t blocked{};
+        CHECK(sigemptyset(&blocked) == 0);
+        CHECK(sigaddset(&blocked, SIGUSR1) == 0);
+        CHECK(pthread_sigmask(SIG_BLOCK, &blocked, &previous_mask) == 0);
+    }
     std::atomic_ref{words[0]}.store(1, std::memory_order_release);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    if (signal_wait_blocked) {
+        while (std::atomic_ref{words[3]}.load(std::memory_order_acquire) == 0) {
+            Core::Fex::FlushPendingGuestOrbisSignal();
+            CHECK(words[1] == 0);
+            CHECK(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+        sigset_t pending{};
+        CHECK(sigpending(&pending) == 0);
+        CHECK(sigismember(&pending, SIGUSR1) == 1);
+        for (unsigned i = 0; i < 256; ++i) {
+            Core::Fex::FlushPendingGuestOrbisSignal();
+            CHECK(words[1] == 0);
+        }
+        CHECK(pthread_sigmask(SIG_SETMASK, &previous_mask, nullptr) == 0);
+    }
     while (std::atomic_ref{words[1]}.load(std::memory_order_acquire) == 0) {
         Core::Fex::FlushPendingGuestOrbisSignal();
         CHECK(std::chrono::steady_clock::now() < deadline);
@@ -450,11 +484,34 @@ int main() {
     const auto signalStateVeneer = makeVeneer(signalStateScale);
 #endif
     fixture.ranges=veneers.GetExecutableRanges();
-    Mapping code,stack,tls;
+    Mapping code, tls;
+#if defined(__APPLE__) && defined(LUMEN_GEN4_DIRECT_FEX)
+    // Exercise deferred delivery on a guest stack above the native GPU carveout.
+    Mapping stack{0x9000000000ULL};
+    CHECK(stack.Address() >= 0x9000000000ULL);
+#else
+    Mapping stack;
+#endif
     fixture.ranges.push_back({code.Address(),code.size,true,false});
     fixture.ranges.push_back({stack.Address(),stack.size,false,true});
     fixture.ranges.push_back({tls.Address(),tls.size,false,true});
     GuestCpu::HleGuestBridge bridge{*registry,Fixture::Access,&fixture,nullptr,nullptr,Fixture::Executable,&fixture};
+#if defined(__ANDROID__) && defined(LUMEN_GEN4_DIRECT_FEX)
+    {
+        GuestCpu::HleCallRegistry failures;
+        GuestCpu::HleGuestBridge failure_bridge{failures, Fixture::Access, &fixture, nullptr, nullptr,
+                                                Fixture::Executable, &fixture};
+        auto missing = failures.Register(GuestCpu::MakeUnsupportedHleCallAdapter(), "missing.service");
+        GuestCpu::HleCallFrame frame{};
+        frame.operation = missing->Operation();
+        const auto known = std::get<Fex::EngineFailure>(failure_bridge.Invoke(frame));
+        frame.operation = UINT64_MAX;
+        const auto unknown = std::get<Fex::EngineFailure>(failure_bridge.Invoke(frame));
+        CHECK(known.Error == ENOSYS && unknown.Error == ENOSYS);
+        CHECK(known.FailedHleOperation == missing->Operation());
+        CHECK(unknown.FailedHleOperation == UINT64_MAX);
+    }
+#endif
     auto created=Fex::GuestEngine::Create(bridge); CHECK(std::holds_alternative<std::unique_ptr<Fex::GuestEngine>>(created));
     auto owned=std::move(std::get<std::unique_ptr<Fex::GuestEngine>>(created)); engine=owned.get();
 #ifdef LUMEN_GEN4_DIRECT_FEX
@@ -681,6 +738,18 @@ int main() {
     constexpr std::array<unsigned char,11> flagsCode{0x48,0x31,0xc0,0x48,0x83,0xe8,1,0xf9,0x90,0x90,0xc3};
     const auto flags=run(flagsCode); CHECK((flags.Rflags & 0x81)==0x81);
 #if defined(__APPLE__) && defined(LUMEN_GEN4_DIRECT_FEX)
+    // Apple hosts expose a virtual TSC_AUX shared by RDTSCP and RDPID.
+    constexpr unsigned char timestamp[] = {0x0f, 0x01, 0xf9, 0xc3}; // rdtscp; ret
+    constexpr unsigned char processorId[] = {0xf3, 0x0f, 0xc7, 0xf8, 0xc3}; // rdpid eax; ret
+    const auto firstTimestamp = run(timestamp);
+    const auto secondTimestamp = run(timestamp);
+    const auto firstTicks = (firstTimestamp.Gpr[2] << 32) | firstTimestamp.Gpr[0];
+    const auto secondTicks = (secondTimestamp.Gpr[2] << 32) | secondTimestamp.Gpr[0];
+    CHECK(firstTicks > 0 && secondTicks > firstTicks);
+    CHECK(firstTimestamp.Gpr[1] == secondTimestamp.Gpr[1]);
+    CHECK(run(processorId).Gpr[0] == firstTimestamp.Gpr[1]);
+    std::puts("darwin-rdtscp-rdpid=PASS counter and virtual processor ID");
+
     // An actual unaligned LSE compare/exchange enters the Darwin SIGBUS
     // patcher. It must publish patched JIT instructions under per-thread W^X
     // and resume the x86 operation without touching neighboring guest bytes.
@@ -775,6 +844,17 @@ int main() {
     const auto displacement = signalCode.size(); signalCode.resize(displacement + 4);
     std::memcpy(signalCode.data() + displacement, &r12Offset, 4);
     signalCode.insert(signalCode.end(), {0x48, 0x89, 0x48, 8, 0xc3});
+#ifdef LUMEN_GEN4_DIRECT_FEX
+    sigset_t signal_set{}, original_mask{};
+    CHECK(sigemptyset(&signal_set) == 0);
+    CHECK(sigaddset(&signal_set, SIGUSR1) == 0);
+    CHECK(pthread_sigmask(SIG_UNBLOCK, &signal_set, &original_mask) == 0);
+    // Repeated real cross-thread arrival races with the empty polling path;
+    // the final run keeps SIGUSR1 pending in the host kernel until unblocked.
+    for (unsigned attempt = 0; attempt < 9; ++attempt) {
+        signal_wait_blocked = attempt == 8;
+        std::memset(tls.base, 0, tls.size);
+#endif
     std::thread sender([&] {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
         auto& entered = *reinterpret_cast<std::uint64_t*>(tls.base);
@@ -784,13 +864,14 @@ int main() {
         }
 #ifdef LUMEN_GEN4_DIRECT_FEX
         CHECK(pthread_kill(std::bit_cast<pthread_t>(host_thread), SIGUSR1) == 0);
+        std::atomic_ref{*reinterpret_cast<std::uint64_t*>(tls.base + 24)}.store(
+            1, std::memory_order_release);
 #else
         CHECK(Fex::SendGuestOrbisSignal(host_thread, SIGUSR1, 30, signal_callback) == 0);
 #endif
     });
     const auto signalResult = run(signalCode);
     sender.join();
-    CHECK(sigaction(SIGUSR1, &old_signal_action, nullptr) == 0);
     CHECK(signalResult.Gpr[0] == 0x1234567 && signalResult.Gpr[12] == 0xfedcba9876543210ULL);
     CHECK(*reinterpret_cast<std::uint64_t*>(tls.base + 8) == 30);
 #ifdef LUMEN_GEN4_DIRECT_FEX
@@ -798,6 +879,13 @@ int main() {
 #else
     CHECK(*reinterpret_cast<std::uint64_t*>(tls.base + 16) == 0xfedcba9876543210ULL);
 #endif
+#ifdef LUMEN_GEN4_DIRECT_FEX
+    }
+    signal_wait_blocked = false;
+    CHECK(pthread_sigmask(SIG_SETMASK, &original_mask, nullptr) == 0);
+    std::puts("signal-boundary=PASS empty-polls arrival-race host-blocked-unblocked delivery-return");
+#endif
+    CHECK(sigaction(SIGUSR1, &old_signal_action, nullptr) == 0);
     CHECK(std::holds_alternative<bool>(engine->Shutdown()));
 #if defined(LUMEN_GEN4_DIRECT_FEX) && defined(__APPLE__)
     std::puts("Gen4GuestRuntimeTest: PASS direct-fex Darwin registry=65535 hle-gp=7 hle-simd=1 nested=1 callback-gp=7 mixed-callback=2 xmm-bounds=1 tls=1 flags=1 invalidation=1 signal-hle-boundary=1; signal-tight-loop=unsupported");

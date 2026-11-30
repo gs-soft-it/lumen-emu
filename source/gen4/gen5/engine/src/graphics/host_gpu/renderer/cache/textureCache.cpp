@@ -232,8 +232,9 @@ void TextureCache::RegisterImage(ImageId id) {
 	if (!ImagePageTable::TryGetPageRange(image.info.data.address, image.info.data.size, pages)) {
 		EXIT("TextureCache: image registration is outside the guest address space\n");
 	}
-	ForEachPage(image.info.data.address, image.info.data.size, [this, id](uint64_t page) {
-		m_image_page_table[page].push_back(id);
+	const ImagePageEntry entry {image.info.data.address, image.info.data.size, id};
+	ForEachPage(entry.address, entry.size, [this, entry](uint64_t page) {
+		m_image_page_table[page].entries.push_back(entry);
 	});
 	image.registered = true;
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
@@ -250,9 +251,10 @@ void TextureCache::UnregisterImage(ImageId id) {
 	if (!ImagePageTable::TryGetPageRange(image.info.data.address, image.info.data.size, pages)) {
 		EXIT("TextureCache: registered image is outside the guest address space\n");
 	}
-	ForEachPage(image.info.data.address, image.info.data.size, [this, id](uint64_t page) {
-		auto* owners = m_image_page_table.Find(page);
-		if (owners == nullptr || !owners->Erase(id)) {
+	const ImagePageEntry entry {image.info.data.address, image.info.data.size, id};
+	ForEachPage(entry.address, entry.size, [this, entry](uint64_t page) {
+		auto* bucket = m_image_page_table.Find(page);
+		if (bucket == nullptr || !bucket->entries.Erase(entry)) {
 			EXIT("TextureCache: image missing from page owner index\n");
 		}
 	});
@@ -440,29 +442,18 @@ TextureCache::ImageIds TextureCache::FindImagesInRegion(uint64_t address, uint64
 		return {};
 	}
 
-	uint32_t query_epoch = ++m_image_query_epoch;
-	if (query_epoch == 0) {
-		m_slot_images.ForEach([](ImageId, const Image& image) { image.query_epoch = 0; });
-		query_epoch = ++m_image_query_epoch;
-	}
-
+	// A spanning image is considered only on the first coarse page shared with
+	// the query. Its full guest range also distinguishes byte and 4 KiB aliases.
 	ImageIds result;
 	ForEachPage(address, size, [&](uint64_t page) {
-		const auto* owners = m_image_page_table.Find(page);
-		if (owners == nullptr) {
-			return;
-		}
-		owners->ForEach([&](ImageId id) {
-			auto* image = m_slot_images.try_get(id);
-			if (image == nullptr) {
-				return;
-			}
-			if (image->query_epoch == query_epoch) {
-				return;
-			}
-			image->query_epoch = query_epoch;
-			if (image->Overlaps(address, size, page_overlap)) {
-				result.push_back(id);
+		const auto* bucket = m_image_page_table.Find(page);
+		if (bucket == nullptr) return;
+		bucket->entries.ForEach([&](const ImagePageEntry& entry) {
+			if (page != std::max<uint64_t>(pages.first, entry.address >> ImagePageTable::kPageBits)) return;
+			const bool overlaps = page_overlap ? ImagePageRangesOverlap(entry.address, entry.size, address, size)
+			                                   : ImageRangeOverlaps(entry.address, entry.size, address, size);
+			if (overlaps && m_slot_images.try_get(entry.id) != nullptr) {
+				result.push_back(entry.id);
 			}
 		});
 	});
@@ -598,8 +589,14 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	}
 	const bool source_depth = source.info.IsDepth();
 	const bool dest_depth   = destination.info.IsDepth();
+	// An expanded BC image can expose 4 texels of a block whose source
+	// mip exposes only 1 or 2. Vulkan requires separate transfer extents.
+	const bool different_block_edges =
+	    source.info.IsBlock() && destination.info.IsBlock() &&
+	    (source.backing.extent.width != destination.backing.extent.width ||
+	     source.backing.extent.height != destination.backing.extent.height);
 	const bool direct_copy =
-	    source.info.GetColorTransform() == destination.info.GetColorTransform() &&
+	    !different_block_edges && source.info.GetColorTransform() == destination.info.GetColorTransform() &&
 	    (source.backing.image_type == destination.backing.image_type ||
 	     (source.backing.image_type != vk::ImageType::e1D &&
 	      destination.backing.image_type != vk::ImageType::e1D)) &&
@@ -814,9 +811,8 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		return {merged_id};
 	}
 	auto&      cached       = *owner;
-	const auto current_tick = m_scheduler.CurrentTick();
 	const bool safe_to_delete =
-	    current_tick - std::min(current_tick, cached.tick_accessed_last) > NumFramesBeforeRemoval;
+	    m_gc_tick - cached.tick_accessed_last > NumFramesBeforeRemoval;
 
 	const uint32_t requested_block = requested.bytes_per_block * requested.samples;
 	const uint32_t cached_block    = cached.info.bytes_per_block * cached.info.samples;
@@ -903,22 +899,18 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		     static_cast<uint32_t>(cached.info.tile_mode));
 	}
 
-	const int32_t requested_mip = requested.MipOf(cached.info);
-	if (requested_mip >= 0) {
-		const int32_t layer = requested.SliceOf(cached.info, requested_mip);
-		return {cached_id, requested_mip, layer};
+	if (const auto view = requested.SubresourceOf(cached.info); view.mip >= 0) {
+		return {cached_id, view.mip, view.layer};
 	}
 
-	const int32_t mip = cached.info.MipOf(requested);
-	if (mip >= 0) {
-		const int32_t layer = cached.info.SliceOf(requested, mip);
+	if (const auto view = cached.info.SubresourceOf(requested); view.mip >= 0) {
 		if (!merged_id) {
 			return {ExpandImage(requested, cached_id)};
 		}
 		cached.binding.needs_rebind |= cached.binding.is_bound || cached.binding.is_target;
 		m_slot_images[merged_id].binding.is_target |= cached.binding.is_target;
-		CopyImageMip(merged_id, cached_id, static_cast<uint32_t>(mip),
-		             static_cast<uint32_t>(layer));
+		CopyImageMip(merged_id, cached_id, static_cast<uint32_t>(view.mip),
+		             static_cast<uint32_t>(view.layer));
 		FreeImage(cached_id);
 		return {merged_id};
 	}
@@ -936,11 +928,9 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 		source.binding.needs_rebind = true;
 	}
 	InitializeImage(expanded_id);
-	const int32_t mip = source.info.MipOf(info);
-	const int32_t layer = source.info.SliceOf(info, mip);
-	if (layer >= 0) {
-		CopyImageMip(expanded_id, source_id, static_cast<uint32_t>(mip),
-		             static_cast<uint32_t>(layer));
+	if (const auto view = source.info.SubresourceOf(info); view.mip >= 0) {
+		CopyImageMip(expanded_id, source_id, static_cast<uint32_t>(view.mip),
+		             static_cast<uint32_t>(view.layer));
 	} else {
 		CopyImage(expanded_id, source_id);
 	}
@@ -1089,6 +1079,12 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		EXIT("TextureCache: color view exceeds its native metadata slices\n");
 	}
 	const auto slice_size = range.size / layers;
+	// CMASK has exactly one materializable value, a register clear (0).
+	// A texture binding or an unsupported register format cannot consume it.
+	if (desc.info.metadata.kind == ImageMetadataKind::Cmask) {
+		vk::ClearColorValue clear {};
+		if (!DecodeColorClear(desc, 0, clear)) return;
+	}
 	if (Common::UniformMetadata::Enabled()) {
 		// Preflight every slice before recording any clear or expansion. The
 		// final unchanged generation is the logical metadata-read point, not a
@@ -1133,15 +1129,46 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		}
 		Common::RenderTiming::Add(Common::RenderTiming::Counter::UniformMetadataMisses);
 	}
-	// Finish native metadata writes before reading backing bytes. This can submit the scheduler,
-	// so discovery runs before final draw uploads and never holds the texture lock across it.
-	if (m_buffer_cache.IsRegionGpuModified(range.address, range.size)) {
-		Common::RenderTiming::ScopedReadbackOrigin origin(
-		    Common::RenderTiming::ReadbackOrigin::ColorMetadata);
-		m_buffer_cache.ReadMemory(range.address, range.size, false);
+	// Read only GPU-owned bytes needed for this view. A coherent edge with
+	// an unrecognized value, or two different coherent edges, proves that
+	// an entire slice cannot be a uniform materializable clear. An edge
+	// written by the GPU supplies no evidence until its bytes are downloaded.
+	const auto selected = range.address + slice_size * first;
+	const bool gpu_dirty = m_buffer_cache.HasGpuDirtyBytes(selected, slice_size * count);
+	uint64_t read_begin = 0, read_end = 0;
+	if (gpu_dirty) {
+		for (uint32_t slice = 0; slice < count; ++slice) {
+			const auto address = selected + slice_size * slice;
+			if (!m_buffer_cache.HasGpuDirtyBytes(address, slice_size)) continue;
+			uint8_t first_code = 0;
+			bool first_known = false, possible = true;
+			for (const auto edge : {address, address + slice_size - 1}) {
+				if (m_buffer_cache.HasGpuDirtyBytes(edge, 1)) continue;
+				uint8_t code = 0;
+				if (!LibKernel::Memory::TryReadBacking(edge, &code, 1))
+					EXIT("TextureCache: failed to read color metadata edge\n");
+				vk::ClearColorValue clear {};
+				if (!DecodeColorClear(desc, code, clear) || (first_known && first_code != code)) {
+					possible = false;
+					break;
+				}
+				first_code = code;
+				first_known = true;
+			}
+			if (!possible) continue;
+			if (!read_end) read_begin = address;
+			read_end = address + slice_size;
+		}
+		if (read_end) {
+			Common::RenderTiming::ScopedReadbackOrigin origin(Common::RenderTiming::ReadbackOrigin::ColorMetadata);
+			m_buffer_cache.ReadMemory(read_begin, read_end - read_begin, false);
+		}
 	}
 	for (uint32_t slice = 0; slice < count; slice++) {
-		const auto address = range.address + slice_size * (first + slice);
+		const auto address = selected + slice_size * slice;
+		// Dirty slices outside the batch already failed the coherent-edge test.
+		if (gpu_dirty && (address < read_begin || address >= read_end) &&
+		    m_buffer_cache.HasGpuDirtyBytes(address, slice_size)) continue;
 		uint8_t code = 0;
 		if (!LibKernel::Memory::TryReadBacking(address, &code, sizeof(code))) {
 			EXIT("TextureCache: failed to read color metadata backing\n");
@@ -1150,11 +1177,11 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		if (!DecodeColorClear(desc, code, clear.color)) {
 			continue;
 		}
-		std::vector<uint8_t> bytes(slice_size);
-		if (!LibKernel::Memory::TryReadBacking(address, bytes.data(), bytes.size())) {
+		bool uniform;
+		if (!LibKernel::Memory::TryCheckBackingByte(address, slice_size, code, uniform)) {
 			EXIT("TextureCache: failed to read color metadata slice\n");
 		}
-		if (!std::all_of(bytes.begin(), bytes.end(), [code](uint8_t byte) { return byte == code; })) {
+		if (!uniform) {
 			continue;
 		}
 		{
@@ -1177,9 +1204,10 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		// Publish the conversion's expanded keys without treating them as guest writes
 		// to overlapping image data. Invalidate the buffer before updating its backing.
 		if (desc.type != BindingType::VideoOut) {
-			std::fill(bytes.begin(), bytes.end(), uint8_t {0xff});
 			m_buffer_cache.InvalidateMemory(address, slice_size);
-			LibKernel::Memory::WriteBacking(address, bytes.data(), bytes.size());
+			if (!LibKernel::Memory::TryFillBacking(address, slice_size, 0xff)) {
+				EXIT("TextureCache: failed to expand color metadata slice\n");
+			}
 		}
 	}
 }
@@ -1208,6 +1236,16 @@ void TextureCache::RefreshImage(ImageId id) {
 	InitializeImage(id);
 }
 
+ImageId TextureCache::FindStencilPlane(ImageId depth_id, GuestRange range) const {
+	for (const auto id: m_slot_images[depth_id].stencil_ids) {
+		const auto* plane = m_slot_images.try_get(id);
+		if (plane && plane->registered && plane->depth_id == depth_id && plane->info.data == range) {
+			return id;
+		}
+	}
+	return {};
+}
+
 ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	if (!stencil.Valid()) {
 		EXIT("TextureCache: invalid stencil association range\n");
@@ -1217,12 +1255,14 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		EXIT("TextureCache: stencil association requires a depth/stencil image\n");
 	}
 
-	ImageId association {};
-	for (const auto id: FindImagesInRegion(stencil.address, stencil.size, false)) {
-		const auto owner = m_slot_images.try_get(id);
-		if (owner != nullptr && owner->info.data == stencil &&
-		    owner->info.extent == depth.info.extent) {
-			association = id;
+	ImageId association = FindStencilPlane(depth_id, stencil);
+	if (!association) {
+		for (const auto id: FindImagesInRegion(stencil.address, stencil.size, false)) {
+			const auto owner = m_slot_images.try_get(id);
+			if (owner != nullptr && owner->info.data == stencil &&
+			    owner->info.extent == depth.info.extent) {
+				association = id;
+			}
 		}
 	}
 	if (!association) {
@@ -1303,13 +1343,15 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		int32_t view_mip   = -1;
 		int32_t view_layer = -1;
 		if (!result) {
+			// Later candidates resolve against a view's container and keep its layout, so
+			// only a new view replaces the view's mip and layer.
 			for (const auto candidate: candidates) {
-				view_mip                = -1;
-				view_layer              = -1;
 				const auto& merged_info = result ? m_slot_images[result].info : desc.info;
 				const auto  overlap     = ResolveOverlap(merged_info, desc.type, candidate, result);
 				if (overlap.image) {
-					result     = overlap.image;
+					result = overlap.image;
+				}
+				if (overlap.mip >= 0) {
 					view_mip   = overlap.mip;
 					view_layer = overlap.layer;
 				}
@@ -1349,7 +1391,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		if (view_layer >= 0) {
 			desc.view_info.base_layer = static_cast<uint32_t>(view_layer);
 		}
-		image.tick_accessed_last = m_scheduler.CurrentTick();
+		image.tick_accessed_last = m_gc_tick;
 		TouchImage(image);
 	}
 	MaterializeColorClear(result, desc, metadata_base_layer);
@@ -1429,14 +1471,8 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	if (image.info.HasStencil() &&
 	    desc.info.data.address >= image.info.stencil.address &&
 	    desc.info.data.End() <= image.info.stencil.End()) {
-		for (const auto stencil_id:
-		     FindImagesInRegion(image.info.stencil.address, image.info.stencil.size, false)) {
-			const auto* stencil = m_slot_images.try_get(stencil_id);
-			if (stencil != nullptr && stencil->depth_id == id &&
-			    stencil->info.data == image.info.stencil) {
-				RefreshImage(stencil_id);
-				break;
-			}
+		if (const auto plane = FindStencilPlane(id, image.info.stencil)) {
+			RefreshImage(plane);
 		}
 	}
 	switch (desc.type) {
@@ -1450,7 +1486,8 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	return image.FindView(desc.view_info);
 }
 
-vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {
+vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc,
+    std::optional<std::array<uint32_t, 4>>* clear) {
 	if (desc.type != BindingType::RenderTarget) {
 		EXIT("TextureCache: invalid color-target binding\n");
 	}
@@ -1460,6 +1497,9 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 		EXIT("TextureCache: color target requires rediscovery before final acquisition\n");
 	}
 	TouchImage(image);
+	if (clear != nullptr) {
+		*clear = image.IsCpuDirty() || image.IsBufferModified() ? std::nullopt : image.full_color_clear;
+	}
 	image.MarkGpuModified();
 	image.usage.render_target = true;
 	RefreshImage(id);
@@ -1689,6 +1729,11 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		                                        &clear.depthStencil, 1, &native_range);
 	}
 	CommitGpuWrite(image);
+	if (full_image && range.aspectMask == vk::ImageAspectFlagBits::eColor) {
+		std::array<uint32_t, 4> components;
+		std::copy_n(clear.color.uint32.data(), components.size(), components.begin());
+		image.full_color_clear = components;
+	}
 }
 
 void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
@@ -1842,13 +1887,11 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 		return false;
 	}
 	const auto range    = image.info.data;
-	auto&      download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download);
-	auto [mapped, offset] =
-	    download.Map(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
-	if (mapped == nullptr) {
-		EXIT("TextureCache: failed to map reusable download buffer\n");
-	}
-	download.Commit();
+	auto storage = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download).MapDownload(
+	    range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
+	auto& download = *storage.buffer;
+	auto* mapped = storage.mapped;
+	const auto offset = storage.offset;
 	if (!LibKernel::Memory::TryReadBacking(range.address, mapped, range.size)) {
 		return false;
 	}
@@ -1869,8 +1912,9 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                                               1, &barrier, 0, nullptr);
-	m_scheduler.DeferPriorityOperation([&download, range, mapped, offset] {
-		download.Invalidate(offset, range.size);
+	m_scheduler.DeferPriorityOperation([storage = std::move(storage), range] {
+		storage.buffer->Invalidate(storage.offset, range.size);
+		auto* mapped = storage.mapped;
 		LibKernel::Memory::WriteBacking(range.address, mapped, range.size);
 	});
 	return true;
@@ -2009,33 +2053,35 @@ void TextureCache::RunGarbageCollector() {
 		size_t         deletions = aggressive ? 40 : pressured ? 20 : 10;
 		std::vector<ImageId> candidates;
 		candidates.reserve(deletions);
-		// Deleting depth recursively deletes its stencil association, so finish LRU traversal
-		// first.
+		size_t candidate_images = 0;
+		// Retiring a depth owner also retires its stencil associations. Reserve
+		// the corresponding slots in the budget before changing the LRU list.
 		m_lru_cache.ForEachItemBelow(*cutoff, [&](ImageId id) {
+			const auto* owner = m_slot_images.try_get(id);
+			if (owner == nullptr || !owner->registered || owner->depth_id) {
+				return false;
+			}
+			if (owner->SafeToDownload() &&
+			    (!pressured || (owner->info.IsTiled() && owner->info.HasStencil()) ||
+			     !CanDownload(*owner))) {
+				return false;
+			}
 			candidates.push_back(id);
-			return candidates.size() == deletions;
+			candidate_images += 1 + owner->stencil_ids.size();
+			return candidate_images >= deletions;
 		});
 		for (const auto id: candidates) {
 			if (deletions == 0) {
 				break;
 			}
-			--deletions;
-			auto owner = m_slot_images.try_get(id);
-			if (owner == nullptr || !owner->registered || owner->depth_id) {
+			const auto* owner = m_slot_images.try_get(id);
+			if (owner == nullptr || !owner->registered || (owner->SafeToDownload() && !pressured)) {
 				continue;
 			}
-			if (owner->IsGpuModified()) {
-				const bool safe = owner->SafeToDownload();
-				if (safe && owner->info.IsTiled()) {
-					continue;
-				}
-				if (safe && !pressured) {
-					continue;
-				}
-				if (safe && !DownloadImageMemory(id)) {
-					continue;
-				}
+			if (owner->SafeToDownload() && !DownloadImageMemory(id)) {
+				continue;
 			}
+			deletions -= std::min(deletions, 1 + owner->stencil_ids.size());
 			FreeImage(id);
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 			if (m_total_used_memory < m_critical_gc_memory && aggressive) {

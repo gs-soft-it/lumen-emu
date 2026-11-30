@@ -217,6 +217,13 @@ void TestEventExtraction(const std::filesystem::path &directory) {
             {{"counter", uint64_t{10}}, {"counterBase", uint64_t{101}}}) ==
             std::vector<int>({1, 2}),
         "one event can unlock multiple mapped trophies");
+  package.event_rules["ALIASES"] = {{20, "large", false}, {10, "zero", false},
+                                    {10, "large", false}, {10, "zero", false},
+                                    {30, "small", true}};
+  Check(Trophies::FindUdsTrophies(package, "ALIASES",
+                                  {{"zero", uint64_t{0}}, {"large", UINT64_MAX},
+                                   {"small", uint32_t{0}}}) == std::vector<int>({1, 2, 3}),
+        "multiple rules for one stat preserve all values and emit each trophy in ID order");
   Check(Trophies::FindUdsTrophies(
             package, "TIME", {{"seconds", uint32_t{5}}}) == std::vector<int>{3},
         "less-equal condition accepts its boundary");

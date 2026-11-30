@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <span>
+
 #include "common/types.h"
 #include "core/libraries/kernel/equeue.h"
 
@@ -13,6 +15,9 @@ class SymbolsResolver;
 namespace Libraries::GnmDriver {
 
 using namespace Kernel;
+
+// Returns immutable host storage only for the exact start of a GNM embedded shader.
+std::span<const u32> GetEmbeddedShaderCode(VAddr address);
 
 s32 PS4_SYSV_ABI sceGnmAddEqEvent(OrbisKernelEqueue eq, u64 id, void* udata);
 int PS4_SYSV_ABI sceGnmAreSubmitsAllowed();

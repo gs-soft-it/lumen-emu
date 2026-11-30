@@ -380,10 +380,7 @@ static ImageViewInfo TextureViewInfo(const ShaderRecompiler::IR::ImageResource& 
 		EXIT("texture minimum LOD exceeds last mip level: min_lod=%u last_level=%u\n",
 		     descriptor.MinLod(), descriptor.LastLevel());
 	}
-	const auto base_lod = view.base_level * 256u;
-	if (descriptor.MinLod() > base_lod) {
-		view.min_lod = descriptor.MinLod() - base_lod;
-	}
+	if (!resource.sampler_min_lod) view.min_lod = descriptor.RelativeMinLod();
 	view.usage = storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlagBits::eSampled;
 	view.mapping =
 	    storage || surface_format.conversion_format != Prospero::BufferFormat::kInvalid
@@ -700,19 +697,21 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	return {id, nullptr, std::move(desc)};
 }
 
-static vk::Sampler NativeSampler(RenderContext&                       context,
-                                 const ShaderRecompiler::IR::CompiledShaderInfo& program,
-                                 uint32_t index,
-                                 const ShaderRecompiler::IR::DescriptorValue& value) {
-	auto        descriptor = DecodeNativeDescriptor<ShaderSamplerResource>(value);
-	const auto& sampler = program.info.samplers[index];
+static vk::Sampler NativeSampler(RenderContext& context, const ShaderStageRuntime& runtime, uint32_t index) {
+	const auto& sampler = runtime.program->info.samplers[index];
+	auto descriptor = DecodeNativeDescriptor<ShaderSamplerResource>(runtime.resources->samplers[sampler.snapshot_index]);
 	if (!sampler.depth_compare) {
 		descriptor.fields[0] &= ~(0x7u << 12u);
 	}
 	if (sampler.force_point_filtering) {
 		descriptor.SetPointFiltering();
 	}
-	return context.GetSamplerCache().GetSampler(descriptor, sampler.integer_border);
+	uint16_t image_min_lod = 0;
+	if (sampler.image_min_lod_source != ShaderRecompiler::IR::ImageResource::NoIndirectImage) {
+		const auto& image = runtime.resources->images[sampler.image_min_lod_source];
+		image_min_lod = DecodeNativeDescriptor<ShaderTextureResource>(image).RelativeMinLod();
+	}
+	return context.GetSamplerCache().GetSampler(descriptor, sampler.integer_border, image_min_lod);
 }
 
 static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
@@ -778,8 +777,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	}
 	prepared.samplers.reserve(program.info.samplers.size());
 	for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
-		prepared.samplers.push_back(NativeSampler(
-		    m_context, program, i, snapshot.samplers[program.info.samplers[i].snapshot_index]));
+		prepared.samplers.push_back(NativeSampler(m_context, runtime, i));
 	}
 	prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
 	for (const auto reg: program.info.user_data_registers) {
@@ -913,6 +911,18 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			}
 			binding.image_view = binding.mip_views.front();
 		} else {
+			if (binding.desc.view_info.min_lod && !m_context.GetGraphics().image_view_min_lod_enabled) {
+				for (const auto& pair: program.info.sampled_pairs) {
+					if (pair.image != i) continue;
+					const auto& sampler = program.info.samplers[pair.sampler];
+					const auto value = DecodeNativeDescriptor<ShaderSamplerResource>(snapshot.samplers[sampler.snapshot_index]);
+					LOGF("image view minimum LOD not resolved: shader=%016" PRIx64 " pc=0x%x "
+					     "image=%u sampler=%u floor=%u mag=%u min=%u mip=%u lod=%u..%u unnormalized=%u\n",
+					     program.shader_hash, pair.first_use_pc, i, pair.sampler, binding.desc.view_info.min_lod,
+					     value.XyMagFilter(), value.XyMinFilter(), value.MipFilter(), value.MinLod(),
+					     value.MaxLod(), value.ForceUnormCoords());
+				}
+			}
 			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
 		}
 		auto&      image   = texture_cache.GetImage(binding.image_id);

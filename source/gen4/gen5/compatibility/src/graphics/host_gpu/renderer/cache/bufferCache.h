@@ -41,6 +41,8 @@ public:
 	static constexpr uint64_t BDA_PAGETABLE_SIZE =
 	    CACHING_NUMPAGES * sizeof(vk::DeviceAddress);
 
+	static constexpr uint64_t BDA_FAULT_BUFFER_SIZE = CACHING_NUMPAGES / 8;
+
 	static constexpr uint64_t PageIndex(uint64_t address) {
 		return (address < LOWER_ADDRESS_SIZE
 		            ? address

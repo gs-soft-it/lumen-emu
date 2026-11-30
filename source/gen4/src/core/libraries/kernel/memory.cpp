@@ -28,6 +28,12 @@ u64 PS4_SYSV_ABI sceKernelGetDirectMemorySize() {
     return memory->GetTotalDirectSize();
 }
 
+s32 PS4_SYSV_ABI sceKernelGetPageTableStats(s32* cpu_total, s32* cpu_available,
+                                          s32* gpu_total, s32* gpu_available) {
+    return Core::Memory::Instance()->GetPageTableStats(cpu_total, cpu_available,
+                                                      gpu_total, gpu_available);
+}
+
 s32 PS4_SYSV_ABI sceKernelEnableDmemAliasing() {
     LOG_DEBUG(Kernel_Vmm, "called");
     g_alias_dmem = true;
@@ -511,8 +517,7 @@ s32 PS4_SYSV_ABI sceKernelSetVirtualRangeName(const void* addr, u64 len, const c
     }
 
     auto* memory = Core::Memory::Instance();
-    memory->NameVirtualRange(std::bit_cast<VAddr>(addr), len, name);
-    return ORBIS_OK;
+    return memory->NameVirtualRange(std::bit_cast<VAddr>(addr), len, name);
 }
 
 s32 PS4_SYSV_ABI sceKernelMemoryPoolExpand(u64 searchStart, u64 searchEnd, u64 len, u64 alignment,
@@ -861,6 +866,7 @@ void RegisterMemory(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("rVjRvHJ0X6c", "libkernel", 1, "libkernel", sceKernelVirtualQuery);
     LIB_FUNCTION("7oxv3PPCumo", "libkernel", 1, "libkernel", sceKernelReserveVirtualRange);
     LIB_FUNCTION("BC+OG5m9+bw", "libkernel", 1, "libkernel", sceKernelGetDirectMemoryType);
+    LIB_FUNCTION("tZ2yplY8MBY", "libkernel", 1, "libkernel", sceKernelGetPageTableStats);
     LIB_FUNCTION("pO96TwzOm5E", "libkernel", 1, "libkernel", sceKernelGetDirectMemorySize);
     LIB_FUNCTION("yDBwVAolDgg", "libkernel", 1, "libkernel", sceKernelIsStack);
     LIB_FUNCTION("jh+8XiK4LeE", "libkernel", 1, "libkernel", sceKernelIsAddressSanitizerEnabled);

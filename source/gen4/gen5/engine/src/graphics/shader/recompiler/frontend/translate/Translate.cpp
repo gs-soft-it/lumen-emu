@@ -1058,6 +1058,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	}
 
 	uint32_t vector_limit = 1u;
+	bool uses_wave_counter = false;
 	for (const auto& cfg_block: cfg.blocks) {
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			if (index >= decoded.instructions.size()) {
@@ -1068,6 +1069,9 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			if (IsCodeTableLoad(cfg, instruction.pc)) {
 				continue;
 			}
+			uses_wave_counter |= instruction.opcode == Decoder::Opcode::DS_APPEND ||
+			                     instruction.opcode == Decoder::Opcode::DS_CONSUME ||
+			                     instruction.opcode == Decoder::Opcode::DS_ORDERED_COUNT;
 			IncludeInstructionVectorRegisters(instruction, vector_limit);
 		}
 	}
@@ -1150,6 +1154,13 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			entry_ir.SetScalarMaskTag(reg, IR::U1(IR::Value(false)));
 		}
 		auto                 initial_exec  = IR::U1(IR::Value(true));
+		// Wave-relative pixel counters must rank and elect covered fragments. Host helper
+		// invocations can participate in subgroup votes but cannot perform atomics;
+		// a guest WQM instruction can subsequently expand this exact mask to quads.
+		if (options.stage == ShaderType::Pixel && uses_wave_counter) {
+			initial_exec = entry_ir.IEqual(builtin(IR::StageInputKind::HelperInvocation),
+			                                IR::U32(IR::Value(0u)));
+		}
 		uint32_t             total_threads = 0;
 		const auto*          workgroup = ShaderWorkgroupInput(options.stage, options.input_info);
 		if (workgroup != nullptr) {

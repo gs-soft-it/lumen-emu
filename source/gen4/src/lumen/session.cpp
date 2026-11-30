@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "lumen/session.h"
+#include "mobileVideoMode.h"
 #include "lumen/succi_benchmark.h"
 #include "lumen/fex_profile.h"
 #include "common/logging/log.h"
@@ -59,6 +60,10 @@ int RunSession(const SessionOptions& options, const std::function<void(bool, int
 #endif
     settings->SetWindowWidth(options.width);
     settings->SetWindowHeight(options.height);
+    if (MobileVideoMode::Is720p(options.width, options.height)) {
+        settings->SetInternalScreenWidth(options.width);
+        settings->SetInternalScreenHeight(options.height);
+    }
     settings->SetSysModulesDir(options.root / "sce_module");
     Common::Log::Setup("lumen-startup.log");
 #if defined(__ANDROID__) && defined(NDEBUG)

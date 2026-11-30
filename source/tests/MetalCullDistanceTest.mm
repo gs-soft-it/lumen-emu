@@ -6,6 +6,7 @@
 
 #include "../emulator/src/Graphics/Metal/MetalCullDistance.h"
 #include <simd/simd.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -58,7 +59,7 @@ std::vector<Vertex> FullscreenTriangles(uint32_t count)
 	return vertices;
 }
 
-int Run() API_AVAILABLE(macos(13.0), ios(16.0))
+int Run(uint32_t groupSize) API_AVAILABLE(macos(13.0), ios(16.0))
 {
 	id<MTLDevice> device = MTLCreateSystemDefaultDevice();
 	Check(MetalCullDistanceSupported(device), "Metal 3 cull-distance backend unavailable");
@@ -78,10 +79,20 @@ struct Captured
 	const std::vector<MetalCullOutputField> fields = {
 	    {"position", 0x80000000u, 0}, {"color", 0, 1}, {"cull", 0x80000004u, 0},
 	    {"clip", 0x80000003u, 0}, {"layer", 0x80000009u, 0}, {"viewport", 0x8000000au, 0}};
+	VkPhysicalDeviceMeshShaderPropertiesEXT limits {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
+	limits.maxMeshOutputMemorySize = 16 * 1024;
+	limits.maxMeshOutputVertices = limits.maxMeshOutputPrimitives = 256;
+	limits.maxMeshWorkGroupSize[0] = limits.maxMeshWorkGroupInvocations = 256;
+	Check(CanBatchMetalCull(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, sizeof(Vertex), 1, limits) &&
+	      !CanBatchMetalCull(VK_PRIMITIVE_TOPOLOGY_LINE_LIST, sizeof(Vertex), 0, limits) &&
+	      !CanBatchMetalCull(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 512, 0, limits) &&
+	      !CanBatchMetalCull(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, sizeof(Vertex), 37, limits),
+	      "triangle output budget includes per-vertex and per-primitive raw fields");
+	const bool batched = groupSize > 1;
 	MetalCullMeshShader shader;
 	std::string diagnostic;
 	const auto status = CreateMetalCullMeshShader(device, source, "Captured", fields,
-	    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, &shader, &diagnostic);
+	    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, &shader, &diagnostic, {}, batched);
 	Check(status == VK_SUCCESS, diagnostic.c_str());
 
 	NSError* error = nil;
@@ -95,20 +106,23 @@ struct Captured
 	    "}\n" options:nil error:&error];
 	Check(library != nil, error.localizedDescription.UTF8String);
 	MTLMeshRenderPipelineDescriptor* descriptor = [MTLMeshRenderPipelineDescriptor new];
-	descriptor.meshFunction = shader.function;
+	Check(shader.function != nil && (!batched || shader.batchedFunction != nil), "mesh function missing");
+	descriptor.meshFunction = batched ? shader.batchedFunction : shader.function;
 	descriptor.fragmentFunction = [library newFunctionWithName:@"fragment_main"];
-	descriptor.maxTotalThreadsPerMeshThreadgroup = 1;
+	descriptor.maxTotalThreadsPerMeshThreadgroup = groupSize;
 	descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
 	id<MTLRenderPipelineState> plain = [device newRenderPipelineStateWithMeshDescriptor:descriptor
 	    options:MTLPipelineOptionNone reflection:nil error:&error];
 	Check(plain != nil, error.localizedDescription.UTF8String);
+	Check(plain.meshThreadExecutionWidth >= groupSize, "mesh compaction requires a single SIMD group");
+	std::printf("MetalCullDistanceTest: %u primitive(s) per mesh group\n", groupSize);
 	const auto topologyPipeline = [&](VkPrimitiveTopology topology) {
 		MetalCullMeshShader topologyShader;
 		const auto result = CreateMetalCullMeshShader(device, source, "Captured", fields, topology,
-		    &topologyShader, &diagnostic);
+		    &topologyShader, &diagnostic, {}, batched);
 		Check(result == VK_SUCCESS, diagnostic.c_str());
 		MTLMeshRenderPipelineDescriptor* topologyDescriptor = [descriptor copy];
-		topologyDescriptor.meshFunction = topologyShader.function;
+		topologyDescriptor.meshFunction = batched ? topologyShader.batchedFunction : topologyShader.function;
 		id<MTLRenderPipelineState> native = [device newRenderPipelineStateWithMeshDescriptor:topologyDescriptor
 		    options:MTLPipelineOptionNone reflection:nil error:&error];
 		Check(native != nil, error.localizedDescription.UTF8String);
@@ -163,14 +177,21 @@ struct Captured
 		[encoder setMeshBuffer:captured offset:0 atIndex:kCullCaptureBufferIndex];
 		[encoder setMeshBuffer:dummy offset:0 atIndex:kCullIndexBufferIndex];
 		[encoder setMeshBuffer:dummy offset:0 atIndex:kCullPatchCountsBufferIndex];
-		const MetalCullDrawParams parameters {uint32_t(vertices.size()), MetalCullPrimitiveCount(topology, uint32_t(vertices.size())),
+		MetalCullDrawParams parameters {uint32_t(vertices.size()), MetalCullPrimitiveCount(topology, uint32_t(vertices.size())),
 		    firstPrimitive, flags};
-		[encoder setMeshBytes:&parameters length:sizeof(parameters) atIndex:kCullDrawParamsBufferIndex];
 		[encoder setFragmentBytes:&mode length:sizeof(mode) atIndex:0];
 		const MTLViewport viewports[2] = {{0, 0, splitViewports ? 8.0 : 16.0, 16, 0, 1}, {8, 0, 8, 16, 0, 1}};
 		[encoder setViewports:viewports count:2];
-		[encoder drawMeshThreadgroups:MTLSizeMake(parameters.primitiveCount, 1, 1)
-		    threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+		// Split after two groups to exercise the primitive base of a subsequent draw.
+		while (parameters.groupBase < parameters.primitiveCount)
+		{
+			const uint32_t primitives = std::min(groupSize * 2, parameters.primitiveCount - parameters.groupBase);
+			const uint32_t groups = (primitives + groupSize - 1) / groupSize;
+			[encoder setMeshBytes:&parameters length:sizeof(parameters) atIndex:kCullDrawParamsBufferIndex];
+			[encoder drawMeshThreadgroups:MTLSizeMake(groups, 1, 1)
+			    threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(groupSize, 1, 1)];
+			parameters.groupBase += primitives;
+		}
 		[encoder endEncoding];
 		[command commit];
 		[command waitUntilCompleted];
@@ -290,6 +311,25 @@ struct Captured
 		Passed(valid, topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ?
 		    "strip opposite winding culls both primitives" : "fan opposite winding culls both primitives");
 	}
+	vertices = FullscreenTriangles(19);
+	std::array<uint8_t, Width * Height> expectedIds {};
+	for (uint32_t primitive = 0; primitive < 19; ++primitive)
+	{
+		// Place one sample inside each triangle to check every survivor and culled slot.
+		const float x = 2.0f * (primitive % Width) / Width - 1.0f;
+		const float y = 1.0f - 2.0f * (primitive / Width) / Height;
+		vertices[primitive * 3].position = {x, y, 0, 1};
+		vertices[primitive * 3 + 1].position = {x + 3.0f / Width, y, 0, 1};
+		vertices[primitive * 3 + 2].position = {x, y - 3.0f / Height, 0, 1};
+		const bool hidden = primitive % 3 == 0 || (primitive >= 8 && primitive < 16) || primitive == 18;
+		for (uint32_t v = 0; v < 3; ++v) vertices[primitive * 3 + v].cull[0] = hidden ? -1.0f : 1.0f;
+		if (!hidden) expectedIds[primitive] = 13 + primitive;
+	}
+	render(vertices, 0, 1, false, 13);
+	valid = true;
+	for (uint32_t pixel = 0; pixel < Width * Height; ++pixel)
+		valid &= pixels[pixel * 4] == expectedIds[pixel] && pixels[pixel * 4 + 3] == (expectedIds[pixel] ? 255 : 0);
+	Passed(valid, "mixed visibility, fully culled group and partial final group");
 	return 0;
 }
 } // namespace
@@ -298,7 +338,12 @@ int main()
 {
 	@autoreleasepool
 	{
-		if (@available(macOS 13.0, iOS 16.0, *)) return Run();
+		if (@available(macOS 13.0, iOS 16.0, *))
+		{
+			const int scalar = Run(1);
+			if (scalar != 0 || ![MTLCreateSystemDefaultDevice() supportsFamily:MTLGPUFamilyApple7]) return scalar;
+			return Run(Lumen::MetalVulkan::kCullPrimitivesPerGroup);
+		}
 		std::fprintf(stderr, "MetalCullDistanceTest requires Metal 3 / macOS 13 or newer\n");
 		return 1;
 	}

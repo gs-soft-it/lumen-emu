@@ -5,13 +5,18 @@
 
 #include <variant>
 #include <tsl/robin_map.h>
+#include "common/assert.h"
+#include "core/libraries/gnmdriver/gnmdriver.h"
 #include "shader_recompiler/profile.h"
+#include "shader_recompiler/geometry_passthrough.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/specialization.h"
+#include "video_core/amdgpu/regs_shader.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_driver_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
+#include "video_core/shader_program_key.h"
 
 template <>
 struct std::hash<vk::ShaderModule> {
@@ -42,6 +47,9 @@ struct Program {
     struct Module {
         vk::ShaderModule module;
         Shader::StageSpecialization spec;
+        // The first retained variant uses Program::info. Further variants keep
+        // their own stable allocation, independent of ModuleList relocation.
+        std::unique_ptr<Shader::Info> owned_info;
     };
     static constexpr size_t MaxPermutations = 8;
     using ModuleList = boost::container::small_vector<Module, MaxPermutations>;
@@ -53,14 +61,23 @@ struct Program {
     Program(Shader::Stage stage, Shader::LogicalStage l_stage, Shader::ShaderParams params)
         : info{stage, l_stage, params} {}
 
-    void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec) {
-        modules.emplace_back(module, std::move(spec));
+    Shader::Info& GetInfo(Module& module) {
+        return module.owned_info ? *module.owned_info : info;
+    }
+
+    void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
+                   std::unique_ptr<Shader::Info> owned_info = {}) {
+        spec.info = owned_info ? owned_info.get() : &info;
+        modules.emplace_back(module, std::move(spec), std::move(owned_info));
     }
 
     void InsertPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
-                      size_t perm_idx) {
+                      size_t perm_idx, std::unique_ptr<Shader::Info> owned_info = {}) {
         modules.resize(std::max(modules.size(), perm_idx + 1)); // <-- beware of realloc
-        modules[perm_idx] = {module, std::move(spec)};
+        ASSERT_MSG(!modules[perm_idx].spec.Valid(),
+                   "Replacing a retained shader variant would invalidate pipeline metadata");
+        spec.info = owned_info ? owned_info.get() : &info;
+        modules[perm_idx] = {module, std::move(spec), std::move(owned_info)};
     }
 };
 
@@ -81,6 +98,32 @@ public:
 
     const ComputePipeline* GetComputePipeline();
 
+    void SetGuestSourceReader(Shader::Info::GuestSourceReader reader) {
+        guest_source_reader = std::move(reader);
+    }
+
+    Shader::ShaderParams GetShaderParams(const auto& program) const {
+        const auto base = reinterpret_cast<VAddr>(program.template Address<const u32*>());
+        const auto embedded = Libraries::GnmDriver::GetEmbeddedShaderCode(base);
+        if (!embedded.empty()) {
+            // Embedded code lives on the host. Validate each read against the array itself.
+            return AmdGpu::GetParams(program, [&](VAddr address, u64 size) {
+                return address >= base && address - base <= embedded.size_bytes() &&
+                       size <= embedded.size_bytes() - (address - base);
+            });
+        }
+
+        Shader::Info sources;
+        if (guest_source_reader) {
+            sources.BeginGuestSourceReads([this](VAddr address, u64 size) {
+                return guest_source_reader(address, size) && IsShaderCodeReadable(address, size);
+            });
+        }
+        return AmdGpu::GetParams(program, [&](VAddr address, u64 size) {
+            return sources.PrepareGuestSource(address, size);
+        });
+    }
+
     using Result = std::tuple<const Shader::Info*, vk::ShaderModule,
                               std::optional<Shader::Gcn::FetchShaderData>, u64>;
     Result GetProgram(Shader::Stage stage, Shader::LogicalStage l_stage,
@@ -97,8 +140,10 @@ public:
     }
 
 private:
+    bool IsShaderCodeReadable(VAddr address, u64 size) const;
     bool RefreshGraphicsKey(bool automatic_direct_draw = false);
     bool RefreshGraphicsStages();
+    bool PrepareGeometryPassthrough();
     bool RefreshComputeKey();
 
     void DumpShader(std::span<const u32> code, u64 hash, Shader::Stage stage, size_t perm_idx,
@@ -122,8 +167,13 @@ private:
     DriverPipelineCache pipeline_cache;
     vk::UniquePipelineLayout pipeline_layout;
     Shader::Profile profile{};
+    Shader::Info::GuestSourceReader guest_source_reader;
     Shader::Pools pools;
-    tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
+    u64 last_geometry_interface{};
+    std::optional<Shader::GeometryPassthrough> geometry_passthrough;
+    bool fuse_geometry{};
+    tsl::robin_map<VideoCore::ShaderProgramKey, std::unique_ptr<Program>,
+                    VideoCore::ShaderProgramKeyHash> program_cache;
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};

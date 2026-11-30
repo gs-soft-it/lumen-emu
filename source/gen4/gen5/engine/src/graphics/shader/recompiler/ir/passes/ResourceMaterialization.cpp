@@ -110,6 +110,16 @@ uint32_t DescriptorImageSwizzle(const DescriptorValue& descriptor) {
 	return descriptor.dwords[3] & 0xfffu;
 }
 
+// Reads the format's channels in order, a missing Y or Z as 0 and a missing W as 1.
+uint32_t FormatFillSwizzle(Prospero::BufferFormat format) {
+	switch (Format::GetFormatInfo(format).component_count) {
+		case 1: return DstSel(4, 0, 0, 1);
+		case 2: return DstSel(4, 5, 0, 1);
+		case 3: return DstSel(4, 5, 6, 1);
+		default: return ShaderImageIdentitySwizzle;
+	}
+}
+
 Prospero::BufferFormat ImageConversionFormat(Prospero::BufferFormat format) {
 	return Prospero::RemapTextureFormat(format) != format ? format
 	                                                      : Prospero::BufferFormat::kInvalid;
@@ -771,7 +781,16 @@ struct SamplerPlan {
 	struct Binding {
 		uint32_t     source;
 		SamplerClass type;
+		uint32_t image_group = UINT32_MAX;
 	};
+	uint32_t Find(uint32_t sampler, SamplerClass type, uint32_t group) const {
+		if (group == UINT32_MAX) return mapping[sampler][static_cast<uint32_t>(type)];
+		for (uint32_t i = 0; i < sampler_count; ++i) {
+			if (bindings[i].source == sampler && bindings[i].type == type && bindings[i].image_group == group)
+				return i;
+		}
+		return UINT32_MAX;
+	}
 	std::array<std::array<uint32_t, 2>, ShaderInfo::MaxSamplers> mapping;
 	std::array<Binding, ShaderInfo::MaxSamplers>                bindings;
 	uint32_t                                                  sampler_count = 0;
@@ -817,8 +836,68 @@ private:
 	uint32_t                                    count = 0;
 };
 
+// Only the equality partition of the view floors changes shader bindings. The
+// sampler descriptor reads its representative image's current floor on each draw.
+static void ClassifySampledViewFloors(const ResourcePlan& program, const ResourceSnapshot& snapshot,
+                                      ResourceSpecialization& specialization) {
+	const auto count = program.info.images.size();
+	if (program.info.sampled_pairs.empty()) return;
+	EXIT_IF(count > ShaderInfo::MaxImages || program.info.samplers.size() > ShaderInfo::MaxSamplers);
+	std::array<bool, ShaderInfo::MaxImages> eligible {};
+	std::array<uint16_t, ShaderInfo::MaxImages> floors {};
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto& image = program.info.images[i];
+		const auto& spec = specialization.images[i];
+		const auto* source = Source(program, image.source);
+		eligible[i] = source && !source->indirect_descriptor && image.filtered_sample_only &&
+		    image.resource_class == ImageResourceClass::Sampled && !image.depth_compare &&
+		    spec.numeric_class == Prospero::TextureNumericClass::Float && spec.dimension == Decoder::ImageDimension::Dim2D &&
+		    !spec.cube && !spec.fmask && !spec.null_descriptor && spec.conversion_format == Prospero::BufferFormat::kInvalid;
+		if (eligible[i]) {
+			ShaderTextureResource texture {};
+			std::copy_n(snapshot.images[i].dwords.begin(), std::size(texture.fields), texture.fields);
+			floors[i] = texture.RelativeMinLod();
+		}
+	}
+	std::array<bool, ShaderInfo::MaxImages> paired {};
+	for (const auto& pair : program.info.sampled_pairs) {
+		if (pair.image >= count || pair.sampler >= program.info.samplers.size()) return;
+		paired[pair.image] = true;
+		const auto* source = Source(program, program.info.samplers[pair.sampler].source);
+		if (!source || source->indirect_descriptor ||
+		    specialization.samplers[pair.sampler].indirect_root != SamplerResource::NoIndirectSampler) {
+			eligible[pair.image] = false;
+			continue;
+		}
+		ShaderSamplerResource sampler {};
+		std::copy_n(snapshot.samplers[pair.sampler].dwords.begin(), std::size(sampler.fields), sampler.fields);
+		const bool mipmapped = static_cast<Prospero::SamplerMipFilter>(sampler.MipFilter()) != Prospero::SamplerMipFilter::kNone;
+		if (sampler.ForceUnormCoords() || (sampler.XyMinFilter() != sampler.XyMagFilter() && mipmapped &&
+		                                 sampler.MinLod() == 0 && sampler.MaxLod() != 0))
+			eligible[pair.image] = false;
+	}
+	// A zero floor and an unqualified use of the same sampler have identical
+	// native state. Keep their original slot, even at the hardware sampler limit.
+	bool keep_zero_on_original = false;
+	std::array<bool, ShaderInfo::MaxSamplers> original {};
+	for (const auto& pair : program.info.sampled_pairs) original[pair.sampler] |= !eligible[pair.image];
+	for (const auto& pair : program.info.sampled_pairs)
+		keep_zero_on_original |= original[pair.sampler] && eligible[pair.image] && !floors[pair.image];
+	for (uint32_t i = 0; i < count; ++i) {
+		if (!eligible[i] || !paired[i] || (keep_zero_on_original && !floors[i])) continue;
+		uint32_t group = i;
+		for (uint32_t j = 0; j < i; ++j) {
+			if (specialization.images[j].min_lod_group != UINT32_MAX && floors[j] == floors[i]) {
+				group = specialization.images[j].min_lod_group;
+				break;
+			}
+		}
+		specialization.images[i].min_lod_group = group;
+	}
+}
+
 static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSnapshot& snapshot,
-                                        ResourceSpecialization& specialization, bool null_fallback, bool explicit_bounds) {
+                                        ResourceSpecialization& specialization, bool null_fallback, bool explicit_bounds, bool shader_image_view_min_lod) {
 	for (uint32_t i = 0; i < specialization.images.size(); i++) {
 		const auto& descriptor = snapshot.images[i];
 		auto&       image      = specialization.images[i];
@@ -874,12 +953,17 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			}
 		}
 		image.conversion_format = ImageConversionFormat(format);
-		if (storage || image.conversion_format != Prospero::BufferFormat::kInvalid) {
-			image.shader_swizzle = DescriptorImageSwizzle(descriptor);
-		}
 		const auto raw_sint_format = RawSignedStorageFormat(base, format);
 		const bool raw_sint_storage = raw_sint_format != Prospero::BufferFormat::kInvalid;
 		if (raw_sint_format == Prospero::BufferFormat::k16UInt) image.conversion_format = format;
+		// Vulkan already supplies zero/one for an unconverted format's missing channels.
+		// Keep table swizzles for the equality checks on indirect filtered accesses.
+		const auto swizzle = DescriptorImageSwizzle(descriptor);
+		if (image.conversion_format != Prospero::BufferFormat::kInvalid ||
+		    (storage && (image.indirect_root != ImageResource::NoIndirectImage ||
+		                 swizzle != FormatFillSwizzle(format)))) {
+			image.shader_swizzle = swizzle;
+		}
 		image.numeric_class = Prospero::SampledTextureNumericClass(
 		    Prospero::RemapTextureFormat(format));
 		if (!storage && format == Prospero::BufferFormat::k11_11_10UNorm) {
@@ -1008,6 +1092,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			}
 		}
 	}
+	if (shader_image_view_min_lod) ClassifySampledViewFloors(program, snapshot, specialization);
 	CompactImages(snapshot.images, [&](size_t index) { return !specialization.images[index].fmask; });
 	return true;
 }
@@ -1045,6 +1130,25 @@ bool BuildSamplerPlan(const ShaderInfo& base, SamplerPlan& plan) {
 			plan.bindings[target] = {index, static_cast<SamplerClass>(type)};
 			first                = false;
 		}
+	}
+	std::array<bool, ShaderInfo::MaxSamplers> reserved {};
+	for (const auto& pair : base.sampled_pairs) {
+		const auto& image = base.images[pair.image];
+		if (image.min_lod_group == UINT32_MAX)
+			reserved[plan.mapping[pair.sampler][static_cast<unsigned>(ClassifySampler(image))]] = true;
+	}
+	for (const auto& pair : base.sampled_pairs) {
+		const auto& image = base.images[pair.image];
+		const auto type = ClassifySampler(image);
+		const auto group = image.min_lod_group;
+		if (group == UINT32_MAX || plan.Find(pair.sampler, type, group) != UINT32_MAX) continue;
+		auto slot = plan.mapping[pair.sampler][static_cast<unsigned>(type)];
+		if (reserved[slot]) {
+			if (plan.sampler_count == ShaderInfo::MaxSamplers) return false;
+			slot = plan.sampler_count++;
+		}
+		reserved[slot] = true;
+		plan.bindings[slot] = {pair.sampler, type, group};
 	}
 	return true;
 }
@@ -1683,7 +1787,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	}
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
 	return BuildResourceSpecialization(program, snapshot, specialization, runtime.null_descriptor_fallback,
-	                                   runtime.explicit_image_bounds);
+	                                   runtime.explicit_image_bounds, runtime.shader_image_view_min_lod);
 }
 
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization) {
@@ -1730,6 +1834,8 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		image.numeric_class              = source.numeric_class;
 		image.dimension                  = source.dimension;
 		image.mip_count                  = source.mip_count;
+		image.min_lod_group = source.min_lod_group;
+		image.sampler_min_lod = source.min_lod_group != UINT32_MAX;
 		image.conversion_format          = source.conversion_format;
 		image.shader_swizzle             = source.shader_swizzle;
 		image.indirect_root              = source.indirect_root;
@@ -1783,6 +1889,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 			samplers.push_back(samplers[binding.source]);
 		}
 		samplers[index].snapshot_index = binding.source;
+		samplers[index].image_min_lod_source = binding.image_group;
 		samplers[index].force_point_filtering = binding.type == SamplerClass::Integer;
 		samplers[index].integer_border        = binding.type != SamplerClass::Float;
 	}
@@ -1794,8 +1901,8 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		}
 	}
 	for (auto& pair: sampled_pairs) {
-		const auto type = static_cast<uint32_t>(ClassifySampler(images[pair.image]));
-		pair.sampler = sampler_plan.mapping[pair.sampler][type];
+		const auto& image = images[pair.image];
+		pair.sampler = sampler_plan.Find(pair.sampler, ClassifySampler(image), image.min_lod_group);
 		EXIT_IF(pair.sampler == UINT32_MAX);
 		samplers[pair.sampler].depth_compare |= images[pair.image].depth_compare;
 		for (const auto candidate: samplers[pair.sampler].indirect_resources)
@@ -1815,6 +1922,9 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		}
 	}
 	const ImageRemap image_remap(specialization);
+	// Several instructions may reference one memory entry. Resolve their original
+	// image indices before applying any changes, and skip folded-away operations.
+	std::vector<std::pair<uint32_t, uint32_t>> changed_memory_images;
 	for (auto* block: program.blocks) {
 		for (auto it = block->begin(); it != block->end(); ++it) {
 			auto& inst = *it;
@@ -1907,7 +2017,8 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 			if (image_opcode.needs_sampler &&
 			    memory.sampler < original_sampler_count) {
 				const auto type = static_cast<uint32_t>(ClassifySampler(image));
-				memory.sampler = sampler_plan.mapping[memory.sampler][type];
+				memory.sampler = sampler_plan.Find(memory.sampler, static_cast<SamplerClass>(type),
+				                                   images[memory.resource].min_lod_group);
 				EXIT_IF(memory.sampler == UINT32_MAX);
 			}
 			EXIT_IF(image.indirect_root == memory.resource &&
@@ -1915,13 +2026,11 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 			        inst.GetOpcode() != ValueOpcode::ImageGatherRaw &&
 			        inst.GetOpcode() != ValueOpcode::ImageRead &&
 			        inst.GetOpcode() != ValueOpcode::ImageWrite);
+			const auto mapped = image_remap[memory.resource];
+			if (mapped != memory.resource) changed_memory_images.emplace_back(index, mapped);
 		}
 	}
-	for (auto& memory: memory_info) {
-		if (memory.kind == ResourceKind::Image && !memory.planning_only) {
-			memory.resource = image_remap[memory.resource];
-		}
-	}
+	for (const auto& [index, image]: changed_memory_images) memory_info[index].resource = image;
 	for (auto& buffer: buffers) {
 		if (buffer.image_alias != BufferResource::NoImageAlias) {
 			buffer.image_alias = image_remap[buffer.image_alias];
@@ -1938,6 +2047,9 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 			resource = image_remap[resource];
 		}
 	}
+	for (auto& sampler : samplers)
+		if (sampler.image_min_lod_source != UINT32_MAX)
+			sampler.image_min_lod_source = image_remap[sampler.image_min_lod_source];
 	image_remap.Apply(images);
 }
 

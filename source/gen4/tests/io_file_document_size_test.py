@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Exercise the actual IOFile::GetSize body with real POSIX descriptors.
 
-Only mount lookup, the pathname provider and logging are substituted. The
-provider deliberately fails after admission, so consulting it is a regression.
-This checks descriptor semantics and query counts, not Android JNI or timings.
+Mount/provider lookup and logging are substituted; fflush is counted while
+calling the real libc implementation. Document and ordinary descriptors remain
+authoritative; input buffers must refresh bytes written through another handle.
+This checks semantics and query counts, not Android JNI or game timings.
 """
 import argparse
 from pathlib import Path
@@ -29,6 +30,7 @@ PRELUDE = r'''
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <array>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -38,24 +40,27 @@ PRELUDE = r'''
 using u64 = std::uint64_t;
 namespace fs = std::filesystem;
 const fs::path document_path = "/document-tree/game/asset.bin";
-unsigned provider_queries = 0;
+unsigned provider_queries = 0, flush_calls = 0;
+int CountedFlush(FILE* file) { ++flush_calls; return std::fflush(file); }
 namespace Lumen::Documents {
 bool IsMounted(const fs::path& path) { return path == document_path; }
 }
 namespace Lumen::HostFileSystem {
 std::uintmax_t file_size(const fs::path& path, std::error_code& error) {
+    ++provider_queries;
     if (Lumen::Documents::IsMounted(path)) {
-        ++provider_queries;
         error = std::make_error_code(std::errc::permission_denied);
         return static_cast<std::uintmax_t>(-1);
     }
     return fs::file_size(path, error);
 }
 }
+enum class FileAccessMode { Read, Write, ReadWrite, Append, ReadAppend, Create };
 class IOFile {
 public:
     FILE* file;
     fs::path file_path;
+    FileAccessMode file_access_mode = FileAccessMode::Read;
     bool IsOpen() const { return file != nullptr; }
     u64 GetSize() const;
 };
@@ -76,6 +81,7 @@ int main(int argc, char** argv) {
     assert(std::fgetc(reader) == 'a');
     assert(document.GetSize() == 6);
     assert(provider_queries == 0);
+    assert(flush_calls == 1);
     assert(std::ftell(reader) == 1);
     assert(std::fgetc(reader) == 'b');
 
@@ -107,20 +113,88 @@ int main(int argc, char** argv) {
     std::fclose(reader); // Releases FILE state; its descriptor was closed above.
     assert(std::fclose(writer) == 0);
 
-    // Ordinary files keep pathname semantics and flush buffered writes.
+    // Ordinary files have the same descriptor semantics, including replacement
+    // of the original name, and writable streams still flush pending bytes.
     const fs::path ordinary_path = fs::path(argv[1]) / "ordinary.bin";
     FILE* ordinary_file = std::fopen(ordinary_path.c_str(), "w+b");
     assert(ordinary_file);
-    IOFile ordinary{ordinary_file, ordinary_path};
+    IOFile ordinary{ordinary_file, ordinary_path, FileAccessMode::ReadWrite};
     assert(std::fwrite("normal", 1, 6, ordinary_file) == 6);
     assert(ordinary.GetSize() == 6);
-    assert(::unlink(ordinary_path.c_str()) == 0);
-    assert(ordinary.GetSize() == 0);
+    const auto renamed = fs::path(argv[1]) / "renamed.bin";
+    assert(::rename(ordinary_path.c_str(), renamed.c_str()) == 0);
+    FILE* replacement = std::fopen(ordinary_path.c_str(), "wb");
+    assert(replacement);
+    assert(std::fwrite("x", 1, 1, replacement) == 1);
+    assert(std::fclose(replacement) == 0);
+    assert(ordinary.GetSize() == 6);
+    assert(::unlink(renamed.c_str()) == 0);
+    assert(ordinary.GetSize() == 6);
+    assert(std::fseek(ordinary_file, 100, SEEK_SET) == 0);
+    assert(ordinary.GetSize() == 6 && std::ftell(ordinary_file) == 100);
+    assert(std::fgetc(ordinary_file) == EOF);
     assert(std::fclose(ordinary_file) == 0);
     IOFile closed{nullptr, document_path};
     assert(closed.GetSize() == 0);
     assert(provider_queries == 0);
-    std::puts("PASS: document size uses live fd with zero provider queries; position, large sizes, errors and ordinary files preserved");
+
+    // Every writable mode, including ReadWrite and ReadAppend, publishes
+    // buffered output before the descriptor size query.
+    for (const auto mode : {FileAccessMode::Write, FileAccessMode::ReadWrite,
+                           FileAccessMode::Append, FileAccessMode::ReadAppend,
+                           FileAccessMode::Create}) {
+        FILE* stream = std::tmpfile();
+        assert(stream);
+        char output_buffer[4096];
+        assert(std::setvbuf(stream, output_buffer, _IOFBF, sizeof(output_buffer)) == 0);
+        IOFile writable{stream, ordinary_path, mode};
+        assert(std::fwrite("pending", 1, 7, stream) == 7);
+        const auto prior_flushes = flush_calls;
+        assert(writable.GetSize() == 7);
+        assert(flush_calls == prior_flushes + 1);
+        assert(std::ftell(stream) == 7);
+        assert(std::fclose(stream) == 0);
+    }
+
+    FILE* small_writer = std::fopen(ordinary_path.c_str(), "wb");
+    assert(small_writer);
+    for (unsigned i = 0; i < 8192; ++i) assert(std::fputc(i % 251, small_writer) != EOF);
+    assert(std::fclose(small_writer) == 0);
+    FILE* small_reader = std::fopen(ordinary_path.c_str(), "rb");
+    assert(small_reader);
+    char input_buffer[4096];
+    assert(std::setvbuf(small_reader, input_buffer, _IOFBF, sizeof(input_buffer)) == 0);
+    IOFile small{small_reader, ordinary_path};
+    const auto prior_flushes = flush_calls;
+    off_t previous_read_end = 0;
+    unsigned read_ahead_advances = 0;
+    for (unsigned i = 0; i < 8192; ++i) {
+        assert(small.GetSize() == 8192);
+        assert(std::fgetc(small_reader) == static_cast<int>(i % 251));
+        const auto read_end = ::lseek(::fileno(small_reader), 0, SEEK_CUR);
+        if (read_end != previous_read_end) ++read_ahead_advances;
+        previous_read_end = read_end;
+    }
+    assert(read_ahead_advances > 0);
+    assert(flush_calls == prior_flushes + 8192 && provider_queries == 0);
+    assert(std::fclose(small_reader) == 0);
+    FILE* coherent_writer = std::fopen(ordinary_path.c_str(), "w+b");
+    assert(coherent_writer);
+    assert(std::fwrite("abcdef", 1, 6, coherent_writer) == 6);
+    assert(std::fflush(coherent_writer) == 0);
+    FILE* coherent_reader = std::fopen(ordinary_path.c_str(), "rb");
+    assert(coherent_reader);
+    IOFile coherent{coherent_reader, ordinary_path};
+    assert(std::fgetc(coherent_reader) == 'a');
+    assert(std::fseek(coherent_writer, 1, SEEK_SET) == 0);
+    assert(std::fwrite("Z", 1, 1, coherent_writer) == 1);
+    assert(std::fflush(coherent_writer) == 0);
+    assert(coherent.GetSize() == 6);
+    assert(std::fgetc(coherent_reader) == 'Z');
+    assert(std::fclose(coherent_reader) == 0);
+    assert(std::fclose(coherent_writer) == 0);
+    std::printf("PASS: descriptor size, rename/unlink, all writable modes, readonly_cross_handle_freshness=1 "
+                "provider_queries=0 small_reads=8192 read_ahead_advances=%u\n", read_ahead_advances);
 }
 '''
 
@@ -132,6 +206,7 @@ def main():
     parser.add_argument("--cxx", default="c++")
     args = parser.parse_args()
     body = function(args.source.read_text(), "u64 IOFile::GetSize() const")
+    body = body.replace("std::fflush(file)", "CountedFlush(file)")
     with tempfile.TemporaryDirectory(prefix="gen4-document-size-") as directory:
         directory = Path(directory)
         source = directory / "test.cpp"

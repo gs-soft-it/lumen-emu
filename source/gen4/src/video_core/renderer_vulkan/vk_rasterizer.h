@@ -102,8 +102,9 @@ private:
     void EliminateFastClear();
     VideoCore::Buffer& GetAutomaticQuadIndexBuffer(u32 index_count);
 
-    void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
-    void UpdateViewportScissorState() const;
+    void BeginGuestDraw(const GraphicsPipeline* pipeline, bool is_indexed, RenderState& state);
+    void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed, float scale) const;
+    void UpdateViewportScissorState(float scale) const;
     void UpdateDepthStencilState() const;
     void UpdatePrimitiveState(bool is_indexed) const;
     void UpdateRasterizationState() const;
@@ -114,9 +115,10 @@ private:
     void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data);
     void BindImageTable(const Shader::Info& stage, const Shader::ImageResource& image_desc);
-    void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);
+    void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding,
+                      std::span<const vk::Sampler> samplers, VideoCore::ImageId depth_target);
     bool BindResources(const Pipeline* pipeline);
-    void RefreshStageSources(Shader::Info& stage);
+    bool PrepareShaderSourcePage(VAddr address, u64 size);
     std::unique_ptr<VideoCore::Buffer> IsolateReadConstGuestBuffer(VAddr addr, u64 size);
     void RetireIsolatedReadConstSnapshots();
 
@@ -136,7 +138,9 @@ private:
 
 private:
     friend class VideoCore::BufferCache;
+    friend class SharedMemorySpillContractTest;
 
+    const bool mobile_720p;
     const Instance& instance;
     Scheduler& scheduler;
     VideoCore::PageManager page_manager;
@@ -157,6 +161,10 @@ private:
     boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
     boost::container::small_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;
 
+    boost::container::small_vector<u32, 4> depth_sample_descriptors;
+    vk::ImageAspectFlags depth_sample_aspects;
+    bool depth_sample_conflict{};
+
     u32 set_write_index{};
     Pipeline::DescriptorWrites set_writes;
     Pipeline::BufferBarriers buffer_barriers;
@@ -167,6 +175,8 @@ private:
     boost::container::static_vector<BufferBindingInfo, Shader::NUM_BUFFERS> buffer_bindings;
     std::vector<std::unique_ptr<VideoCore::Buffer>> isolated_readconst_buffers;
     u32 isolated_readconst_hits{};
+    std::unique_ptr<VideoCore::Buffer> shared_memory_spill_buffer;
+    std::optional<std::array<u32, 3>> shared_memory_dispatch_groups;
     std::unique_ptr<VideoCore::Buffer> automatic_quad_indices;
     u32 automatic_quad_index_capacity{};
     using ImageBindingInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;

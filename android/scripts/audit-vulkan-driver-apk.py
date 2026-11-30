@@ -17,9 +17,7 @@ LEGAL = "assets/Legal/Vulkan/turnip-mojo-bionic/"
 PANVK_RECIPE = ROOT / "android/gpu-drivers/panvk"
 PANVK_DRIVER = "assets/GpuDrivers/panvk/libvulkan_panfrost.so"
 PANVK_LEGAL = "assets/Legal/Vulkan/panvk/"
-BANNERS_RECIPE = ROOT / "android/gpu-drivers/turnip-banners"
-BANNERS_DRIVER = "assets/GpuDrivers/turnip-banners/libvulkan_freedreno.so"
-BANNERS_LEGAL = "assets/Legal/Vulkan/turnip-banners/"
+BANNERS_PACKAGES = ("turnip-banners", "turnip-banners-standard")
 HOOKS = {"lib/arm64-v8a/libmain_hook.so", "lib/arm64-v8a/libhook_impl.so"}
 
 
@@ -46,22 +44,28 @@ def inspect(apk):
           "Unexpected PanVK source lock file set")
     panvk_records = {name: panvk_lock["files"][name] for name in ("NOTICE.txt", "meta.json")}
     panvk_records["source-lock.json"] = {"sha256": sha(panvk_lock_bytes), "bytes": len(panvk_lock_bytes)}
-    banners_lock_bytes = (BANNERS_RECIPE / "source-lock.json").read_bytes()
-    banners_lock = json.loads(banners_lock_bytes)
-    check(banners_lock["schema"] == 1, "Invalid Banners source lock")
-    check(set(banners_lock["files"]) == {"libvulkan_freedreno.so", "meta.json"},
-          "Unexpected Banners source lock file set")
-    banners_records = dict(banners_lock["legal_files"])
-    banners_records["meta.json"] = banners_lock["files"]["meta.json"]
-    banners_records["source-lock.json"] = {"sha256": sha(banners_lock_bytes), "bytes": len(banners_lock_bytes)}
+    banners_drivers = {}
+    banners_records = {}
+    for name in BANNERS_PACKAGES:
+        lock_bytes = (ROOT / "android/gpu-drivers" / name / "source-lock.json").read_bytes()
+        profile = json.loads(lock_bytes)
+        library = "libvulkan_freedreno.so"
+        check(profile["schema"] == 1 and set(profile["files"]) == {library, "meta.json"},
+              f"Invalid {name} source lock")
+        banners_drivers[f"assets/GpuDrivers/{name}/{library}"] = profile["files"][library]
+        legal = dict(profile["legal_files"])
+        legal["meta.json"] = profile["files"]["meta.json"]
+        legal["source-lock.json"] = {"sha256": sha(lock_bytes), "bytes": len(lock_bytes)}
+        banners_records.update({f"assets/Legal/Vulkan/{name}/{path}": pin for path, pin in legal.items()})
     with zipfile.ZipFile(apk) as archive:
         counts = Counter(archive.namelist())
-        packaged = {name for name in counts if name.startswith(("assets/GpuDrivers/", LEGAL, PANVK_LEGAL, BANNERS_LEGAL))}
+        prefixes = ("assets/GpuDrivers/", LEGAL, PANVK_LEGAL, *(f"assets/Legal/Vulkan/{p}/" for p in BANNERS_PACKAGES))
+        packaged = {name for name in counts if name.startswith(prefixes)}
         if not packaged and not HOOKS.intersection(counts):
             return {}
-        expected = {DRIVER, PANVK_DRIVER, BANNERS_DRIVER, *(LEGAL + name for name in records),
+        expected = {DRIVER, PANVK_DRIVER, *banners_drivers, *(LEGAL + name for name in records),
                     *(PANVK_LEGAL + name for name in panvk_records),
-                    *(BANNERS_LEGAL + name for name in banners_records)}
+                    *banners_records}
         check(packaged == expected, "Unexpected private Vulkan driver or notice asset set")
         check(HOOKS.issubset(counts), "Packaged Vulkan drivers require both private loader hooks")
         check(all(counts[name] == 1 for name in expected | HOOKS), "Duplicate private Vulkan driver asset or hook")
@@ -80,17 +84,13 @@ def inspect(apk):
             data = archive.read(PANVK_LEGAL + name)
             check(len(data) == pin["bytes"] and sha(data) == pin["sha256"],
                   f"Packaged PanVK notice differs from the pinned source lock: {name}")
-        banners_driver = archive.read(BANNERS_DRIVER)
-        banners_pin = banners_lock["files"]["libvulkan_freedreno.so"]
-        check(len(banners_driver) == banners_pin["bytes"] and sha(banners_driver) == banners_pin["sha256"],
-              "Packaged Banners driver differs from the accepted A8xx baseline")
-        for name, pin in banners_records.items():
-            data = archive.read(BANNERS_LEGAL + name)
+        for path, pin in (banners_drivers | banners_records).items():
+            data = archive.read(path)
             check(len(data) == pin["bytes"] and sha(data) == pin["sha256"],
-                  f"Packaged Banners notice differs from the pinned source lock: {name}")
+                  f"Packaged Banners file differs from the pinned source lock: {path}")
     return {**{LEGAL + name: digest for name, digest in records.items()},
             **{PANVK_LEGAL + name: pin["sha256"] for name, pin in panvk_records.items()},
-            **{BANNERS_LEGAL + name: pin["sha256"] for name, pin in banners_records.items()}}
+            **{name: pin["sha256"] for name, pin in banners_records.items()}}
 
 
 def main():
@@ -104,7 +104,7 @@ def main():
             print(f"{path}|{digest}")
     else:
         print("VULKAN_DRIVER_APK PASS "
-              + (f"drivers=mojo-bionic,banners,panvk notices={len(records)}" if records else "driver=system-only"))
+              + (f"drivers=mojo-bionic,banners,banners-standard,panvk notices={len(records)}" if records else "driver=system-only"))
 
 
 if __name__ == "__main__":

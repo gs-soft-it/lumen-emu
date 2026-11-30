@@ -6,10 +6,11 @@ https://github.com/KytyPS5/KytyPS5.git, under GPL-2.0-only.
 Original copyright and license notices are retained in the sources and in
 the project's existing Kyty and third-party notices.
 
-Selected shader, filesystem/libc and PM4 correctness/compiler changes were
-adapted from subsequent KytyPS5 commits reviewed through
-db12f0c5fb1617b7ce5eaffba0d6be8d9b042bc1 on 2026-10-27. UPSTREAM.json lists
-the individual commits; this is not a complete upstream revision update.
+Lumen has selectively adapted further KytyPS5 changes reviewed on 2026-10-27,
+2026-11-03 and 2026-11-22. The latest review reaches
+613317216495ad7c98ea0e3743cded89d4596062 and covers the shader compiler,
+renderer, memory tracking, presentation, synchronization, filesystem and audio.
+UPSTREAM.json records the individual commits and the scope of each adaptation.
 
 Lumen's modifications adapt the original engine to Android ARM64, its host
 window and UI bridges, and the isolated Gen4 direct FEX CPU implementation.

@@ -49,6 +49,10 @@ extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInst
 
 namespace Libs::Graphics {
 
+#if defined(LUMEN_PS5_NATIVE_METAL)
+static constexpr char NativeMeshExtension[] = "VK_LUMEN_mesh_shader";
+#endif
+
 struct VulkanExtensions {
 	bool enable_validation_layers = false;
 
@@ -253,12 +257,10 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 
 		vk::PhysicalDeviceVulkan13Features features13 {};
 
-		vk::PhysicalDeviceColorWriteEnableFeaturesEXT color_write_ext {};
 		vk::PhysicalDeviceImageViewMinLodFeaturesEXT  image_view_min_lod {};
-		color_write_ext.pNext = &image_view_min_lod;
 
 		vk::PhysicalDeviceDepthClipEnableFeaturesEXT depth_clip_enable {};
-		depth_clip_enable.pNext = &color_write_ext;
+		depth_clip_enable.pNext = &image_view_min_lod;
 
 		vk::PhysicalDeviceDepthClipControlFeaturesEXT depth_clip_control {};
 		depth_clip_control.pNext = &depth_clip_enable;
@@ -295,13 +297,6 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 			}
 		};
 
-#if defined(__APPLE__)
-		if (color_write_ext.colorWriteEnable != VK_TRUE) {
-			LOGF("colorWriteEnable is not supported\n");
-		}
-#else
-		check_feature(color_write_ext.colorWriteEnable, "colorWriteEnable");
-#endif
 #if !defined(LUMEN_PS5_NATIVE_METAL)
 		check_feature(image_view_min_lod.minLod, "image view minLod");
 #else
@@ -505,11 +500,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	queue_create_info.queueCount       = 1;
 	queue_create_info.pQueuePriorities = &queue_priority;
 
-	vk::PhysicalDeviceColorWriteEnableFeaturesEXT color_write_ext {};
-	color_write_ext.colorWriteEnable = VK_TRUE;
-
 	vk::PhysicalDeviceDepthClipEnableFeaturesEXT depth_clip_enable {};
-	depth_clip_enable.pNext = &color_write_ext;
 	depth_clip_enable.depthClipEnable = VK_TRUE;
 
 	vk::PhysicalDeviceDepthClipControlFeaturesEXT depth_clip_control {};
@@ -517,9 +508,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	const bool image_view_min_lod_extension =
 	    HasExtension(device_extensions, VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
 	depth_clip_control.pNext = image_view_min_lod_extension ? &image_view_min_lod : nullptr;
-	// MoltenVK lacks VK_EXT_depth_clip_enable and VK_EXT_color_write_enable, so drop those
-	// feature structs from the chain on macOS (the renderer falls back to default depth
-	// clipping and static color-write masks).
+	// Only chain depth clip enable on hosts that enable its extension.
 #if !defined(__APPLE__)
 	if (image_view_min_lod_extension) image_view_min_lod.pNext = &depth_clip_enable;
 	else depth_clip_control.pNext = &depth_clip_enable;
@@ -538,7 +527,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	supported_robustness2.pNext = supported_features13.pNext;
 	supported_features13.pNext = &supported_robustness2;
 
-	const bool mesh_extension = HasExtension(device_extensions, VK_EXT_MESH_SHADER_EXTENSION_NAME);
+	bool mesh_extension = HasExtension(device_extensions, VK_EXT_MESH_SHADER_EXTENSION_NAME);
+#if defined(LUMEN_PS5_NATIVE_METAL)
+	mesh_extension |= HasExtension(device_extensions, NativeMeshExtension);
+#endif
 	vk::PhysicalDeviceMeshShaderFeaturesEXT supported_mesh {};
 	supported_mesh.pNext = &supported_features13;
 	vk::PhysicalDeviceFeatures2 supported_features2 {};
@@ -698,7 +690,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	LOGF("Vulkan depth feedback support: %s\n",
 	     graphics.attachment_feedback_loop_enabled ? "true" : "false");
 	if (graphics.mesh_shader_enabled) {
-		LOGF("Vulkan MeshEXT: invocations=%u vertices=%u primitives=%u shared=%u\n",
+		LOGF("Vulkan mesh: invocations=%u vertices=%u primitives=%u shared=%u\n",
 		     graphics.mesh_shader_properties.maxMeshWorkGroupInvocations,
 		     graphics.mesh_shader_properties.maxMeshOutputVertices,
 		     graphics.mesh_shader_properties.maxMeshOutputPrimitives,
@@ -1191,13 +1183,11 @@ void WindowContext::CreateVulkan() {
 #endif
 
 #if defined(__APPLE__) && !defined(LUMEN_PS5_NATIVE_METAL)
-	// MoltenVK lacks VK_EXT_depth_clip_enable and VK_EXT_color_write_enable; the renderer
-	// falls back to default depth clipping and static color-write masks on macOS. It also
+	// MoltenVK uses default depth clipping on macOS. It also
 	// requires VK_KHR_portability_subset per the Vulkan portability spec.
 	device_extensions.push_back("VK_KHR_portability_subset");
 #elif !defined(__APPLE__)
 	device_extensions.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
-	device_extensions.push_back(VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME);
 #endif
 
 #ifdef KYTY_ENABLE_DEBUG_PRINTF
@@ -1277,6 +1267,12 @@ void WindowContext::CreateVulkan() {
 				device_extensions.push_back(extension);
 			}
 		}
+#if defined(LUMEN_PS5_NATIVE_METAL)
+		if (!HasExtension(device_extensions, VK_EXT_MESH_SHADER_EXTENSION_NAME) &&
+		    HasExtension(available_extensions, NativeMeshExtension)) {
+			device_extensions.push_back(NativeMeshExtension);
+		}
+#endif
 		// Both dependencies are required. Vulkan 1.2 supplies the memory-model
 		// extension dependency; the shader memory-model feature itself is not used.
 		if (device_properties.apiVersion >= VK_API_VERSION_1_2 &&

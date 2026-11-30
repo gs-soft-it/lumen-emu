@@ -104,7 +104,14 @@ ImageInfo::ImageInfo(const AmdGpu::DepthBuffer& buffer, u32 num_slices, VAddr ht
     meta_info.htile_addr = buffer.z_info.tile_surface_enable ? htile_address : 0;
 
     stencil_addr = write_buffer ? buffer.StencilWriteAddress() : buffer.StencilAddress();
-    stencil_size = pitch * size.height * sizeof(u8);
+    stencil_tile_mode = buffer.stencil_info.tile_stencil_disable
+        ? AmdGpu::TileMode::DisplayLinearAligned
+        : static_cast<AmdGpu::TileMode>(buffer.stencil_info.tile_mode_index);
+    stencil_height = buffer.Height();
+    const bool stencil_tiled = stencil_tile_mode != AmdGpu::TileMode::DisplayLinearAligned &&
+                               stencil_tile_mode != AmdGpu::TileMode::DisplayLinearGeneral;
+    stencil_size = (stencil_tiled ? (buffer.depth_slice.tile_max + 1) * 64u
+                                 : pitch * stencil_height) * num_samples * resources.layers;
 
     guest_address = write_buffer ? buffer.DepthWriteAddress() : buffer.DepthAddress();
     if (props.is_tiled) {
@@ -116,6 +123,26 @@ ImageInfo::ImageInfo(const AmdGpu::DepthBuffer& buffer, u32 num_slices, VAddr ht
         guest_size *= resources.layers;
         mips_layout[0] = MipInfo(guest_size, pitch, size.height, 0);
     }
+}
+
+ImageInfo ImageInfo::StencilPlane() const {
+    ImageInfo plane = *this;
+    plane.guest_address = stencil_addr;
+    plane.guest_size = stencil_size;
+    plane.num_bits = 8;
+    plane.pixel_format = vk::Format::eS8Uint;
+    plane.tile_mode = stencil_tile_mode;
+    plane.array_mode = AmdGpu::GetArrayMode(plane.tile_mode);
+    plane.props.is_tiled = plane.tile_mode != AmdGpu::TileMode::DisplayLinearAligned &&
+                           plane.tile_mode != AmdGpu::TileMode::DisplayLinearGeneral;
+    plane.props.is_depth = false;
+    plane.props.has_stencil = false;
+    plane.props.is_block = false;
+    plane.resources.levels = 1;
+    plane.mips_layout[0] = MipInfo(plane.guest_size, pitch, stencil_height, 0);
+    plane.stencil_addr = 0;
+    plane.stencil_size = 0;
+    return plane;
 }
 
 ImageInfo::ImageInfo(const AmdGpu::Image& image, const Shader::ImageResource& desc) noexcept {

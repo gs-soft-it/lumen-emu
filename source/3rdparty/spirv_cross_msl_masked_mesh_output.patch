@@ -1,0 +1,15 @@
+--- a/spirv_msl.cpp
++++ b/spirv_msl.cpp
+@@ -3885,8 +3885,10 @@
+ 	if (storage == StorageClassOutput && is_stage_output_variable_masked(var))
+ 	{
+ 		// If we ignore an output, we must still emit it, since it might be used by app.
+-		// Instead, just emit it as early declaration.
+-		emit_local_masked_variable(var, meta.strip_array);
++		// Mesh outputs already have a workgroup-local array from
++		// localize_global_variables(), including outputs read within the shader.
++		if (!is_mesh_shader())
++			emit_local_masked_variable(var, meta.strip_array);
+ 		return;
+ 	}
+ 

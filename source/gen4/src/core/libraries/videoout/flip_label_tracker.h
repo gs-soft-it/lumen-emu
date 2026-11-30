@@ -4,92 +4,129 @@
 #pragma once
 
 #include <array>
-#include <cstdint>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
 #include <optional>
+#include <stdexcept>
 
 #include "core/libraries/videoout/buffer.h"
 
 namespace Libraries::VideoOut {
 
-// Tracks VideoOut flip-label generations so a presented buffer can retire on
-// the next vblank without waiting for a replacement flip.
+// The guest ABI exposes contiguous 64-bit labels. The command processor and
+// presentation thread change a label and its ownership under the same lock.
 class FlipLabelTracker {
 public:
-    static constexpr u64 kInvalidGeneration = 0;
+    struct Lock {
+        u64 generation{};
+        u64 value{};
+    };
 
-    std::optional<u64> RecordGpuLock(s32 index) {
-        if (!Valid(index)) {
-            return std::nullopt;
-        }
-        auto& generation = generations[static_cast<size_t>(index)];
-        if (generation == UINT64_MAX) {
-            generation = 1;
-        } else {
-            ++generation;
-        }
-        return generation;
+    u64* Data() { return labels.data(); }
+
+    bool Contains(const void* pointer) const {
+        const auto offset = reinterpret_cast<uintptr_t>(pointer) -
+                            reinterpret_cast<uintptr_t>(labels.data());
+        return offset < sizeof(labels);
     }
 
-    u64 Generation(s32 index) const {
-        if (!Valid(index)) {
-            return kInvalidGeneration;
+    bool TryWrite(void* address, const void* data, size_t bytes) {
+        if (!Contains(address)) return false;
+        const size_t offset = reinterpret_cast<uintptr_t>(address) -
+                              reinterpret_cast<uintptr_t>(labels.data());
+        if (bytes > sizeof(labels) - offset) {
+            throw std::out_of_range("PM4 write exceeds VideoOut label storage");
         }
-        return generations[static_cast<size_t>(index)];
+        {
+            std::scoped_lock lock{mutex};
+            std::memcpy(address, data, bytes);
+            // GNM writes the low DWORD of a label to acquire the scanout.
+            // A bulk write can cover more than one label.
+            const size_t first = (offset + sizeof(u64) - 1) / sizeof(u64);
+            for (size_t i = first; i * sizeof(u64) + sizeof(u32) <= offset + bytes; ++i) {
+                if (labels[i] == 1) {
+                    if (++next_generation == 0) ++next_generation;
+                    generations[i] = next_generation;
+                }
+            }
+        }
+        changed.notify_all();
+        return true;
     }
 
-    void ScheduleRetirement(s32 index, u64 generation, u64 due_vblank) {
-        if (!Valid(index) || generation == kInvalidGeneration) {
-            return;
-        }
-        pending = Pending{index, generation, due_vblank, true};
+    Lock Inspect(s32 index) const {
+        std::scoped_lock lock{mutex};
+        if (index < 0 || static_cast<size_t>(index) >= labels.size()) return {};
+        return {generations[index], labels[index]};
     }
 
-    void CancelRetirementForIndex(s32 index) {
-        if (pending.active && pending.index == index) {
-            pending.active = false;
-        }
+    bool Test(auto&& predicate) const {
+        std::scoped_lock lock{mutex};
+        return predicate();
     }
 
-    std::optional<s32> ConsumeDueRetirement(u64 current_vblank) {
-        if (!pending.active || current_vblank < pending.due_vblank) {
-            return std::nullopt;
-        }
-        const Pending consumed = pending;
-        pending.active = false;
-        if (!Valid(consumed.index) ||
-            generations[static_cast<size_t>(consumed.index)] != consumed.generation) {
-            return std::nullopt;
-        }
-        return consumed.index;
+    void Wait(auto&& predicate) {
+        std::unique_lock lock{mutex};
+        changed.wait(lock, predicate);
     }
 
-    void ResetBuffer(s32 index) {
-        if (!Valid(index)) {
-            return;
+    void ResetBuffer(s32 index, bool clear_label) {
+        {
+            std::scoped_lock lock{mutex};
+            if (presented.index == index) presented = {};
+            generations[index] = 0;
+            if (clear_label) labels[index] = 0;
         }
-        generations[static_cast<size_t>(index)] = kInvalidGeneration;
-        CancelRetirementForIndex(index);
+        if (clear_label) changed.notify_all();
     }
 
     void ResetAll() {
-        generations.fill(kInvalidGeneration);
-        pending = {};
+        {
+            std::scoped_lock lock{mutex};
+            labels.fill(0);
+            generations.fill(0);
+            presented = {};
+        }
+        changed.notify_all();
+    }
+
+    void Present(s32 index, u64 generation, bool eop, u64 vblank) {
+        std::scoped_lock lock{mutex};
+        ReleasePresented();
+        if (index >= 0) {
+            presented = {index, generation, eop && generation ? std::optional{vblank + 1}
+                                                              : std::nullopt};
+        }
+    }
+
+    void RetireAtVblank(u64 vblank) {
+        std::scoped_lock lock{mutex};
+        if (presented.due && vblank >= *presented.due) ReleasePresented();
     }
 
 private:
-    static bool Valid(s32 index) {
-        return index >= 0 && static_cast<size_t>(index) < MaxDisplayBuffers;
+    void ReleasePresented() {
+        if (presented.index < 0) return;
+        if (generations[presented.index] == presented.generation) {
+            labels[presented.index] = 0;
+            changed.notify_all();
+        }
+        presented = {};
     }
 
-    struct Pending {
+    struct Scanout {
         s32 index{-1};
-        u64 generation{kInvalidGeneration};
-        u64 due_vblank{};
-        bool active{false};
+        u64 generation{};
+        std::optional<u64> due;
     };
 
+    std::array<u64, MaxDisplayBuffers> labels{};
     std::array<u64, MaxDisplayBuffers> generations{};
-    Pending pending{};
+    u64 next_generation{};
+    Scanout presented;
+    mutable std::mutex mutex;
+    std::condition_variable changed;
 };
 
 } // namespace Libraries::VideoOut

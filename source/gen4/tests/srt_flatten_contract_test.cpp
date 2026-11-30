@@ -7,6 +7,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <thread>
+#include <sys/mman.h>
 #include <unistd.h>
 #include "common/object_pool.h"
 #include "core/emulator_settings.h"
@@ -576,6 +577,10 @@ void CheckLiveReadFallback() {
         std::memcpy(f.user_data.data() + 8, &address, sizeof(address));
         f.info.RefreshFlatBuf();
         CHECK(f.Result(read) == f.data[31]);
+        f.info.BeginGuestSourceReads([](VAddr page, u64) { return page != 0; });
+        f.info.RefreshFlatBuf();
+        CHECK(f.Result(read) == f.data[31]);
+        f.info.BeginGuestSourceReads({});
     }
 }
 
@@ -661,6 +666,9 @@ void CheckSourceAddresses() {
     const std::array<u32, 2> old_walker{0xaa0003e2u, 0xd65f03c0u};
     CHECK(Shader::RegisterWalkerCode(reinterpret_cast<const u8*>(old_walker.data()),
                                      sizeof(old_walker)) == nullptr);
+    const std::array<u32, 3> old_three_arg{0xaa0203e7u, 0xaa0003e2u, 0xd65f03c0u};
+    CHECK(Shader::RegisterWalkerCode(reinterpret_cast<const u8*>(old_three_arg.data()),
+                                     sizeof(old_three_arg)) == nullptr);
 
     Fixture large;
     std::vector<u32> source(4200);
@@ -741,10 +749,22 @@ void CheckLateReadConsts() {
 
 void CheckReadConstConsumer() {
     namespace SPV = Shader::Backend::SPIRV;
+    Fixture pointer;
+    auto low = pointer.Add(Opcode::Phi, {});
+    low.Inst()->SetFlags(IR::Type::U32);
+    low.Inst()->AddPhiOperand(&pointer.block, pointer.User(0));
+    low.Inst()->AddPhiOperand(&pointer.block, pointer.User(4));
+    const auto base = pointer.Add(Opcode::CompositeConstructU32x2, {low, pointer.User(1)});
+    const auto live = pointer.Add(Opcode::ReadConst, {base, Value{40u}});
+    const auto duplicate = pointer.Add(Opcode::ReadConst, {base, Value{40u}});
+    Shader::Optimization::FlattenExtendedUserdataPass(pointer.program, {});
+    CHECK(live.Inst()->Flags<u32>() == Shader::Info::GpuAddressReadConst);
+    CHECK(duplicate.Inst()->Flags<u32>() == Shader::Info::GpuAddressReadConst);
+    CHECK(pointer.info.srt_info.flattened_bufsize_dw == 16);
     const bool previous_dma = EmulatorSettings.IsDirectMemoryAccessEnabled();
     for (bool dma : {false, true}) {
         EmulatorSettings.SetDirectMemoryAccessEnabled(dma);
-        for (u32 flags : {0u, 17u, 0x80000011u}) {
+        for (u32 flags : {0u, 17u, 0x80000011u, Shader::Info::GpuAddressReadConst}) {
             Fixture f;
             f.info.stage = Shader::Stage::Compute;
             f.info.l_stage = Shader::LogicalStage::Compute;
@@ -757,11 +777,13 @@ void CheckReadConstConsumer() {
             profile.max_ubo_size = 16384;
             Shader::Optimization::CollectShaderInfoPass(f.program, profile);
             const bool late = (flags & 0x80000000u) != 0;
-            const auto expected_types = !dma || flags == 17u ? Shader::Info::ReadConstType::None
+            const bool gpu_address = flags == Shader::Info::GpuAddressReadConst;
+            const auto expected_types = gpu_address ? Shader::Info::ReadConstType::Dynamic
+                : !dma || flags == 17u ? Shader::Info::ReadConstType::None
                 : flags == 0 ? Shader::Info::ReadConstType::Immediate | Shader::Info::ReadConstType::Dynamic
                 : Shader::Info::ReadConstType::Immediate;
             CHECK(f.info.readconst_types == expected_types);
-            CHECK(f.info.uses_dma == (dma && (flags == 0 || late)));
+            CHECK(f.info.uses_dma == (gpu_address || (dma && (flags == 0 || late))));
             Shader::RuntimeInfo runtime{};
             runtime.Initialize(Shader::Stage::Compute);
             Shader::Backend::Bindings bindings{};
@@ -783,7 +805,7 @@ void CheckReadConstConsumer() {
                 if ((opcode == spv::Op::OpLoad || opcode == spv::Op::OpFunctionCall) &&
                     count >= 3 && words[i + 2] == result.value) {
                     found = true;
-                    if (dma && (flags == 0 || late)) {
+                    if (gpu_address || (dma && (flags == 0 || late))) {
                         CHECK(opcode == spv::Op::OpFunctionCall);
                         CHECK(count == (late ? 7u : 6u));
                         CHECK(words[i + 3] == (late ? ctx.read_const.value : ctx.read_const_dynamic.value));
@@ -802,6 +824,86 @@ void CheckReadConstConsumer() {
         }
     }
     EmulatorSettings.SetDirectMemoryAccessEnabled(previous_dma);
+}
+
+void CheckPreparedSourceReads() {
+    constexpr size_t Bytes = 64 * 1024;
+    auto* memory = static_cast<u8*>(mmap(nullptr, Bytes, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANON, -1, 0));
+    CHECK(memory != MAP_FAILED);
+    auto* root = memory + 4092; // A nested pointer straddles two source pages.
+    auto* leaf = reinterpret_cast<u32*>(memory + 32768);
+    *leaf = 0x127ac0de;
+    const auto root_page = reinterpret_cast<VAddr>(memory);
+    const auto leaf_page = reinterpret_cast<VAddr>(leaf);
+    const VAddr stale_pointer = 0;
+    std::memcpy(root, &stale_pointer, sizeof(stale_pointer));
+    Fixture f;
+    f.SetPointer(root);
+    auto lo = f.Read(Value{0u});
+    auto hi = f.Read(Value{1u});
+    auto pointer = f.Add(Opcode::CompositeConstructU32x2, {lo, hi});
+    auto read = f.Add(Opcode::ReadConst, {pointer, Value{0u}});
+    unsigned prepared{};
+    const Shader::Info::GuestSourceReader publish = [&](VAddr page, u64 size) {
+        CHECK(size == 4096);
+        ++prepared;
+        if (page == root_page) {
+            const auto live = reinterpret_cast<VAddr>(leaf);
+            std::memcpy(root, &live, sizeof(live));
+        }
+#if defined(__aarch64__)
+        // Force the callback to exercise all live caller-saved walker registers.
+        asm volatile("mov x0,#17\nmov x1,#18\nmov x2,#19\nmov x3,#20\n"
+                     "mov x4,#21\nmov x5,#22\nmov x6,#23\nmov x7,#24"
+                     : : : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7");
+#endif
+        return page == root_page || page == root_page + 4096 || page == leaf_page;
+    };
+    f.info.BeginGuestSourceReads(publish);
+    f.Compile(); // Cold discovery must publish before following the stale null pointer.
+    CHECK(f.Result(read) == *leaf && prepared == 3);
+    const auto old_code = reinterpret_cast<const u8*>(f.info.srt_info.walker_func);
+    f.info.srt_info.walker_func =
+        Shader::RegisterWalkerCode(old_code, f.info.srt_info.walker_func_size);
+    CHECK(f.info.srt_info.walker_func != nullptr);
+    for (u32 round = 0; round != 3; ++round) {
+        std::memcpy(root, &stale_pointer, sizeof(stale_pointer));
+        *leaf += 1;
+        prepared = 0;
+        f.info.BeginGuestSourceReads(publish);
+        f.info.RefreshFlatBuf();
+        CHECK(f.Result(read) == *leaf && prepared == 3);
+    }
+    // Throw at nested depth: no C++ exception may unwind through generated code.
+    f.info.BeginGuestSourceReads([&](VAddr page, u64 size) {
+        if (page == leaf_page) throw std::runtime_error("Expected source readback failure");
+        return publish(page, size);
+    });
+    bool rejected{};
+    try { f.info.RefreshFlatBuf(); } catch (const std::runtime_error&) { rejected = true; }
+    CHECK(rejected);
+    f.info.BeginGuestSourceReads({});
+    f.info.RefreshFlatBuf();
+    CHECK(f.Result(read) == *leaf); // Frame and caller state survive the abort epilogue.
+
+    Fixture unavailable;
+    unavailable.SetPointer(nullptr);
+    auto missing = unavailable.Read(Value{0u});
+    unavailable.Compile();
+    CHECK(unavailable.Result(missing) == 0); // Historical no-prepare signal result.
+    unsigned denied{};
+    unavailable.info.BeginGuestSourceReads([&](VAddr, u64) { ++denied; return false; });
+    unavailable.info.RefreshFlatBuf();
+    CHECK(unavailable.Result(missing) == 0 && denied == 1);
+    rejected = false;
+    try { unavailable.info.ReadUdReg<AmdGpu::Buffer>(0, 0); }
+    catch (const std::runtime_error&) { rejected = true; }
+    CHECK(rejected); // Direct fetch reads reject before memcpy instead of inventing a descriptor.
+    CHECK(munmap(memory, Bytes) == 0);
+    std::puts("SRT_PREPARED_READS PASS cold_nested=1 warm_nested=3 cross_page_pointer=1 "
+              "page_cache=1 nested_exception_epilogue=1 unmapped_legacy_zero=1 "
+              "direct_fetch_reject=1 no_prepare_compatible=1");
 }
 
 } // namespace
@@ -829,6 +931,7 @@ int main() {
     CheckSourceAddresses();
     CheckLateReadConsts();
     CheckReadConstConsumer();
+    CheckPreparedSourceReads();
     alarm(0);
     std::printf("SrtFlattenContractTest: PASS arithmetic_operators=12 arithmetic_cases=%zu "
                 "leaf_kinds=3 dynamic_refresh=PASS nested_pointer=PASS fault_recovery=PASS "

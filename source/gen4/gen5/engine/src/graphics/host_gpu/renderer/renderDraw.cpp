@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "gen4/mobileVideoMode.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -341,7 +342,8 @@ static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState
 
 	const auto& ctx = buffer.GetRegisters();
 	const auto&        vp  = ctx.GetScreenViewport();
-	const vk::Extent2D framebuffer_extent {rendering.width, rendering.height};
+	const vk::Extent2D framebuffer_extent = rendering.guest_color ? rendering.guest_extent
+	                                      : vk::Extent2D {rendering.width, rendering.height};
 	const auto& outputs = vs_input_info.stage.program->info.outputs;
 	const bool  indexed_viewports =
 	    std::any_of(outputs.begin(), outputs.end(), [](const auto& output) {
@@ -361,6 +363,20 @@ static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState
 		scissor.offset = {final_scissor.left, final_scissor.top};
 		scissor.extent = {static_cast<uint32_t>(final_scissor.right - final_scissor.left),
 		                  static_cast<uint32_t>(final_scissor.bottom - final_scissor.top)};
+		if (rendering.guest_color) {
+			const float scale = static_cast<float>(rendering.width) / framebuffer_extent.width;
+			viewport.x *= scale;
+			viewport.y *= scale;
+			viewport.width *= scale;
+			viewport.height *= scale;
+			// Round shared scissor edges identically, including a zero-width region.
+			const auto edge = [&](int32_t coordinate) {
+				return static_cast<int32_t>(std::lround(coordinate * scale));
+			};
+			scissor.offset = {edge(final_scissor.left), edge(final_scissor.top)};
+			scissor.extent = {static_cast<uint32_t>(edge(final_scissor.right) - scissor.offset.x),
+			                  static_cast<uint32_t>(edge(final_scissor.bottom) - scissor.offset.y)};
+		}
 		if (viewport.width == 0.0f) {
 			// Keep empty slots at their guest index; Vulkan requires a positive viewport width.
 			viewport.width = 1.0f;
@@ -412,6 +428,20 @@ static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState
 		dynamic_state.SetDepthBias(constant_factor, poly_offset.clamp, slope_factor);
 	}
 
+	// Rect lists are drawn without culling.
+	vk::CullModeFlags cull_mode {};
+	if (!Prospero::IsRectList(buffer.GetUserConfig().GetPrimType())) {
+		if (mode.cull_front) {
+			cull_mode |= vk::CullModeFlagBits::eFront;
+		}
+		if (mode.cull_back) {
+			cull_mode |= vk::CullModeFlagBits::eBack;
+		}
+	}
+	dynamic_state.SetCullMode(cull_mode);
+	dynamic_state.SetFrontFace(mode.face ? vk::FrontFace::eClockwise
+	                                     : vk::FrontFace::eCounterClockwise);
+
 	dynamic_state.SetStencilTestEnabled(depth.stencil_test_enable);
 	if (depth.stencil_test_enable) {
 		const auto& front = depth.stencil_front;
@@ -423,16 +453,6 @@ static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState
 		dynamic_state.SetStencilReferences(front.reference, back.reference);
 	}
 
-#if defined(__APPLE__)
-	// MoltenVK has no VK_EXT_color_write_enable; the pipeline is created without the
-	// eColorWriteEnableEXT dynamic state and relies on the static colorWriteMask instead.
-#else
-	vk::Bool32 enable[RENDER_COLOR_ATTACHMENTS_MAX] = {};
-	for (uint32_t slot = 0; slot < rendering.num_color_attachments; slot++) {
-		enable[slot] = rendering.color_attachments[slot].image_view != nullptr;
-	}
-	dynamic_state.SetColorWriteEnables(std::span {enable}.first(rendering.num_color_attachments));
-#endif
 }
 
 static bool DrawHasValidVertexShader(const HW::Shader& sh_ctx) {
@@ -449,13 +469,66 @@ static bool PixelShaderHasDepthOrCoverageSideEffects(const HW::ShaderRegisters& 
 
 struct DrawRenderState {
 	RenderDepthInfo       depth_info;
-	RenderColorInfo       color_info[RENDER_COLOR_ATTACHMENTS_MAX] = {};
+	RenderColorInfo*      color_info;
 	uint32_t              color_count                              = 0;
 	bool                  ps_active                                = true;
 	std::array<ShaderVertexInputInfo, 3> vertex_info;
 	ShaderPixelInputInfo  ps_input_info;
 	PipelineCache::GraphicsPrograms programs;
 };
+
+#if defined(__ANDROID__) || defined(LUMEN_IOS_FEX_MODULE)
+static void SelectMobileColorTarget(CommandBuffer& buffer, const DrawRenderState& draw,
+                                    vk::PrimitiveTopology topology, bool mesh_active,
+                                    std::span<PreparedBindings* const> stages,
+                                    RenderState& rendering) {
+	if (!MobileVideoMode::Is720p(Config::GetScreenWidth(), Config::GetScreenHeight()) ||
+	    rendering.height <= MobileVideoMode::Height720p || rendering.width * 9 != rendering.height * 16 ||
+	    draw.depth_info.image_id || draw.color_count != 1 || draw.color_info[0].target_slot != 0 ||
+	    mesh_active || !draw.ps_active) return;
+	// Point size and line width are measured in framebuffer pixels. The rectangle
+	// emulation emits filled triangles; arbitrary tessellation can also emit lines.
+	const auto& mode = buffer.GetRegisters().GetModeControl();
+	const bool filled = !mode.poly_mode ||
+	                    (mode.polymode_front_ptype == 2 && mode.polymode_back_ptype == 2);
+	if (!filled || (topology != vk::PrimitiveTopology::eTriangleList &&
+	                topology != vk::PrimitiveTopology::eTriangleStrip &&
+	                topology != vk::PrimitiveTopology::eTriangleFan &&
+	                !Prospero::IsRectList(buffer.GetUserConfig().GetPrimType()))) return;
+	const auto& pixel = draw.ps_input_info;
+	const auto& shader = pixel.stage.program->info;
+	if (pixel.ps_pos_x || pixel.ps_pos_y || pixel.ps_sample_shading || pixel.ps_ancillary ||
+	    pixel.object_primitive_id || pixel.mesh_barycentric_fallback ||
+	    shader.uses_dma || shader.uses_gds || shader.uses_lds ||
+	    shader.subgroup_ballot || shader.subgroup_vote || shader.subgroup_barrier ||
+	    shader.subgroup_shuffle || shader.subgroup_arithmetic || shader.subgroup_local_invocation_id ||
+	    std::ranges::any_of(shader.buffers, [](const auto& resource) {
+		    return resource.written || resource.atomic;
+	    }) ||
+	    std::ranges::any_of(shader.images, [](const auto& resource) {
+		    return resource.written || resource.atomic;
+	    })) return;
+
+	const auto& target = draw.color_info[0];
+	const auto& image = buffer.GetContext().GetTextureCache().GetImage(target.image_id);
+	const auto& view = target.desc.view_info;
+	if (image.binding.is_bound || image.info.type != Prospero::ImageType::kColor2D ||
+	    image.info.resources.levels != 1 || image.info.resources.layers != 1 ||
+	    image.backing.samples != 1 || view.format != image.backing.format ||
+	    view.type != vk::ImageViewType::e2D || view.base_level != 0 || view.base_layer != 0 ||
+	    image.backing.extent.width != rendering.width || image.backing.extent.height != rendering.height ||
+	    TextureRenderTargetNumericClass(view.format) != Prospero::TextureNumericClass::Float)
+		return;
+	for (const auto* stage: stages) {
+		if (std::ranges::any_of(stage->buffer_sources, [&](const auto& source) {
+			    return source.size != 0 && image.Overlaps(source.address, source.size);
+		    })) return;
+	}
+	const auto features = buffer.GetGraphics().GetFormatProperties(view.format).optimalTilingFeatures;
+	constexpr auto blit = vk::FormatFeatureFlagBits::eBlitSrc | vk::FormatFeatureFlagBits::eBlitDst;
+	if ((features & blit) == blit) buffer.UseReducedColorTarget(rendering, image, view, target.full_clear);
+}
+#endif
 
 struct DrawCallInfo {
 	CommandBufferDebugOp debug_op       = CommandBufferDebugOp::DrawIndex;
@@ -487,7 +560,7 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		    owner->binding.needs_rebind) {
 			EXIT("color target changed after render-state discovery\n");
 		}
-		const auto image_view = cache.FindRenderTarget(target.image_id, target.desc);
+		const auto image_view = cache.FindRenderTarget(target.image_id, target.desc, &target.full_clear);
 		auto&      image      = cache.GetImage(target.image_id);
 		EXIT_IF(image.backing.samples != target.desc.info.samples || image_view == nullptr);
 		const auto& view   = target.desc.view_info;
@@ -683,10 +756,11 @@ static uint64_t VertexBufferDescriptorSize(int binding, const ShaderVertexInputI
 }
 
 struct VertexBufferRange {
-	uint64_t                     base_address  = 0;
-	uint64_t                     requested_end = 0;
-	uint64_t                     acquired_end  = 0;
-	std::pair<Buffer*, uint64_t> binding;
+	uint64_t base_address;
+	uint64_t requested_end;
+	uint64_t acquired_end;
+	Buffer*  buffer;
+	uint64_t offset;
 
 	[[nodiscard]] uint64_t RequestedSize() const { return requested_end - base_address; }
 };
@@ -694,20 +768,21 @@ struct VertexBufferRange {
 struct PreparedVertexBuffers {
 	static constexpr uint32_t MaxBuffers = ShaderVertexInputInfo::RES_MAX;
 
-	std::array<vk::Buffer, MaxBuffers>     buffers {};
-	std::array<vk::DeviceSize, MaxBuffers> offsets {};
-	std::array<vk::DeviceSize, MaxBuffers> sizes {};
+	// Filled only up to count.
+	std::array<vk::Buffer, MaxBuffers>     buffers;
+	std::array<vk::DeviceSize, MaxBuffers> offsets;
+	std::array<vk::DeviceSize, MaxBuffers> sizes;
 	uint32_t                               count = 0;
 };
 
-static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               buffer,
-                                                  const ShaderVertexInputInfo& vs_input_info) {
+static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
+                                 PreparedVertexBuffers& prepared) {
 	EXIT_IF(vs_input_info.buffers_num < 0 ||
 	        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX);
 
 	// Collect the non-empty guest vertex ranges.
-	std::array<uint64_t, ShaderVertexInputInfo::RES_MAX>          sizes {};
-	std::array<VertexBufferRange, ShaderVertexInputInfo::RES_MAX> ranges {};
+	std::array<uint64_t, ShaderVertexInputInfo::RES_MAX>          sizes;
+	std::array<VertexBufferRange, ShaderVertexInputInfo::RES_MAX> ranges;
 	uint32_t                                                      range_count = 0;
 	for (int i = 0; i < vs_input_info.buffers_num; i++) {
 		const auto& vertex = vs_input_info.buffers[i];
@@ -720,7 +795,7 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 			EXIT("invalid vertex buffer range: addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 			     vertex.addr, size);
 		}
-		ranges[range_count++] = {vertex.addr, vertex.addr + size};
+		ranges[range_count++] = {.base_address = vertex.addr, .requested_end = vertex.addr + size};
 	}
 
 	std::sort(ranges.begin(), ranges.begin() + range_count,
@@ -728,32 +803,29 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 		          return left.base_address < right.base_address;
 	          });
 
-	// Merge overlapping or touching ranges before acquiring host buffers.
-	std::array<VertexBufferRange, ShaderVertexInputInfo::RES_MAX> merged_ranges {};
-	uint32_t                                                      merged_count = 0;
+	// Merge overlapping or touching ranges in place before acquiring host buffers.
+	uint32_t merged_count = 0;
 	for (uint32_t i = 0; i < range_count; i++) {
 		const auto& range = ranges[i];
-		if (merged_count != 0 &&
-		    merged_ranges[merged_count - 1].requested_end >= range.base_address) {
-			merged_ranges[merged_count - 1].requested_end =
-			    std::max(merged_ranges[merged_count - 1].requested_end, range.requested_end);
+		if (merged_count != 0 && ranges[merged_count - 1].requested_end >= range.base_address) {
+			auto& merged         = ranges[merged_count - 1];
+			merged.requested_end = std::max(merged.requested_end, range.requested_end);
 			continue;
 		}
-		merged_ranges[merged_count++] = {range.base_address, range.requested_end};
+		ranges[merged_count++] = range;
 	}
+	const auto merged_ranges = std::span(ranges).first(merged_count);
 
 	auto& cache = buffer.GetContext().GetBufferCache();
-	for (uint32_t i = 0; i < merged_count; i++) {
-		auto& range = merged_ranges[i];
+	for (auto& range: merged_ranges) {
 		// PPSA20298
 		const auto size =
 		    Libs::LibKernel::Memory::ClampRangeSize(range.base_address, range.RequestedSize());
 		range.acquired_end = range.base_address + size;
-		range.binding      = cache.ObtainBuffer(range.base_address, size, false);
+		std::tie(range.buffer, range.offset) = cache.ObtainBuffer(range.base_address, size, false);
 	}
 
 	// Rebuild slot bindings, offsetting non-empty slots into their acquired merged range.
-	PreparedVertexBuffers prepared;
 	prepared.count         = static_cast<uint32_t>(vs_input_info.buffers_num);
 	vk::Buffer null_buffer = nullptr;
 	for (int i = 0; i < vs_input_info.buffers_num; i++) {
@@ -765,25 +837,22 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 			}
 			prepared.buffers[i] = null_buffer;
 			prepared.offsets[i] = 0;
+			prepared.sizes[i]   = 0;
 			continue;
 		}
 
-		const auto range = std::find_if(merged_ranges.begin(), merged_ranges.begin() + merged_count,
-		                                [&](const VertexBufferRange& value) {
-			                                return vertex.addr >= value.base_address &&
-			                                       vertex.addr < value.acquired_end;
-		                                });
-		if (range == merged_ranges.begin() + merged_count) {
+		const auto range = std::ranges::find_if(merged_ranges, [&](const VertexBufferRange& value) {
+			return vertex.addr >= value.base_address && vertex.addr < value.acquired_end;
+		});
+		if (range == merged_ranges.end()) {
 			EXIT("vertex buffer address is outside the acquired range: addr=0x%016" PRIx64 "\n",
 			     vertex.addr);
 		}
 
-		prepared.buffers[i] = range->binding.first->Handle();
-		prepared.offsets[i] = range->binding.second + vertex.addr - range->base_address;
+		prepared.buffers[i] = range->buffer->Handle();
+		prepared.offsets[i] = range->offset + vertex.addr - range->base_address;
 		prepared.sizes[i]   = std::min(size, range->acquired_end - vertex.addr);
 	}
-
-	return prepared;
 }
 
 static void SetDrawDebugPhase(CommandBuffer& buffer, uint64_t submit_id, const DrawCallInfo& draw,
@@ -898,6 +967,20 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	return false;
 }
 
+static uint32_t DepthOrAttachmentFreeSamples(const HW::Context& ctx) {
+	const auto& z = ctx.GetDepthRenderTarget();
+	const auto& dc = ctx.GetDepthControl();
+	const auto& rc = ctx.GetRenderControl();
+	const bool depth_active = dc.z_enable || dc.depth_bounds_enable ||
+	                          rc.depth_clear_enable || rc.copy_depth_to_color;
+	const bool stencil_active = z.stencil_info.format != Prospero::StencilFormat::kInvalid &&
+	                            (dc.stencil_enable || rc.stencil_clear_enable || rc.copy_stencil_to_color);
+	if ((depth_active || stencil_active) && (z.z_read_base_addr != 0 || z.stencil_read_base_addr != 0)) {
+		return render_sample_count(z.z_info.num_samples);
+	}
+	return render_sample_count(ctx.GetAaConfig().msaa_num_samples);
+}
+
 static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
                            uint32_t color_output_mask, DrawRenderState& state) {
 	auto& ctx    = buffer.GetRegisters();
@@ -913,9 +996,16 @@ static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
 	    target_export_mapping {};
 	std::array<Prospero::TextureNumericClass, RENDER_COLOR_ATTACHMENTS_MAX> target_numeric_class;
 	target_numeric_class.fill(Prospero::TextureNumericClass::Float);
+	// Pixel shader exports select the final attachment subset after shader lookup.
+	// Only specialize if every possible attachment agrees with the depth or fallback count.
+	uint32_t rasterization_samples = DepthOrAttachmentFreeSamples(ctx);
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		const auto& rt = ctx.GetRenderTarget(slot);
 		if ((color_output_mask & (1u << slot)) != 0 && rt.base.addr != 0) {
+			if (rt.attrib.num_samples != rt.attrib.num_fragments ||
+			    render_sample_count(rt.attrib.num_fragments) != rasterization_samples) {
+				rasterization_samples = 0;
+			}
 			const auto format = TextureGetRenderTargetFormat(rt.info.format, rt.info.channel_type,
 			                                                rt.info.channel_order);
 			target_export_mapping[slot] = format.export_mapping;
@@ -930,7 +1020,7 @@ static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
 	state.programs = pipeline_cache.GetGraphicsPrograms(
 	    vertex_shader_info, pixel_shader_info, shader_regs, ctx, buffer.GetUserConfig(),
 	    target_export_mapping, state.ps_active, state.vertex_info, state.ps_input_info,
-	    target_numeric_class);
+	    target_numeric_class, rasterization_samples);
 }
 
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
@@ -952,6 +1042,34 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		}
 	}
 	mrt_mask &= color_output_mask;
+	// Vertex stages and attachment clears can have effects outside the rasterized area.
+	const auto& viewport = buffer.GetRegisters().GetScreenViewport();
+	if (viewport.screen_scissor_right <= viewport.screen_scissor_left ||
+	    viewport.screen_scissor_bottom <= viewport.screen_scissor_top) {
+		const auto& control = buffer.GetRegisters().GetRenderControl();
+		bool color_metadata = false;
+		for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; ++slot) {
+			if ((mrt_mask & (1u << slot)) == 0) continue;
+			const auto& target = buffer.GetRegisters().GetRenderTarget(slot);
+			color_metadata |= target.info.dcc_compression_enable || target.info.cmask_fast_clear_enable;
+		}
+		const auto stages = std::span(state.vertex_info).first(state.programs.VertexStageCount());
+		const auto writes_memory = [](const ShaderVertexInputInfo& stage) {
+			const auto& info = stage.stage.program->info;
+			return info.uses_dma || info.uses_gds ||
+			       std::ranges::any_of(info.images, [](const auto& image) {
+				       return image.written || image.atomic;
+			       }) || std::ranges::any_of(info.buffers, [](const auto& resource) {
+				       return resource.written || resource.atomic;
+			       });
+		};
+		if (!control.depth_clear_enable && !control.stencil_clear_enable &&
+		    !control.copy_depth_to_color && !control.copy_stencil_to_color &&
+		    !buffer.GetRegisters().GetDepthRenderTarget().z_info.htile_acceleration &&
+		    !color_metadata && std::ranges::none_of(stages, writes_memory)) {
+			return false;
+		}
+	}
 	if (draw.IsIndexed()) {
 		LogDrawPhase(draw.Name(), "ResolveRenderColorTarget");
 	}
@@ -968,6 +1086,11 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		LogDrawPhase(draw.Name(), "ResolveRenderDepthTarget");
 	}
 	ResolveRenderDepthTarget(buffer, state.depth_info);
+	if (state.color_count == 0) {
+		// Diagnostics and depth-only operations can still inspect slot zero.
+		state.color_info[0] = {};
+	}
+
 
 	if (state.color_count == 0 && !state.depth_info.image_id && !state.ps_active) {
 		LogFramebufferSkip(draw.Name(), state.color_info[0], state.depth_info, buffer,
@@ -1235,7 +1358,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	std::unique_ptr<Buffer> canonical_index_upload;
 	if (!mesh_active) {
 		LogDrawPhase(draw.Name(), "PrepareVertexBuffers");
-		vertex_bindings = AcquireVertexBuffers(buffer, state.vertex_info[0]);
+		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
 		if (!triangle_indices.empty()) {
 			// An expanded strip can fill the utility ring and overwrite descriptor
 			// uploads belonging to this not-yet-recorded draw. Own its upload until
@@ -1259,7 +1382,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	    state.ps_active ? &state.ps_input_info : nullptr, topology, primitive_restart_enable,
 	    state.programs);
 	vk::ImageAspectFlags feedback_aspects;
-	const auto rendering =
+	auto rendering =
 	    AcquireRenderTargets(buffer, state.color_info, state.color_count, state.depth_info,
 	                         feedback_aspects, stages);
 
@@ -1310,6 +1433,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                        draw_dwords * sizeof(uint32_t), draw_data.data());
 	}
 
+#if defined(__ANDROID__) || defined(LUMEN_IOS_FEX_MODULE)
+	SelectMobileColorTarget(buffer, state, topology, mesh_active, stages, rendering);
+#endif
 	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
 	UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), state.depth_info,
 	                           rendering);
@@ -1453,7 +1579,7 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 
 	const DrawCallInfo draw {CommandBufferDebugOp::DrawIndex, args.index_count,
 	                        args.instance_count, args.first_instance};
-	DrawRenderState state {};
+	DrawRenderState state {.color_info = m_draw_colors.data()};
 	if (!PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state)) {
 		ResetBindings();
 		return;
@@ -1543,7 +1669,7 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 		ResetBindings();
 		return;
 	}
-	DrawRenderState state {};
+	DrawRenderState state {.color_info = m_draw_colors.data()};
 	if (!PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state)) {
 		ResetBindings();
 		return;

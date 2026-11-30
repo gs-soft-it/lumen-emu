@@ -54,6 +54,25 @@ include(cmake/Gen4ParentRuntime.cmake)
 include(cmake/Gen4Dependencies.cmake)
 add_subdirectory(externals)
 include_directories(src)
+add_executable(lumen_gen4_memory_budget_contract_test EXCLUDE_FROM_ALL
+    tests/memory_budget_contract_test.cpp)
+add_test(NAME lumen_gen4_memory_budget_contract COMMAND lumen_gen4_memory_budget_contract_test)
+set_tests_properties(lumen_gen4_memory_budget_contract PROPERTIES TIMEOUT 10)
+add_executable(lumen_gen4_backing_memory_contract_test EXCLUDE_FROM_ALL
+    tests/backing_memory_contract_test.cpp)
+add_test(NAME lumen_gen4_backing_memory_contract COMMAND lumen_gen4_backing_memory_contract_test)
+set_tests_properties(lumen_gen4_backing_memory_contract PROPERTIES TIMEOUT 30)
+if(UNIX)
+    add_executable(lumen_gen4_guest_stack_trace_test EXCLUDE_FROM_ALL
+        tests/guest_stack_trace_test.cpp)
+    add_test(NAME lumen_gen4_guest_stack_trace COMMAND lumen_gen4_guest_stack_trace_test)
+    set_tests_properties(lumen_gen4_guest_stack_trace PROPERTIES TIMEOUT 10)
+endif()
+add_executable(lumen_gen4_page_table_pool_contract_test EXCLUDE_FROM_ALL
+    tests/page_table_pool_contract_test.cpp)
+target_link_libraries(lumen_gen4_page_table_pool_contract_test PRIVATE Boost::headers)
+add_test(NAME lumen_gen4_page_table_pool_contract COMMAND lumen_gen4_page_table_pool_contract_test)
+set_tests_properties(lumen_gen4_page_table_pool_contract PROPERTIES TIMEOUT 30)
 if(APPLE)
     set(LUMEN_GEN4_MACOS_GPU_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos")
     include_directories(BEFORE "${LUMEN_GEN4_MACOS_GPU_ROOT}")
@@ -977,6 +996,7 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/readconst_snapshot_diag.h
                src/video_core/renderer_vulkan/vk_resource_pool.cpp
                src/video_core/renderer_vulkan/vk_resource_pool.h
+               src/video_core/renderer_vulkan/mobile_render_target.cpp
                src/video_core/renderer_vulkan/vk_scheduler.cpp
                src/video_core/renderer_vulkan/vk_scheduler.h
                src/video_core/renderer_vulkan/vk_shader_hle.cpp
@@ -1001,6 +1021,7 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/texture_cache/image_view.h
                src/video_core/texture_cache/sampler.cpp
                src/video_core/texture_cache/sampler.h
+               src/video_core/texture_cache/stencil_plane.cpp
                src/video_core/texture_cache/texture_cache.cpp
                src/video_core/texture_cache/texture_cache.h
                src/video_core/texture_cache/tile_manager.cpp
@@ -1312,6 +1333,18 @@ target_include_directories(lumen_gen4_counter_clock_contract_test PRIVATE src)
 target_compile_features(lumen_gen4_counter_clock_contract_test PRIVATE cxx_std_20)
 add_test(NAME lumen_gen4_counter_clock_contract COMMAND lumen_gen4_counter_clock_contract_test)
 set_tests_properties(lumen_gen4_counter_clock_contract PROPERTIES TIMEOUT 15)
+add_executable(lumen_gen4_videoout_flip_label_test EXCLUDE_FROM_ALL tests/videoout_flip_label_test.cpp)
+target_include_directories(lumen_gen4_videoout_flip_label_test PRIVATE src)
+target_link_libraries(lumen_gen4_videoout_flip_label_test PRIVATE spdlog::spdlog fmt::fmt Threads::Threads)
+add_test(NAME lumen_gen4_videoout_flip_label COMMAND lumen_gen4_videoout_flip_label_test)
+set_tests_properties(lumen_gen4_videoout_flip_label PROPERTIES TIMEOUT 15)
+
+add_executable(lumen_gen4_frame_interval_window_test EXCLUDE_FROM_ALL
+    tests/frame_interval_window_test.cpp)
+target_include_directories(lumen_gen4_frame_interval_window_test PRIVATE src)
+target_compile_features(lumen_gen4_frame_interval_window_test PRIVATE cxx_std_20)
+add_test(NAME lumen_gen4_frame_interval_window COMMAND lumen_gen4_frame_interval_window_test)
+set_tests_properties(lumen_gen4_frame_interval_window PROPERTIES TIMEOUT 15)
 add_executable(lumen_gen4_sharp_fetch_contract_test EXCLUDE_FROM_ALL
     tests/sharp_fetch_contract_test.cpp)
 target_include_directories(lumen_gen4_sharp_fetch_contract_test PRIVATE src)
@@ -1329,6 +1362,7 @@ set_tests_properties(lumen_gen4_primitive_expansion_contract PROPERTIES TIMEOUT 
 add_executable(lumen_gen4_guest_printf_test EXCLUDE_FROM_ALL tests/guest_printf_test.cpp)
 add_test(NAME lumen_gen4_guest_printf COMMAND lumen_gen4_guest_printf_test)
 add_executable(lumen_gen4_swapchain_policy_test EXCLUDE_FROM_ALL tests/swapchain_policy_test.cpp)
+target_link_libraries(lumen_gen4_swapchain_policy_test PRIVATE Vulkan::Headers)
 add_test(NAME lumen_gen4_swapchain_policy COMMAND lumen_gen4_swapchain_policy_test)
 add_executable(lumen_gen4_address_wait_queue_test EXCLUDE_FROM_ALL tests/address_wait_queue_test.cpp)
 target_link_libraries(lumen_gen4_address_wait_queue_test PRIVATE Threads::Threads)
@@ -1370,6 +1404,13 @@ set_tests_properties(lumen_gen4_ngs2_waveform_direct_contract PROPERTIES TIMEOUT
 
 
 if(NOT WIN32)
+    add_executable(lumen_gen4_bounded_file_read_contract_test EXCLUDE_FROM_ALL
+        tests/bounded_file_read_contract_test.cpp)
+    target_include_directories(lumen_gen4_bounded_file_read_contract_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME lumen_gen4_bounded_file_read_contract
+        COMMAND lumen_gen4_bounded_file_read_contract_test)
+    set_tests_properties(lumen_gen4_bounded_file_read_contract PROPERTIES TIMEOUT 30)
     add_executable(lumen_gen4_elf_loader_test EXCLUDE_FROM_ALL
         tests/elf_loader_test.cpp src/core/loader/elf.cpp
         src/core/loader/compiled_sdk.cpp
@@ -1552,10 +1593,23 @@ set_property(TARGET lumen_gen4_runtime PROPERTY SOURCES
     "${LUMEN_GEN4_ENTRY_SOURCES};$<TARGET_OBJECTS:lumen_gen4_core>")
 
 if(APPLE OR ANDROID)
-    set(gen4_native_contracts page_fault_watch resource_tracking_contract
-         image_binding_contract srt_flatten_contract msgdialog_network_notice_contract
+    set(gen4_native_contracts page_fault_watch memory_vma_split_contract buffer_garbage_collection_contract buffer_cpu_gpu_ownership_contract buffer_upload_chunk_contract vma_block_policy_contract texture_garbage_collection_contract resource_tracking_contract
+         image_binding_contract srt_flatten_contract shader_storage_capability_contract
+         bda_page_table_root_contract tiling_dispatch_contract tiling_transfer_span_contract detile_upload_chunk_contract shader_program_identity_contract
+         fragment_aux_interface_contract shared_memory_spill_contract
+         shader_shared_memory_barrier_contract shader_lane_contract shader_lane_gpu_contract
+         shader_buffer_specialization_contract shader_buffer_addtid_contract
+         shader_buffer_soffset_contract graphics_aux_module_lifetime_contract
+         shader_vertex_input_contract shader_vertex_input_gpu_contract shader_resource_variant_contract
+         shader_sampler_liveness_contract
+         shader_composite_shuffle_contract shader_msaa_array_contract shader_source_publication_contract
+         shader_decode_bounds_contract
+         msgdialog_network_notice_contract
          png_codec_contract ngs2_mixer avplayer_frame_lifetime_contract
-         avplayer_decoder_completion_contract detile_source_contract controller_delivery)
+         avplayer_decoder_completion_contract detile_source_contract controller_delivery
+         libc_export_alias_contract np_matching_lifecycle_contract np_matching_compat_contract)
+    list(APPEND gen4_native_contracts memory_flexible_decommit_contract image_copy_scratch_contract
+         texture_lookup_contract recursive_lock_contract)
     if(APPLE)
         list(APPEND gen4_native_contracts rect_list_contract desktop_input_contract)
         if(NOT ENABLE_FEX_GUEST_CPU)
@@ -1589,6 +1643,24 @@ if(APPLE OR ANDROID)
         add_test(NAME lumen_gen4_${contract} COMMAND lumen_gen4_${contract}_test)
         set_tests_properties(lumen_gen4_${contract} PROPERTIES TIMEOUT 15)
     endforeach()
+    set_tests_properties(lumen_gen4_bda_page_table_root_contract PROPERTIES TIMEOUT 120)
+    set_tests_properties(lumen_gen4_buffer_garbage_collection_contract lumen_gen4_buffer_cpu_gpu_ownership_contract lumen_gen4_buffer_upload_chunk_contract lumen_gen4_vma_block_policy_contract lumen_gen4_texture_garbage_collection_contract PROPERTIES TIMEOUT 120 LABELS graphics)
+    set_tests_properties(lumen_gen4_shader_lane_gpu_contract lumen_gen4_graphics_aux_module_lifetime_contract
+        lumen_gen4_shader_vertex_input_gpu_contract PROPERTIES
+        TIMEOUT 60 LABELS graphics SKIP_RETURN_CODE 77)
+    set_tests_properties(lumen_gen4_shader_resource_variant_contract PROPERTIES
+        TIMEOUT 60 LABELS compiler SKIP_RETURN_CODE 77)
+    set_tests_properties(lumen_gen4_shader_source_publication_contract PROPERTIES
+        TIMEOUT 60 LABELS compiler SKIP_RETURN_CODE 77)
+    set_tests_properties(lumen_gen4_tiling_dispatch_contract PROPERTIES TIMEOUT 120 LABELS graphics)
+    set_tests_properties(lumen_gen4_detile_upload_chunk_contract PROPERTIES TIMEOUT 120 LABELS graphics)
+    set_tests_properties(lumen_gen4_image_copy_scratch_contract PROPERTIES TIMEOUT 120 LABELS graphics)
+    set_tests_properties(lumen_gen4_texture_lookup_contract PROPERTIES TIMEOUT 120 LABELS graphics)
+    if(APPLE)
+        add_test(NAME lumen_gen4_fragment_aux_interface_gpu
+            COMMAND lumen_gen4_fragment_aux_interface_contract_test --gpu)
+        set_tests_properties(lumen_gen4_fragment_aux_interface_gpu PROPERTIES TIMEOUT 60 LABELS graphics)
+    endif()
     add_test(NAME lumen_gen4_ngs2_mixer_disabled
         COMMAND ${CMAKE_COMMAND} -E env --unset=LUMEN_EXPERIMENTAL_NGS2_AUDIO_RENDER
             $<TARGET_FILE:lumen_gen4_ngs2_mixer_test> --disabled)
@@ -1661,7 +1733,7 @@ endif()
 
 if(APPLE)
     set(gen4_macos_contracts np_lookup_contract np_in_game_message_contract
-        np_utility_contract np_plus_feature_contract np_matching_compat_contract
+        np_utility_contract np_plus_feature_contract
         rwlock_publication thread_exit_publication signal_chain memory_backing_alias_contract)
     if(NOT ENABLE_FEX_GUEST_CPU)
         list(APPEND gen4_macos_contracts audio_services ajm_at9_contract file_metadata)
@@ -1720,4 +1792,12 @@ if(APPLE)
     add_test(NAME lumen_gen4_guest_publication_snapshots
         COMMAND lumen_gen4_guest_publication_snapshots_test)
     set_tests_properties(lumen_gen4_guest_publication_snapshots PROPERTIES TIMEOUT 30 LABELS graphics)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND ARCHITECTURE STREQUAL "arm64")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/gen5/cmake/MacGuestAddressSpace.cmake")
+    lumen_reserve_mac_guest_address_space(lumen_gen4_runtime)
+    if(TARGET lumen_gen4_memory_backing_alias_contract_test)
+        lumen_reserve_mac_guest_address_space(lumen_gen4_memory_backing_alias_contract_test)
+    endif()
 endif()

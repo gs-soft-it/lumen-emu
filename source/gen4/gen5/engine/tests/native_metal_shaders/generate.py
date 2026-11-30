@@ -8,6 +8,8 @@ root = pathlib.Path(__file__).resolve().parent
 variants = [
     ("Vertex", "vert", []), ("CullVertex", "vert", ["CULL"]),
     ("FixedVertexInput", "vert", ["FIXED_VERTEX_INPUT"]),
+    ("CullInstanceGrid", "vert", ["FIXED_VERTEX_INPUT", "INSTANCE_GRID"]),
+    ("CullBaseInstanceGrid", "vert", ["FIXED_VERTEX_INPUT", "INSTANCE_GRID", "BASE_INSTANCE"]),
     ("Control3", "tesc", ["CONTROL_POINTS=3"]),
     ("Control4", "tesc", ["CONTROL_POINTS=4"]),
     ("TriangleEvaluation", "tese", []),

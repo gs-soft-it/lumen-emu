@@ -36,7 +36,7 @@ struct VertexAttribute {
         return static_cast<InstanceIdType>(instance_data);
     }
 
-    constexpr AmdGpu::Buffer GetSharp(const Shader::Info& info) const noexcept {
+    AmdGpu::Buffer GetSharp(const Shader::Info& info) const {
         auto buffer = info.ReadUdReg<AmdGpu::Buffer>(sgpr_base, dword_offset);
         buffer.base_address += inst_offset;
         if (data_format) {
@@ -46,11 +46,7 @@ struct VertexAttribute {
         return buffer;
     }
 
-    bool operator==(const VertexAttribute& other) const {
-        return semantic == other.semantic && dest_vgpr == other.dest_vgpr &&
-               num_elements == other.num_elements && sgpr_base == other.sgpr_base &&
-               dword_offset == other.dword_offset && instance_data == other.instance_data;
-    }
+    bool operator==(const VertexAttribute&) const = default;
 };
 
 struct FetchShaderData {

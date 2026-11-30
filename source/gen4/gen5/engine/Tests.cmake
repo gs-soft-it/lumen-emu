@@ -22,9 +22,18 @@ ps5_direct_test(lumen_ps5_direct_audio_timing_test
     "${KYTY_TESTS_DIR}/AudioOutTimingTests.cpp")
 target_link_libraries(lumen_ps5_direct_audio_timing_test PRIVATE SDL3::SDL3-static)
 
+ps5_direct_test(lumen_ps5_direct_audio_out2_port_test
+    "${KYTY_TESTS_DIR}/AudioOut2PortTests.cpp"
+    "${KYTY_SOURCE_DIR}/libs/libAudio2.cpp"
+    "${KYTY_SOURCE_DIR}/loader/timer.cpp")
+
 add_executable(lumen_ps5_direct_performance_options_test EXCLUDE_FROM_ALL
     "${CMAKE_CURRENT_SOURCE_DIR}/../tests/DirectPerformanceOptionsTest.cpp")
 target_compile_features(lumen_ps5_direct_performance_options_test PRIVATE cxx_std_20)
+
+add_executable(lumen_ps5_performance_schema_test EXCLUDE_FROM_ALL
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tests/PerformanceSchemaTest.cpp")
+target_compile_features(lumen_ps5_performance_schema_test PRIVATE cxx_std_17)
 
 add_executable(lumen_ps5_release_mem_batch_test EXCLUDE_FROM_ALL
     "${CMAKE_CURRENT_SOURCE_DIR}/../tests/ReleaseMemBatchTest.cpp")
@@ -198,6 +207,13 @@ target_include_directories(lumen_ps5_direct_renderer_test PRIVATE
     ${inc_headers} "${PROJECT_BINARY_DIR}")
 target_link_libraries(lumen_ps5_direct_renderer_test PRIVATE
     ${LUMEN_PS5_DIRECT_ENGINE_TARGET} ${kyty_emulator_link_libraries})
+if(LUMEN_ANDROID_SPIRV_PROGRAMS)
+    # These fixtures use the in-process validation API. The Android runtime invokes the
+    # standalone packaged programs and has no link dependency on the validator library.
+    foreach(test_target IN ITEMS lumen_ps5_direct_shader_cfg_test lumen_ps5_direct_renderer_test)
+        target_link_libraries(${test_target} PRIVATE SPIRV-Tools-static)
+    endforeach()
+endif()
 if(TARGET adrenotools)
     target_link_libraries(lumen_ps5_direct_renderer_test PRIVATE adrenotools)
 endif()

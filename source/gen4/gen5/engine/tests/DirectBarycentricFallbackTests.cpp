@@ -5,6 +5,9 @@
 
 #include <spirv-tools/libspirv.hpp>
 #include <spirv/unified1/spirv.hpp>
+#if defined(__APPLE__)
+#include "../../../../emulator/src/Graphics/Metal/MetalRawVertexInputs.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -366,6 +369,95 @@ std::vector<uint32_t> FunctionInstructions(std::span<const uint32_t> words) {
     }
     return {};
 }
+
+#if defined(__APPLE__)
+// Two adjacent guest attributes with three independently addressed corners
+// each. Ordinary float4 locations may force both arrays to move.
+std::vector<uint32_t> AdjacentRawInputs(uint32_t ordinary_count) {
+    std::string source =
+        "OpCapability Shader\nOpCapability FragmentBarycentricKHR\n"
+        "OpExtension \"SPV_KHR_fragment_shader_barycentric\"\nOpMemoryModel Logical GLSL450\n"
+        "OpEntryPoint Fragment %main \"main\" %color %first %second";
+    for (uint32_t i = 0; i < ordinary_count; ++i) source += " %ordinary" + std::to_string(i);
+    source += "\nOpExecutionMode %main OriginUpperLeft\nOpDecorate %color Location 0\n"
+              "OpDecorate %first PerVertexKHR\nOpDecorate %first Location 0\n"
+              "OpDecorate %second PerVertexKHR\nOpDecorate %second Location 1\n";
+    for (uint32_t i = 0; i < ordinary_count; ++i)
+        source += "OpDecorate %ordinary" + std::to_string(i) + " Location " + std::to_string(2 + i) + "\n";
+    source += R"(
+%void = OpTypeVoid
+%func = OpTypeFunction %void
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%uint = OpTypeInt 32 0
+%one = OpConstant %uint 1
+%three = OpConstant %uint 3
+%array = OpTypeArray %vec %three
+%inArray = OpTypePointer Input %array
+%in = OpTypePointer Input %vec
+%out = OpTypePointer Output %vec
+%color = OpVariable %out Output
+%first = OpVariable %inArray Input
+%second = OpVariable %inArray Input
+)";
+    for (uint32_t i = 0; i < ordinary_count; ++i)
+        source += "%ordinary" + std::to_string(i) + " = OpVariable %in Input\n";
+    source += R"(
+%main = OpFunction %void None %func
+%entry = OpLabel
+%index = OpIAdd %uint %one %one
+%pointer = OpAccessChain %in %first %index
+%otherPointer = OpAccessChain %in %second %one
+%value = OpLoad %vec %pointer
+%otherValue = OpLoad %vec %otherPointer
+%sum = OpFAdd %vec %value %otherValue
+OpStore %color %sum
+OpReturn
+OpFunctionEnd
+)";
+    return Assemble(source);
+}
+
+void MetalRawVertexInputContracts() {
+    using namespace Lumen::MetalVulkan;
+    std::vector<MetalRawVertexInput> mapping;
+    for (const auto modes : {0u, 1u, 2u, 3u}) {
+        const auto source = Fragment(modes, "", false, true);
+        auto result = source;
+        Check(LowerMetalRawVertexInputs(result, mapping) == VK_SUCCESS && mapping.size() == 1 &&
+              mapping[0].sourceLocation == 3 && mapping[0].firstOutputLocation == 3, "raw source/destination");
+        Validate(result, "native raw-corner fragment");
+        Check(FunctionInstructions(result) == FunctionInstructions(source), "raw arithmetic and indexing preserved");
+        const auto text = Disassemble(result);
+        Check((text.find("FragmentBarycentric") != std::string::npos) == (modes != 0) &&
+              (text.find("BuiltIn BaryCoordKHR") != std::string::npos) == bool(modes & 1) &&
+              (text.find("BuiltIn BaryCoordNoPerspKHR") != std::string::npos) == bool(modes & 2) &&
+              text.find("PerVertexKHR") == std::string::npos && text.find(" Flat") != std::string::npos,
+              "native barycentrics survive alongside the three flat corners");
+    }
+    const auto adjacent = AdjacentRawInputs(2);
+    Validate(adjacent, "adjacent raw input source");
+    auto result = adjacent;
+    Check(LowerMetalRawVertexInputs(result, mapping) == VK_SUCCESS && mapping.size() == 2 &&
+          mapping[0].sourceLocation == 0 && mapping[0].firstOutputLocation == 4 &&
+          mapping[1].sourceLocation == 1 && mapping[1].firstOutputLocation == 7,
+          "expanded arrays avoid ordinary and other raw inputs");
+    Validate(result, "adjacent raw input result");
+    Check(FunctionInstructions(result) == FunctionInstructions(adjacent), "dynamic corner access preserved");
+    auto ordinary = Fragment();
+    const auto unchanged = ordinary;
+    Check(LowerMetalRawVertexInputs(ordinary, mapping) == VK_SUCCESS && ordinary == unchanged && mapping.empty(),
+          "ordinary shader identical, previous metadata cleared");
+    for (const auto& source : {PerVertexPayload(false, 0), AdjacentRawInputs(26),
+                               Fragment(1, "", false, true, false, true)}) {
+        result = source;
+        mapping = {{17, 19}};
+        Check(LowerMetalRawVertexInputs(result, mapping) == VK_ERROR_FEATURE_NOT_PRESENT &&
+              result == source && mapping.size() == 1 && mapping[0].sourceLocation == 17 &&
+              mapping[0].firstOutputLocation == 19, "unsupported interface leaves inputs unchanged");
+    }
+}
+#endif
 
 void CheckReady(const Fallback::FragmentResult& fragment, unsigned expected_inputs) {
     Check(fragment.status == Fallback::Status::Ready, "fragment lowering: " + fragment.reason);
@@ -987,6 +1079,9 @@ void MeshCompactContracts() {
 } // namespace
 
 int main() {
+#if defined(__APPLE__)
+    MetalRawVertexInputContracts();
+#endif
     PrimitiveAssemblyContracts();
     PositiveContracts();
     QuadControlContracts();

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -24,6 +26,14 @@ class MultiLevelPageTable final {
     static constexpr size_t NumEntriesPerL1Page = 1ULL << SecondLevelBits;
 
     using L1Page = std::array<Entry, NumEntriesPerL1Page>;
+
+    // ObjectPool's default counts objects, not bytes. A texture-table page
+    // contains 1024 small_vectors, so 8192 pages would reserve hundreds of MiB
+    // before the first lookup. Bound each chunk by bytes and by the entire
+    // first-level table; an individually larger page still needs one slot.
+    static constexpr size_t PoolPages = std::max<size_t>(
+        1, std::min({size_t{8192}, size_t{1} << FirstLevelBits,
+                     size_t{1024 * 1024} / sizeof(L1Page)}));
 
 public:
     explicit MultiLevelPageTable() : first_level_map{1ULL << FirstLevelBits, nullptr} {}
@@ -68,7 +78,7 @@ public:
 
 private:
     std::vector<L1Page*> first_level_map{};
-    Common::ObjectPool<L1Page> page_alloc;
+    Common::ObjectPool<L1Page> page_alloc{PoolPages};
 };
 
 } // namespace VideoCore

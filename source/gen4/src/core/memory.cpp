@@ -12,6 +12,7 @@
 #include <unistd.h>
 #endif
 #include "common/elf_info.h"
+#include "common/read_self_memory.h"
 #include "core/emulator_settings.h"
 #include "core/file_sys/fs.h"
 #include "core/libraries/kernel/memory.h"
@@ -258,6 +259,31 @@ bool VisitSparseBacking(const Map& mappings, const u8* backing, VAddr address, u
     return size == 0;
 }
 } // namespace
+
+bool MemoryManager::TryReadGpuBacking(VAddr address, void* dest, u64 size) {
+    if (!dest || !size || size > std::numeric_limits<VAddr>::max() - address) return false;
+    std::shared_lock lock{mutex};
+    auto next = vma_map.upper_bound(address);
+    if (next == vma_map.begin()) return false;
+    const auto& vma = std::prev(next)->second;
+    const auto offset = address - vma.base;
+    if (!vma.IsMapped() || offset >= vma.size || size > vma.size - offset ||
+        False(vma.prot & (MemoryProt::GpuRead | MemoryProt::CpuRead))) {
+        return false;
+    }
+    if (!HasPhysicalBacking(vma)) {
+        int error{};
+        return Common::ReadSelfMemory(address, dest, size, error) == static_cast<std::ptrdiff_t>(size);
+    }
+    if (vma.phys_areas.empty()) return false;
+    auto* output = static_cast<u8*>(dest);
+    return VisitSparseBacking(vma_map, impl.BackingBase(), address, size,
+        [&](const u8* source, u64 count) {
+            std::memcpy(output, source, count);
+            output += count;
+            return true;
+        });
+}
 
 void MemoryManager::CopySparseMemoryFromBacking(VAddr address, u8* dest, u64 size) {
     std::shared_lock lock{mutex};
@@ -1344,9 +1370,10 @@ u64 MemoryManager::UnmapBytesFromEntry(VAddr virtual_addr, VirtualMemoryArea vma
                 // Coalesce with nearby flexible memory areas.
                 MergeAdjacent(fmem_map, new_fmem_handle);
 
-                // Zero out the old memory data
-                const auto unmap_hardware_address = impl.BackingBase() + phys_addr;
-                std::memset(unmap_hardware_address, 0, size_in_dma);
+                // Released flexible bytes must read as zero on reuse. Discard
+                // shared backing pages where possible instead of keeping freshly
+                // zeroed pages resident until the process exits.
+                impl.ZeroBacking(phys_addr, size_in_dma);
 
                 // Update flexible usage
                 flexible_usage -= size_in_dma;
@@ -1797,44 +1824,30 @@ s32 MemoryManager::SetDirectMemoryType(VAddr addr, u64 size, s32 memory_type) {
     return ORBIS_OK;
 }
 
-void MemoryManager::NameVirtualRange(VAddr virtual_addr, u64 size, std::string_view name) {
+s32 MemoryManager::NameVirtualRange(VAddr virtual_addr, u64 size, std::string_view name) {
+    if (size == 0) return ORBIS_OK;
+    if (size > UINT64_MAX - (16_KB - 1)) return ORBIS_KERNEL_ERROR_EINVAL;
+    const VAddr begin = Common::AlignDown(virtual_addr, 16_KB);
+    const u64 aligned_size = Common::AlignUp(size, 16_KB);
+    if (begin > UINT64_MAX - aligned_size) return ORBIS_KERNEL_ERROR_EINVAL;
+    const VAddr end = begin + aligned_size;
     std::scoped_lock lk{mutex, unmap_mutex};
     const auto mapping_mutation = mapping_generation.BeginMutation();
-
-    // Sizes are aligned up to the nearest 16_KB
-    u64 aligned_size = Common::AlignUp(size, 16_KB);
-    // Addresses are aligned down to the nearest 16_KB
-    VAddr aligned_addr = Common::AlignDown(virtual_addr, 16_KB);
-
-    ASSERT_MSG(IsValidMapping(aligned_addr, aligned_size),
-               "Attempted to access invalid address {:#x}", aligned_addr);
-    auto it = FindVMA(aligned_addr);
-    u64 remaining_size = aligned_size;
-    VAddr current_addr = aligned_addr;
-    while (remaining_size > 0 && it != vma_map.end()) {
-        const u64 start_in_vma = current_addr - it->second.base;
-        const u64 size_in_vma = std::min<u64>(remaining_size, it->second.size - start_in_vma);
-        // Nothing needs to be done to free VMAs
-        if (!it->second.IsFree()) {
-            if (size_in_vma < it->second.size) {
-                it = CarveVMA(current_addr, size_in_vma);
-                auto& new_vma = it->second;
-                new_vma.name = name;
-            } else {
-                auto& vma = it->second;
-                vma.name = name;
-            }
+    auto it = vma_map.upper_bound(begin);
+    if (it != vma_map.begin()) --it;
+    // Range names apply to existing mappings and reservations. Holes carry
+    // no name and must not pre-seed mappings that may be created later.
+    while (it != vma_map.end() && it->second.base < end) {
+        const VAddr start = std::max(begin, it->second.base);
+        const VAddr stop = std::min<VAddr>(end, it->second.base + it->second.size);
+        if (start < stop && !it->second.IsFree() && it->second.name != name) {
+            it = CarveVMA(start, stop - start);
+            it->second.name = name;
+            it = MergeAdjacent(vma_map, it);
         }
-        remaining_size -= size_in_vma;
-        current_addr += size_in_vma;
-
-        // Check if VMA can be merged with adjacent areas after modifications.
-        it = MergeAdjacent(vma_map, it);
-        if (it->second.base + it->second.size <= current_addr) {
-            // If we're now in the next VMA, then go to the next handle.
-            it++;
-        }
+        ++it;
     }
+    return ORBIS_OK;
 }
 
 s32 MemoryManager::GetDirectMemoryType(PAddr addr, s32* directMemoryTypeOut,
@@ -1879,6 +1892,30 @@ s32 MemoryManager::IsStack(VAddr addr, void** start, void** end) {
     if (end != nullptr) {
         *end = reinterpret_cast<void*>(stack_end);
     }
+    return ORBIS_OK;
+}
+
+s32 MemoryManager::GetPageTableStats(s32* cpu_total, s32* cpu_available,
+                                     s32* gpu_total, s32* gpu_available) {
+    if (!cpu_total || !cpu_available || !gpu_total || !gpu_available)
+        return ORBIS_KERNEL_ERROR_EFAULT;
+    // Match the console page-table model used by the direct runtime.
+    constexpr u64 entry_span = 2_MB;
+    constexpr u64 entry_count = (4ULL << 30) / entry_span;
+    u64 cpu_used{};
+    u64 gpu_used{};
+    {
+        std::shared_lock lock{mutex};
+        for (const auto& [base, vma] : vma_map) {
+            if (!vma.IsMapped()) continue;
+            const u64 entries = (base + vma.size - 1) / entry_span - base / entry_span + 1;
+            if (True(vma.prot & (MemoryProt::CpuReadWrite | MemoryProt::CpuExec))) cpu_used += entries;
+            if (True(vma.prot & MemoryProt::GpuReadWrite)) gpu_used += entries;
+        }
+    }
+    *cpu_total = *gpu_total = static_cast<s32>(entry_count);
+    *cpu_available = static_cast<s32>(entry_count - std::min(entry_count, cpu_used));
+    *gpu_available = static_cast<s32>(entry_count - std::min(entry_count, gpu_used));
     return ORBIS_OK;
 }
 
@@ -2046,44 +2083,43 @@ MemoryManager::VMAHandle MemoryManager::Split(VMAHandle vma_handle, u64 offset_i
     auto& old_vma = vma_handle->second;
     ASSERT(offset_in_vma < old_vma.size && offset_in_vma > 0);
 
-    auto new_vma = old_vma;
-    old_vma.size = offset_in_vma;
-    new_vma.base += offset_in_vma;
-    new_vma.size -= offset_in_vma;
+    // Copy only mapping metadata. Physical entries wholly on either side keep
+    // their nodes; splitting a fragmented pool must not duplicate every node.
+    VirtualMemoryArea new_vma{
+        .base = old_vma.base + offset_in_vma,
+        .size = old_vma.size - offset_in_vma,
+        .type = old_vma.type,
+        .prot = old_vma.prot,
+        .name = old_vma.name,
+        .fd = old_vma.fd,
+        .disallow_merge = old_vma.disallow_merge,
+    };
 
-    if (HasPhysicalBacking(new_vma)) {
-        // Update physical areas map for both areas
-        new_vma.phys_areas.clear();
-
-        std::map<uintptr_t, PhysicalMemoryArea> old_vma_phys_areas;
-        for (auto& [offset, region] : old_vma.phys_areas) {
-            // Fully contained in first VMA
-            if (offset + region.size <= offset_in_vma) {
-                old_vma_phys_areas[offset] = region;
-            }
-            // Split between both VMAs
-            if (offset < offset_in_vma && offset + region.size > offset_in_vma) {
-                // Create region in old VMA
-                u64 size_in_old = offset_in_vma - offset;
-                old_vma_phys_areas[offset] = PhysicalMemoryArea{
-                    region.base, size_in_old, region.memory_type, region.dma_type};
-                // Create region in new VMA
-                PAddr new_base = region.base + size_in_old;
-                u64 size_in_new = region.size - size_in_old;
-                new_vma.phys_areas[0] =
-                    PhysicalMemoryArea{new_base, size_in_new, region.memory_type, region.dma_type};
-            }
-            // Fully contained in new VMA
-            if (offset >= offset_in_vma) {
-                new_vma.phys_areas[offset - offset_in_vma] = region;
+    if (HasPhysicalBacking(old_vma)) {
+        auto right = old_vma.phys_areas.lower_bound(offset_in_vma);
+        if (right != old_vma.phys_areas.begin()) {
+            auto& [offset, region] = *std::prev(right);
+            const u64 size_in_old = offset_in_vma - offset;
+            if (size_in_old < region.size) {
+                new_vma.phys_areas.emplace(0, PhysicalMemoryArea{
+                    region.base + size_in_old, region.size - size_in_old,
+                    region.memory_type, region.dma_type});
+                region.size = size_in_old;
             }
         }
-
-        // Set old_vma's physical areas map to the newly created map
-        old_vma.phys_areas = old_vma_phys_areas;
+        while (right != old_vma.phys_areas.end()) {
+            auto node = old_vma.phys_areas.extract(right++);
+            node.key() -= offset_in_vma;
+            new_vma.phys_areas.insert(new_vma.phys_areas.end(), std::move(node));
+        }
+    } else {
+        // Non-backed mappings normally have no physical entries. Preserve the
+        // existing metadata semantics for every mapping type.
+        new_vma.phys_areas = old_vma.phys_areas;
     }
-
-    return vma_map.emplace_hint(std::next(vma_handle), new_vma.base, new_vma);
+    old_vma.size = offset_in_vma;
+    const VAddr new_base = new_vma.base;
+    return vma_map.emplace_hint(std::next(vma_handle), new_base, std::move(new_vma));
 }
 
 MemoryManager::PhysHandle MemoryManager::Split(PhysMap& map, PhysHandle phys_handle,

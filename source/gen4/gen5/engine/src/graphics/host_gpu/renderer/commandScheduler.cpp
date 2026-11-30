@@ -210,17 +210,31 @@ void CommandScheduler::Wait(uint64_t tick) {
 }
 
 void CommandScheduler::PopPendingOperations() {
-	m_master.Refresh();
 	for (;;) {
 		PendingOperation operation;
 		{
+			std::lock_guard lock(m_operation_mutex);
+			if (m_pending_operations.empty()) {
+				// Draws and dispatches reach this point per call: do not pay a
+				// timeline query (a blocking ioctl on some drivers) for an empty
+				// ordinary queue.
+				return;
+			}
+			if (m_master.IsFree(m_pending_operations.front().tick)) {
+				operation = std::move(m_pending_operations.front());
+				m_pending_operations.pop();
+			}
+		}
+		if (!operation.callback) {
+			// The oldest pending operation is not known free: advance the cached
+			// GPU tick once, outside the lock, then re-check under the lock.
+			m_master.Refresh();
 			std::lock_guard lock(m_operation_mutex);
 			if (m_pending_operations.empty() ||
 			    !m_master.IsFree(m_pending_operations.front().tick)) {
 				return;
 			}
-			operation = std::move(m_pending_operations.front());
-			m_pending_operations.pop();
+			continue;
 		}
 		WaitPriorityOperations(operation.tick);
 		RunOperation(std::move(operation.callback));

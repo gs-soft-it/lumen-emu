@@ -56,6 +56,7 @@ struct ImageInfo {
     s32 SliceOf(const ImageInfo& info, s32 mip) const;
 
     bool IsCompatible(const ImageInfo& info) const;
+    [[nodiscard]] ImageInfo StencilPlane() const;
     void UpdateSize();
 
     struct {
@@ -87,6 +88,8 @@ struct ImageInfo {
     u8 bank_swizzle{};
     bool alt_tile{};
 
+    AmdGpu::TileMode stencil_tile_mode{};
+    u32 stencil_height{};
     VAddr stencil_addr{};
     u32 stencil_size{};
 };

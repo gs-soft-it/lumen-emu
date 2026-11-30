@@ -114,6 +114,7 @@ private:
 private:
     GraphicsPipelineKey key;
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
+    u32 vertex_input_mask{};
 };
 
 } // namespace Vulkan

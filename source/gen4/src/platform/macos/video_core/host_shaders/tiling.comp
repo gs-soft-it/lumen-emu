@@ -6,6 +6,9 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
+#ifdef USE_PHYSICAL_BUFFERS
+#extension GL_EXT_buffer_reference2 : require
+#endif
 
 layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -23,6 +26,15 @@ layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 // #define MACRO_TILE_ASPECT
 
 #define BYTES_PER_PIXEL (BITS_PER_PIXEL / 8)
+
+// Physical load/store alignment must cover the largest scalar in BLOCK_TYPE.
+#if BITS_PER_PIXEL == 8
+#define BLOCK_SCALAR_ALIGNMENT 1
+#elif BITS_PER_PIXEL == 16
+#define BLOCK_SCALAR_ALIGNMENT 2
+#else
+#define BLOCK_SCALAR_ALIGNMENT 4
+#endif
 
 #if BITS_PER_PIXEL == 8
 #define BLOCK_TYPE uint8_t
@@ -92,6 +104,14 @@ struct MipInfo {
     uint offset;
 };
 
+#ifdef USE_PHYSICAL_BUFFERS
+layout (buffer_reference, scalar, buffer_reference_align = BLOCK_SCALAR_ALIGNMENT) buffer TiledBuffer {
+    BLOCK_TYPE tiled_data[];
+};
+layout (buffer_reference, scalar, buffer_reference_align = BLOCK_SCALAR_ALIGNMENT) buffer LinearBuffer {
+    BLOCK_TYPE linear_data[];
+};
+#else
 layout (set = 0, binding = 0, scalar) buffer InputBuf {
     BLOCK_TYPE tiled_data[];
 };
@@ -99,12 +119,20 @@ layout (set = 0, binding = 0, scalar) buffer InputBuf {
 layout (set = 0, binding = 1, scalar) buffer OutputBuf {
     BLOCK_TYPE linear_data[];
 };
+#endif
 
 layout (set = 0, binding = 2, scalar) uniform TilingInfo {
     uint bank_swizzle;
     uint num_slices;
     uint num_mips;
     MipInfo mips[16];
+    uint total_texels;
+    uint first_texel;
+    uint dispatch_texels;
+#ifdef USE_PHYSICAL_BUFFERS
+    uint64_t tiled_address;
+    uint64_t linear_address;
+#endif
 } info;
 
 uint32_t ComputePixelIndexWithinMicroTile(uint32_t x, uint32_t y, uint32_t z) {
@@ -212,7 +240,8 @@ uint32_t ComputePixelIndexWithinMicroTile(uint32_t x, uint32_t y, uint32_t z) {
 
 #if ARRAY_MODE == ARRAY_1D_TILED_THIN1 || ARRAY_MODE == ARRAY_1D_TILED_THICK
 uint32_t ComputeSurfaceAddrFromCoordMicroTiled(uint32_t x, uint32_t y, uint32_t slice, uint32_t pitch, uint32_t height, uint32_t sample_index) {
-    uint32_t slice_bytes = BITS_TO_BYTES(pitch * height * MICRO_TILE_THICKNESS * BITS_PER_PIXEL * NUM_SAMPLES);
+    // Keep large surfaces in byte units: a valid 512 MiB slice overflows u32 bits.
+    uint32_t slice_bytes = pitch * height * MICRO_TILE_THICKNESS * BYTES_PER_PIXEL * NUM_SAMPLES;
 
     uint32_t micro_tiles_per_row = pitch / MICRO_TILE_WIDTH;
     uint32_t micro_tile_index_x = x / MICRO_TILE_WIDTH;
@@ -410,7 +439,15 @@ uint32_t ComputeSurfaceAddrFromCoordMacroTiled(uint32_t x, uint32_t y, uint32_t 
 #endif
 
 void main() {
-    uint byte_offset = gl_GlobalInvocationID.x * BYTES_PER_PIXEL;
+    uint group = (gl_WorkGroupID.z * gl_NumWorkGroups.y + gl_WorkGroupID.y) *
+                 gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint group_count = info.dispatch_texels / 64u + uint(info.dispatch_texels % 64u != 0u);
+    if (group >= group_count) return;
+    uint local_index = group * 64u + gl_LocalInvocationID.x;
+    if (local_index >= info.dispatch_texels) return;
+    uint linear_index = info.first_texel + local_index;
+    if (linear_index < info.first_texel || linear_index >= info.total_texels) return;
+    uint byte_offset = linear_index * BYTES_PER_PIXEL;
     uint mip = 0;
     while (mip < info.num_mips) {
         if (byte_offset >= info.mips[mip].offset &&
@@ -434,9 +471,20 @@ void main() {
     tiled_offset += ComputeSurfaceAddrFromCoordMacroTiled(x, y, slice, pitch, height, sample_index);
 #endif
 
+    if (tiled_offset / BYTES_PER_PIXEL >= info.total_texels) return;
+#ifdef USE_PHYSICAL_BUFFERS
+    TiledBuffer tiled = TiledBuffer(info.tiled_address);
+    LinearBuffer linear = LinearBuffer(info.linear_address);
 #ifdef IS_TILER
-    tiled_data[tiled_offset / BYTES_PER_PIXEL] = linear_data[gl_GlobalInvocationID.x];
+    tiled.tiled_data[tiled_offset / BYTES_PER_PIXEL] = linear.linear_data[local_index];
 #else
-    linear_data[gl_GlobalInvocationID.x] = tiled_data[tiled_offset / BYTES_PER_PIXEL];
+    linear.linear_data[local_index] = tiled.tiled_data[tiled_offset / BYTES_PER_PIXEL];
+#endif
+#else
+#ifdef IS_TILER
+    tiled_data[tiled_offset / BYTES_PER_PIXEL] = linear_data[local_index];
+#else
+    linear_data[local_index] = tiled_data[tiled_offset / BYTES_PER_PIXEL];
+#endif
 #endif
 }

@@ -51,6 +51,7 @@
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <cerrno>
+#include <pthread.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -5425,6 +5426,40 @@ void TestNewShaderRecompilerScalarMemoryBindingDomains() {
             ShaderRecompiler::IR::ResourceKind::ScalarBuffer) == 1u,
         "descriptor scalar load did not remain a live typed buffer operation");
   CheckSpirvBinaryValidates(buffer.spirv);
+
+  // A V# read at a dynamic SRT offset is evaluated on the host and leaves no
+  // GPU address load behind.
+  const uint32_t dynamic_shader[] = {
+      EncodeSmem0(0x02, 12, 4),
+      0u, // s_load_dwordx4 s[12:15], s[8:9], s0
+      EncodeSmem0(0x08, 16, 6),
+      125u << 25u, // s_buffer_load_dword s16, s[12:15], 0x0
+      EncodeVop1(0x01, 0, 16),
+      EncodeExp0(0x00, 0x1),
+      EncodeExp1(0, 0, 0, 0),
+      EncodeSopp(0x01),
+  };
+  std::array<uint32_t, 8> table{};
+  table[4] = 0x2000u;
+  table[6] = 4u;
+  const auto table_address = reinterpret_cast<uint64_t>(table.data());
+  std::array<uint32_t, 12> dynamic_user_data{};
+  dynamic_user_data[0] = 16u;
+  dynamic_user_data[8] = static_cast<uint32_t>(table_address);
+  dynamic_user_data[9] = static_cast<uint32_t>(table_address >> 32u);
+
+  auto dynamic_options = MakeCompileOptions(ShaderType::Pixel);
+  dynamic_options.user_data = dynamic_user_data;
+
+  auto dynamic = RecompileForTest(dynamic_shader, dynamic_options);
+  const auto& dynamic_counts = dynamic.program.bindings.descriptor_counts;
+  Check(dynamic.program.info.buffers.size() == 1u &&
+            dynamic.program.info.buffers[0].live &&
+            !dynamic.program.info.uses_dma &&
+            dynamic_counts[static_cast<size_t>(BindingKind::Buffers)] == 1 &&
+            dynamic_counts[static_cast<size_t>(BindingKind::BdaPagetable)] == 0,
+        "host-evaluated dynamic V# read kept the DMA domain");
+  CheckSpirvBinaryValidates(dynamic.spirv);
 }
 
 void TestNewShaderRecompilerImageQueryTranslation() {
@@ -10029,6 +10064,44 @@ void TestNewShaderRecompilerCfgIrreducibleDispatcher() {
   CheckSpirvBinaryValidates(result.spirv);
 }
 
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+void TestNewShaderRecompilerCfgComponentsOfLongPath() {
+  using namespace ShaderRecompiler;
+  // Each s_branch to the next instruction ends a block, so the loop below spans blocks 1..path.
+  constexpr uint32_t path = 1024;
+  std::vector<uint32_t> shader(path, EncodeSopp(0x02, 0));
+  shader.push_back(EncodeSopp(0x04, 0u - path)); // s_cbranch_scc0 back to block 1
+  shader.push_back(EncodeSopp(0x01));            // s_endpgm
+  struct Build {
+    Decoder::Program decoded;
+    CFG::Graph graph;
+  } build;
+  Decoder::DecodeProgram(std::span{shader}, build.decoded);
+
+  // A 64 KiB stack holds far fewer host frames than the path has blocks.
+  pthread_attr_t attributes;
+  Check(pthread_attr_init(&attributes) == 0 &&
+            pthread_attr_setstacksize(&attributes, 64 * 1024) == 0,
+        "configure a small translation stack");
+  pthread_t thread;
+  Check(pthread_create(&thread, &attributes, [](void *opaque) -> void * {
+    auto &build = *static_cast<Build *>(opaque);
+    build.graph = CFG::BuildGraph(build.decoded);
+    return nullptr;
+  }, &build) == 0 && pthread_join(thread, nullptr) == 0,
+        "build the CFG on a 64 KiB stack");
+  pthread_attr_destroy(&attributes);
+
+  const auto &components = build.graph.components;
+  Check(components.size() == 3u &&
+            components[0].blocks == std::vector<uint32_t>{path + 1u} &&
+            components[1].blocks.size() == path &&
+            components[1].entry_blocks == std::vector<uint32_t>{1u} &&
+            components[2].blocks == std::vector<uint32_t>{0u},
+        "long block path lost its loop component or the completion order");
+}
+#endif
+
 void TestNewShaderRecompilerDispatcherSpillsU32x3() {
   using namespace ShaderRecompiler;
 
@@ -10533,6 +10606,38 @@ void TestNewShaderRecompilerBranchConditionForms() {
   }
 }
 
+void TestStageModuleCacheKeys() {
+  using F = Prospero::BufferFormat;
+  const auto key = [](F format) {
+    ShaderVertexInputInfo vertex{};
+    vertex.resources_num = 1;
+    vertex.resources[0].fields[3] = static_cast<uint32_t>(format) << 12u;
+    return MakeStageStaticKey(vertex);
+  };
+  Check(key(F::k8_8_8_8UInt) == key(F::k16_16_16_16UInt) &&
+            key(F::k8_8_8_8UNorm) == key(F::k32_32_32_32Float) &&
+            key(F::k8_8_8_8UInt) != key(F::k8_8_8_8SInt) &&
+            key(F::k8_8_8_8UInt) != key(F::k8_8UInt),
+        "vertex module key must preserve channel count and signedness across formats");
+
+  ShaderVertexInputInfo layout{};
+  layout.logical_stage = ShaderType::Local;
+  layout.tess = {.input_control_points = 3, .output_control_points = 3,
+                 .ls_stride = 32, .hs_stride = 48, .domain = 1, .partitioning = 2,
+                 .output_topology = 2};
+  const auto local = MakeStageStaticKey(layout);
+  layout.tess.hs_stride += 16;
+  Check(local == MakeStageStaticKey(layout), "local shader depends on hull output stride");
+  layout.tess.ls_stride += 16;
+  Check(local != MakeStageStaticKey(layout), "local shader lost its vertex stride");
+  layout.logical_stage = ShaderType::TessellationEvaluation;
+  const auto evaluation = MakeStageStaticKey(layout);
+  layout.tess.input_control_points++;
+  Check(evaluation == MakeStageStaticKey(layout), "evaluation shader depends on hull input count");
+  layout.tess.partitioning++;
+  Check(evaluation != MakeStageStaticKey(layout), "evaluation shader lost its partitioning");
+}
+
 void TestGraphicsComputeGetreg() {
   using namespace ShaderRecompiler;
   for (const auto [word, expected] : {std::pair{0xb96a1818u, 6u}, std::pair{0xb96a0a18u, 0u}}) {
@@ -10556,7 +10661,7 @@ void TestGraphicsComputeGetreg() {
           wrote_vcc = true;
         }
       }
-      Check(wrote_vcc, "GETREG did not write VCC_LO");
+      Check(wrote_vcc && program.info.reads_queue_id, "GETREG lost its VCC write or queue dependency");
     }
   }
   const uint32_t shader[] = {0xb96a1818u, EncodeSopp(0x01)};
@@ -10571,9 +10676,8 @@ void TestGraphicsComputeGetreg() {
   (void)PrepareProgram(regs, sh, graphics);
   (void)PrepareProgram(regs, sh, async);
   Check(!graphics.async_compute && async.async_compute &&
-            MakeStageStaticKey(graphics) != MakeStageStaticKey(async) &&
-            MakeStageStaticKey(graphics).size() == MakeStageStaticKey(async).size(),
-        "compute input reset or cache identity lost queue provenance");
+            MakeStageStaticKey(graphics) == MakeStageStaticKey(async),
+        "queue-independent compute key must retain the dispatch queue in input state");
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   auto options = MakeCompileOptions(ShaderType::Compute);
   options.input_info.compute = &async;
@@ -15906,7 +16010,15 @@ int main(int argc, char **argv) {
 
   EnsureConfigInitialized();
   if (argc == 2 && std::strcmp(argv[1], "--upstream-perf-only") == 0) {
+    TestGraphicsComputeGetreg();
+    TestRayTracingInstructions();
+    TestStageModuleCacheKeys();
+    TestNewShaderRecompilerScalarMemoryBindingDomains();
+    TestDemandDrivenSpirvDeclarations();
     TestShaderProgramHash();
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+    TestNewShaderRecompilerCfgComponentsOfLongPath();
+#endif
     TestTypedEntryStateIsMinimal();
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
     TestFinalSsaRejectsRegisterStatePseudos();
@@ -16035,6 +16147,9 @@ int main(int argc, char **argv) {
   TestNewShaderRecompilerCfgPrunesUnreachableSelectionEntry();
   TestNewShaderRecompilerCfgFailedStructurizationPreservesGraph();
   TestNewShaderRecompilerCfgIrreducibleDispatcher();
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+  TestNewShaderRecompilerCfgComponentsOfLongPath();
+#endif
   TestNewShaderRecompilerDispatcherSpillsU32x3();
   TestNewShaderRecompilerPlanningOnlyLoads();
   TestNewShaderRecompilerNativeU64Translation();

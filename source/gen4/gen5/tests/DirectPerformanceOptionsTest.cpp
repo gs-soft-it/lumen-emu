@@ -19,6 +19,12 @@ std::array<const char*, names.size()> values {};
 const char* Lookup(const char* name) {
     for (std::size_t index = 0; index < names.size(); ++index)
         if (std::strcmp(name, names[index]) == 0) return values[index];
+    namespace Schema = Lumen::Ps5::PerformanceSchema;
+    if (std::strcmp(name, Schema::kSnapshotEnvironment) == 0 ||
+        std::strcmp(name, Schema::kSnapshotFileEnvironment) == 0 ||
+        std::strcmp(name, Schema::kSettings[Schema::kFexVeneerCache].environment) == 0 ||
+        std::strcmp(name, Schema::kSettings[Schema::kFexMaxInst].environment) == 0)
+        return nullptr;
     std::abort();
 }
 void Check(bool condition) {
@@ -83,6 +89,11 @@ int main(int argc, char** argv) {
     const bool expected_uniform_metadata = !initial_off && !uniform_metadata_off;
     const bool expected_filesystem_cache = !initial_off && !filesystem_cache_off;
     const bool expected_fallback = !initial_off && !fallback_off;
+    namespace Schema = Lumen::Ps5::PerformanceSchema;
+    Check(unsetenv(Schema::kSnapshotEnvironment) == 0);
+    Check(unsetenv(Schema::kSnapshotFileEnvironment) == 0);
+    Check(unsetenv(Schema::kSettings[Schema::kFexVeneerCache].environment) == 0);
+    Check(unsetenv(Schema::kSettings[Schema::kFexMaxInst].environment) == 0);
     for (const char* name : names)
         Check((initial_off ? setenv(name, "0", 1) : unsetenv(name)) == 0);
     if (uniform_metadata_on) Check(setenv(names[7], "1", 1) == 0);

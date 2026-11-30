@@ -155,6 +155,12 @@ void TestFsync() {
   Check(FileSystem::KernelClose(fd) == OK && fsync(fd) == -1 &&
             *Libs::Posix::GetErrorAddr() == Libs::Posix::POSIX_EBADF,
         "closed fsync descriptor reports POSIX EBADF");
+  for (const auto& [path, flags] : {std::pair{"/savedata0", 0x20000}, std::pair{Path, 0},
+                                    std::pair{"/dev/urandom", 2}}) {
+    const int sync_fd = FileSystem::KernelOpen(path, flags, 0);
+    Check(sync_fd >= 3 && fsync(sync_fd) == OK && FileSystem::KernelClose(sync_fd) == OK,
+          "sync directory, read-only regular file and virtual random device");
+  }
 }
 
 void CheckMountRoot(const std::filesystem::path &root) {

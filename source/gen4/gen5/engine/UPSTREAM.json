@@ -7,7 +7,19 @@
   "cpu_engine": {
     "source": "source/gen4/src/core/fex/fex_guest_engine_direct.cpp",
     "upstream_modified": false,
-    "sha256": "6065edd48f1aaefb453ddec57f53d0318c240a018fbc8e4095ada9044ce4dff5",
+    "sha256": "c87bf49fd3582435a7ae8b7dd136ede5d3ec14f0ad49ea2d2314020cfd2d6ec8",
+    "reviewed_shared_source": {
+      "revision": "e75c9ed283bf8d47681e3a5cf1667daa780f5384",
+      "previous_revision": "81861cfa9c6d8a5ce84cc06e125340e46bcb8994",
+      "previous_sha256": "662d74dd7d658eaf642f687ffc5b98d0f6e67886a370f3a69a9f0a70c1b799db",
+      "scope": "The shared Gen4 host bridge from this revision is reused without a PS5-specific source overlay. Previously committed Darwin/iOS VM/JIT adaptations and a guarded guest-PC diagnostic are included; the FEX vendor pin and sources are unchanged by this reconciliation.",
+      "local_adaptation": {
+        "date": "2026-11-14",
+        "previous_sha256": "6065edd48f1aaefb453ddec57f53d0318c240a018fbc8e4095ada9044ce4dff5",
+        "sha256": "1535b3f5483de372be1d4eacc12930553d9f46eac39e84ef1cd3059914fc22e8",
+        "scope": "Extract pending Orbis signal delivery into a noinline member after unchanged polling and predicate. The delivery body is byte-identical; PS5 includes the same shared source, with no vendor FEX or PS5-specific source change."
+      }
+    },
     "fex_revision": "f2b679f6028ce1c38875233aecfcf5d3f8ebecec",
     "darwin_host_adaptation": "Mach VM inventory preserves current permissions across concurrent adjacent-region coalescing; no FEX vendor modification.",
     "fatal_error_logging": "The shared host bridge reports FEX fatal errors to stderr and Android logcat before preserving the original FEX trap."
@@ -62,6 +74,9 @@
     "Capability-qualified fragment quad partitioning for native subgroup widths below32 uses constant quad-prefix DPP broadcasts and certified control votes. Read-only resources, whole-program observable-state and finite-loop proofs, enabled QuadControl/MaximalReconvergence features and final SPIR-V validation are required; unproven raster wave semantics remain denied.",
     "Barycentric preprocessing, geometry and mesh rewriting preserve the actual enabled fragment quad-control contract; ordinary quad fragments pass through unchanged and the final native-module capability gate remains authoritative.",
     "iOS direct FEX derives a bounded SPIR-V operand reader from the Khronos MIT core and GLSL.std.450 grammars. It preserves ID-reference classification for mesh pointer-escape checks and validates binary structure before the existing Metal compiler; desktop and Android retain the SPIRV-Tools validation path.",
+    "The global direct-PS5 performance schema selectively derives from Ziran123lst/lumen-emu commit 63cae3e8e5281980bd15f98a111182db664f6b73. Twelve existing selectors retain their defaults and individual environment precedence over sparse persisted overrides; Tests.cmake adds an isolated C++17 correctness target for bounded atomic JSON, canonical serialization and startup latching, without presets, cache-interval changes or runtime performance claims.",
+    "Android and iOS share game audio mute and an optional 1280x720 presentation mode with reduced rasterization for compatible color passes.",
+    "Android DIRECT uses separate installed Khronos command-line programs for Vulkan 1.3 shader validation and diagnostic disassembly. Runtime mesh operand inspection uses the Khronos grammar-derived reader. SPIRV-Tools is not linked into the engine on this target.",
     "iOS build support covers the direct FEX runtime framework and its native Metal dependencies."
   ],
   "performance_opt_ins": {
@@ -93,12 +108,12 @@
   "files": [
     {
       "path": "NOTICE.txt",
-      "sha256": "f8c3a8b4c0c3fcb2513d10940cf5ebc90c873911bf85a1f47db09457da87fdd4",
+      "sha256": "158503f9f36ac315b206d28b42c459f54fcae5dcff670c0eed0c57139efc6f03",
       "origin": "integration"
     },
     {
       "path": "Tests.cmake",
-      "sha256": "b5e4154e65dc25c81a5b369edd63046dbb1c5db13abd70bbcf8e40c7db01213c",
+      "sha256": "f2b9e9bd4dd0db9fdc9ff8a029193395d6db6045a37edf80b95d5dd7415d6d7e",
       "origin": "integration"
     },
     {
@@ -355,7 +370,7 @@
     },
     {
       "path": "src/common/arm64MemoryAccess.cpp",
-      "sha256": "f6ebc67cb344fba996d4ac483be745778879c6a4ee7d6527acd3e38af2d4ac31",
+      "sha256": "40b1d86120254b20534e78718ef41e8d5980ce49e671498dd377ceca2b9aa664",
       "origin": "integration"
     },
     {
@@ -377,9 +392,9 @@
     },
     {
       "path": "src/common/bitArray.h",
-      "sha256": "52095330029f31737342e4e3fce575c7bf6a8942ef613159f2d174d001a08f98",
+      "sha256": "a051feaf6d72d202ccf60a815ecdc6d0b53affff601949fc7ddd870b4bb99910",
       "upstream_sha256": "52095330029f31737342e4e3fce575c7bf6a8942ef613159f2d174d001a08f98",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/common/common.h",
@@ -455,7 +470,7 @@
     },
     {
       "path": "src/common/hostException.cpp",
-      "sha256": "9bc008321c6bb23c512cd71567681851e88aaab21de338742bf5568790a52de9",
+      "sha256": "c4492b328f021b5e3ee04d800440466c82622566497b5a34473cfa53fc47a0ae",
       "upstream_sha256": "63deb008f53c6775f547a524d49dcb77e01675a9e4bb32570e8dc6a83313a3a8",
       "origin": "host-adapted"
     },
@@ -469,7 +484,7 @@
       "path": "src/common/hostStats.cpp",
       "sha256": "8553eeae35ba884abc6b24dd680b860a213387cca3d4a18ef5a484df49f7debd",
       "upstream_sha256": "4ae624d1ea19e6d06cb49dcf83b7ddd999d78dc65a6d305f34a5d0856ef147aa",
-      "origin": "unchanged"
+      "origin": "host-adapted"
     },
     {
       "path": "src/common/hostStats.h",
@@ -503,9 +518,9 @@
     },
     {
       "path": "src/common/lruCache.h",
-      "sha256": "839eb35fd450224fc6c56f502a57284885dd7d23ed24bd00578742ad6b4d0352",
+      "sha256": "d497dcb61e4d55481b31e57c6e81d8fa034f4e2e943da3129ba68cfa7678e305",
       "upstream_sha256": "839eb35fd450224fc6c56f502a57284885dd7d23ed24bd00578742ad6b4d0352",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/common/memoryBudget.h",
@@ -537,7 +552,7 @@
     },
     {
       "path": "src/common/platform/sysLinuxFileIO.cpp",
-      "sha256": "3fc240ea64e51e49c32dfcf29c6b7b1955f291a005e7cdb13eeeb64c23e3acd4",
+      "sha256": "f8d2b0c0cbec042a00b57faf77e42baa483ef2e1f1adc96a0043cf07def43abc",
       "upstream_sha256": "09735d6398195c33f03477e0dcfc817e0b588fcfb9d72e582995650146d33302",
       "origin": "modified"
     },
@@ -656,9 +671,9 @@
     },
     {
       "path": "src/common/trophies.cpp",
-      "sha256": "2ea07c2a2ac3d53d4d848733d78e33accd72daf2295858141cf40f12a5712642",
+      "sha256": "4ad4f6c762e915a7cfbd48f9f860f8e2a87d17e93c07498fcf6eab7304b298d0",
       "upstream_sha256": "2ea07c2a2ac3d53d4d848733d78e33accd72daf2295858141cf40f12a5712642",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/common/trophies.h",
@@ -726,19 +741,19 @@
     },
     {
       "path": "src/graphics/guest_gpu/command_processor/pm4Dispatch.cpp",
-      "sha256": "5e72bd35c5a59cdbd8b920decd5dd7343063a620efe64ec88cfce71206281468",
+      "sha256": "7546c636d56f4cb71ad34565cedd6f75cfc732789a542005bb2c30eaae971420",
       "upstream_sha256": "5e72bd35c5a59cdbd8b920decd5dd7343063a620efe64ec88cfce71206281468",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/guest_gpu/command_processor/pm4Dispatch.h",
-      "sha256": "1b5470b1c950f52dec5b253a0ad7cd581068ee4d60937e9368be5e1962c54b7b",
+      "sha256": "a8138b3cc77249337842848db6e13637a554e1d0428167c3680a8e03f1558f6b",
       "upstream_sha256": "1b5470b1c950f52dec5b253a0ad7cd581068ee4d60937e9368be5e1962c54b7b",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/guest_gpu/command_processor/pm4Handlers.cpp",
-      "sha256": "de7c9c452c984f3d12407ee43f0f828c6a30c9390992399a91fefd7f84d2fb2f",
+      "sha256": "5d167d1a26a0e9595af6b106497ad7a201ee20c6ea9f2e569cd4873e17fc2ea6",
       "upstream_sha256": "58717d0ff57ccfc6d7bcb1c01fbf9623584b85338043681c1d449f0cde905df5",
       "origin": "host-adapted"
     },
@@ -767,7 +782,7 @@
     },
     {
       "path": "src/graphics/guest_gpu/graphicsRun.cpp",
-      "sha256": "8c23e043709de5b5f369222071f13027ea4da77828d743baeb90d004be686cf1",
+      "sha256": "079b4db951acdaad620c684bb3dcba7bbb8d334b1a9b19361e195f6f421dc9c1",
       "upstream_sha256": "60547455b3f66ac95cbdf35f373e10259e7916382d14a4ebca4298dd6fe3b14b",
       "origin": "host-adapted"
     },
@@ -797,15 +812,15 @@
     },
     {
       "path": "src/graphics/guest_gpu/tile.cpp",
-      "sha256": "16753af6ce6a718575d0f279ae83a810a7cb670ba8b6139c9895da83cef6b982",
+      "sha256": "fed334c48e95d228617304388af8017dece6ca3d07c6b39884b27402c7bceb7e",
       "upstream_sha256": "16753af6ce6a718575d0f279ae83a810a7cb670ba8b6139c9895da83cef6b982",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/guest_gpu/tile.h",
-      "sha256": "5cd35b8ea4ca0a1fa27716d5ea74d45cf4eb5775a0bc3bc4fa51633c4181fdc4",
+      "sha256": "87cbccedc1e76dfde9913953dfacd28bb4278032f22bdead84951577741cc5ea",
       "upstream_sha256": "5cd35b8ea4ca0a1fa27716d5ea74d45cf4eb5775a0bc3bc4fa51633c4181fdc4",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/host_gpu/computeSubgroupPolicy.h",
@@ -868,25 +883,25 @@
     },
     {
       "path": "src/graphics/host_gpu/regionManager.h",
-      "sha256": "6c118b959578c24ff728ce158194abce18359444d2415e33066d7088bfeb04cf",
+      "sha256": "5b92ec8b1eecf4ce57948d084f81fa56b34e5b23260db9f49ff323ba5952f891",
       "upstream_sha256": "1ce735dac978fc36ca274843d57cd4469f9ddffb9b9293e59a1941152a71c4f3",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/cache/bufferCache.cpp",
-      "sha256": "e8b959e7b854b92586079c1fa916b3a42ffdfeb345ec9cdf5bdeafdfbb8da074",
+      "sha256": "e20dbf91babf7bd781e8331cdfd82f9fa26b3431b49f669bb3ce27337d470221",
       "upstream_sha256": "d30a789c1519e9bae5dc124551fa8be35df04cdf3b46d11faf98509a94537675",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/cache/bufferCache.h",
-      "sha256": "516f65f7fe88e4bc957b90d735b71d9a42fe344b3916310ea5dfd0d11da8c5d7",
+      "sha256": "8dcd05569d23485b37afc9d240b2b2a7ebd5e7a1e824f19afb8437994e75f2bc",
       "upstream_sha256": "de29d28368969a7ff7f4dc47a2f28b65b57155eda551296ced3dd9b7c178820c",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/cache/faultManager.cpp",
-      "sha256": "29c285fae3641003987d18b66ea737a1eb41ceecc72c5448c09da519c6b5a2a1",
+      "sha256": "77677167f7b918e3f3a85e05b52b2660788280209f12e1a1d082b6399bd2e4db",
       "upstream_sha256": "8b6a9ec8255debea7847fa9ec488b4aa2f3b585bc63be52f322c6addf47beb8a",
       "origin": "host-adapted"
     },
@@ -898,43 +913,43 @@
     },
     {
       "path": "src/graphics/host_gpu/renderer/cache/multiLevelPageTable.h",
-      "sha256": "7a6ff70613d06f387bfcd9b2239ab8530bc74fac63821b678aad08cffd2996f6",
+      "sha256": "0319a0d28399aa9f35d10b7357a4ec0f434179414559e3db60aea5a5bbcf834b",
       "upstream_sha256": "7a6ff70613d06f387bfcd9b2239ab8530bc74fac63821b678aad08cffd2996f6",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/host_gpu/renderer/cache/samplerCache.cpp",
-      "sha256": "77a21873c620034a3c328178df103f0c9fb4110ffe169ce103ac99d455423c51",
+      "sha256": "11d8f9bf74fb7e47c02e832b6d70ec6d00fd32e4db5caa5607607c228dde2910",
       "upstream_sha256": "77a21873c620034a3c328178df103f0c9fb4110ffe169ce103ac99d455423c51",
       "origin": "unchanged"
     },
     {
       "path": "src/graphics/host_gpu/renderer/cache/samplerCache.h",
-      "sha256": "d8b0e2434ef33000875e84fe32675345f9ed868c975979863c7a408fc8bb4b75",
+      "sha256": "a7e888bef65f21e2c38280846b680ffdf94ec10356d7380aa33244e33b3fe670",
       "upstream_sha256": "d8b0e2434ef33000875e84fe32675345f9ed868c975979863c7a408fc8bb4b75",
       "origin": "unchanged"
     },
     {
       "path": "src/graphics/host_gpu/renderer/cache/streamBuffer.cpp",
-      "sha256": "b1de3c61ba423e37e69fd40f8097cd3de7b6b4c4f70ce0180816d658deabd8da",
+      "sha256": "02dfa3e143903ad93824a984972fb0896cbf33ba718b049f921b634b1c65147f",
       "upstream_sha256": "1ee38de3199d698773d2adba3d76e6202c89f88d9331861c2b2d31c46555dd70",
-      "origin": "unchanged"
+      "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/cache/streamBuffer.h",
-      "sha256": "2099a8e4203dc5ef526035275743b564823eb503ae4ae2b3c409136158759c83",
+      "sha256": "14e6353695a8ec72f8d5b7caa29fd20b72c810636f41ab1101a0079194a732cf",
       "upstream_sha256": "75ee1a2c3d9ec90a456a7d3cc6e744fd019f446b887380b41ad8595bb8eaaf03",
-      "origin": "unchanged"
+      "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/cache/textureCache.cpp",
-      "sha256": "dbddf647ce0a3c3f19b6b3fa18981be64bff519d4187a0d3b0754a4e5963b0e0",
+      "sha256": "f60ea0ca68db25f28edc6c3317b60608b48fb58dba02d0faca2fdd1f7e5e1f64",
       "upstream_sha256": "4c98feb1e9cea58aa2c879e00b121177590a0e10cd9517d00df80877a8630283",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/cache/textureCache.h",
-      "sha256": "212232724ff66837bea842fc4af78eaca601eb493f1fa88ec9899a1c557a561d",
+      "sha256": "8580f4796a061a61cf12e47b7eabc0b40d37eeb362cd1aa01ee64b2390808d5a",
       "upstream_sha256": "f8521b60e45c26d83f0817cb5f83caa42ea1d43c304f6690ea687157feabe13d",
       "origin": "host-adapted"
     },
@@ -946,13 +961,13 @@
     },
     {
       "path": "src/graphics/host_gpu/renderer/colorRenderTarget.h",
-      "sha256": "c6259f8dfd1185e4935babb19d484eb3752f347f0776d4244718fca0039dc58e",
+      "sha256": "2cc63b12474e6eed0713efe4cf6853c4d391ee81f42f1406e6f290162ec5764c",
       "upstream_sha256": "c6259f8dfd1185e4935babb19d484eb3752f347f0776d4244718fca0039dc58e",
-      "origin": "unchanged"
+      "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/commandScheduler.cpp",
-      "sha256": "9a236bcc7a4f9238eaadc3bd295a87f4597107f0b1ce1566d4cbd85837d4e737",
+      "sha256": "e4d5c74dc3c81607032012caea64f950be327973edae0d224f7a08d3bcf8a849",
       "upstream_sha256": "7e257aa5ea7d81599c10dffe8c77d8a988e350d3fed78df554a2b071276ed0f2",
       "origin": "host-adapted"
     },
@@ -964,9 +979,9 @@
     },
     {
       "path": "src/graphics/host_gpu/renderer/context.cpp",
-      "sha256": "4b0b7c279c7cf55db7292ea1653bca366b8fab8cba17aefaf7eacfaa02885f4b",
+      "sha256": "d1d3f2b572277d6f19ce601edacc738b3f0b9c07fb5d3f353f297543d8ed1611",
       "upstream_sha256": "4b0b7c279c7cf55db7292ea1653bca366b8fab8cba17aefaf7eacfaa02885f4b",
-      "origin": "unchanged"
+      "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/debug.cpp",
@@ -1004,15 +1019,15 @@
     },
     {
       "path": "src/graphics/host_gpu/renderer/dynamicState.cpp",
-      "sha256": "cd4bf58a8674508a0ee3f01a622f019ca24a8db92c6eb9b240e3267c644ae464",
+      "sha256": "8e8083b74309a736c015e0f8b87a36dedc22af423f67e55f600bd6cb6c58ffeb",
       "upstream_sha256": "cd4bf58a8674508a0ee3f01a622f019ca24a8db92c6eb9b240e3267c644ae464",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/host_gpu/renderer/dynamicState.h",
-      "sha256": "f6172af3f7ce01b466dec48bcf7955db98d9fd8f036141edd4a6c001800958c4",
+      "sha256": "76d7beddd886c1ceaec30ea0ad07def4339a7f847a1382da86f22b034dd3e22f",
       "upstream_sha256": "f6172af3f7ce01b466dec48bcf7955db98d9fd8f036141edd4a6c001800958c4",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/host_gpu/renderer/image/blitHelper.cpp",
@@ -1028,27 +1043,27 @@
     },
     {
       "path": "src/graphics/host_gpu/renderer/image/image.cpp",
-      "sha256": "f1ca1970893ba39996938d68f0eedd846f8aa03e2439b19475dcac421bee66a6",
+      "sha256": "eb520000d3b778519456088b15ceff887333ebe66fd3f04bbe51df8637ae53d9",
       "upstream_sha256": "63a000f3676a3f188d530ffb671dd5a5e728548c8e32b9189091bb3f012bf231",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/image/image.h",
-      "sha256": "7350cbecef4c915e56d8a3f97064e9145d3dc05c2c956b683f10f19d8f36aae0",
+      "sha256": "10999abb94efc833d73449029630b6c7d1a67d1751aeed777df1abe70d897953",
       "upstream_sha256": "edc2278269805e745e65814931bc0cac2c8dd4343be0040c3111752f36cbfa94",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/image/imageInfo.cpp",
-      "sha256": "40ae68a9f876141910d0805a65a808b4ae0305b1f25a35f0898c9269b2b6f44c",
+      "sha256": "95b3a3cc59485fa7305c85e683047e47facad150cdf1f55a3199801f0903af59",
       "upstream_sha256": "40ae68a9f876141910d0805a65a808b4ae0305b1f25a35f0898c9269b2b6f44c",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/host_gpu/renderer/image/imageInfo.h",
-      "sha256": "b47d80db7089a47a026dfe1d21d5c94578d115c9b4050a87d3ce73b77fe1d6f6",
+      "sha256": "1fbad2630f839e4821f0ffbb44cec99ea2395fccebe9f12cf47bdb8f2faa2a00",
       "upstream_sha256": "b47d80db7089a47a026dfe1d21d5c94578d115c9b4050a87d3ce73b77fe1d6f6",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/host_gpu/renderer/image/imageView.cpp",
@@ -1076,15 +1091,15 @@
     },
     {
       "path": "src/graphics/host_gpu/renderer/image/tiler.cpp",
-      "sha256": "5e06f882bbad8d22140ae678b8135ea086792f3584039ff6cc84ee0b8b2506b4",
+      "sha256": "4705df1f5ae886365e3093ece1dfd1f42668c61ae77176ee65b1d9aa61b35d83",
       "upstream_sha256": "049f531f7cab3b8447b9310bdc7a12cee1e081b82e6142edf10c8cba4a25ca24",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/image/tiler.h",
-      "sha256": "762d41dcd79bfaca6bc081d5beff59ee9ec03e4f41c264669856fc125f740105",
+      "sha256": "835e1c21c71c85026b796451ac13ee186476969eaab08bf72a5a63f7ad2408c8",
       "upstream_sha256": "762d41dcd79bfaca6bc081d5beff59ee9ec03e4f41c264669856fc125f740105",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/host_gpu/renderer/masterSemaphore.cpp",
@@ -1112,19 +1127,19 @@
     },
     {
       "path": "src/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp",
-      "sha256": "9914906a8a00db0b050488ce080788a80c7b9fe6899337cb81633632959fdf4f",
+      "sha256": "bd2e7cb8cc7707bfb89451aeca06a5ac828cc88294870f261d2bf19e31d87eb3",
       "upstream_sha256": "9914906a8a00db0b050488ce080788a80c7b9fe6899337cb81633632959fdf4f",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/host_gpu/renderer/pipeline/descriptorHeap.h",
-      "sha256": "bb2cb7ce69a51d8ef79b895da37ad1542aef88306aeabce83c6e1addce78f265",
+      "sha256": "a34ff85e57c6ed7511a1a12f379e33137a82a189ab5656a1b7942e170e926041",
       "upstream_sha256": "bb2cb7ce69a51d8ef79b895da37ad1542aef88306aeabce83c6e1addce78f265",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/host_gpu/renderer/pipeline/descriptors.cpp",
-      "sha256": "0626375abc22ad5ffc296c5d8eb885fb2d0143c6cf7172f0bd039b898823b6e7",
+      "sha256": "4bac43ac1200c78488058a0b3277da369f4110e062d8e84437705ef346f70743",
       "upstream_sha256": "6217d05dfd3f504725d1fdd6b03659445044303a68d87e1d892f210c36dbc207",
       "origin": "host-adapted"
     },
@@ -1141,13 +1156,13 @@
     },
     {
       "path": "src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp",
-      "sha256": "1acc1979df7c29c945df44f7918e287f14f37a431aa64e081ec00e719051ef05",
+      "sha256": "b32a748b844bf1055f644ea2d0c83f3ce4fd43aa1ee548923e0fe8b9dfa88906",
       "upstream_sha256": "5e99991c9062cdfff935bfb900a1b9ffe0c4fcf5402e3401d252c6c57aa35115",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/pipeline/pipelineCache.h",
-      "sha256": "8e412a2ee0b16f867c2c6c51701df89a749e26fdefe98d9860e3f431e6a34dc1",
+      "sha256": "112708fe38433c421bf1e3c751326a161363e48100d8a300f7c8cab3fe02cceb",
       "upstream_sha256": "b931cf5dc1bff30d6ba3dd23fb926c7502bd662e0d67bba9e626cb5e0e103132",
       "origin": "host-adapted"
     },
@@ -1165,15 +1180,15 @@
     },
     {
       "path": "src/graphics/host_gpu/renderer/pipeline/shaders.cpp",
-      "sha256": "0fc35a6b6807500a895c79be7b0876345baa38bece5ffb681f31a4906ba954bf",
+      "sha256": "478ffbb580703272ea226a986597d5df4d93300dc8b60a91de09e2887b21813f",
       "upstream_sha256": "f584e16eff6911067ab584422c1a1bd4aa710e8cf41999d85b36876c8c0af322",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/render.h",
-      "sha256": "5f56066300cbedf5ccb284fa4702a23a08784bf56fc617f08ca57f560b16b8aa",
+      "sha256": "373aaad04fb99be7bc6bb65bf57bfa1b6239ba57b6b82f35aa6d5be1c68525d2",
       "upstream_sha256": "6332c2f3d6d0878d1e052f676e237c09c4a90ccad2d69eb7627f69bfcc7050d1",
-      "origin": "unchanged"
+      "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/renderCompute.cpp",
@@ -1189,13 +1204,13 @@
     },
     {
       "path": "src/graphics/host_gpu/renderer/renderContext.h",
-      "sha256": "89d352804ea68bf8a0b8cb550005fab16d680d05cd3a23add71599f3905c2c0b",
+      "sha256": "64ce62e107bec16fcc978b7db11565d84524210ad272f7b4bc4c1247dfba8822",
       "upstream_sha256": "89d352804ea68bf8a0b8cb550005fab16d680d05cd3a23add71599f3905c2c0b",
       "origin": "unchanged"
     },
     {
       "path": "src/graphics/host_gpu/renderer/renderDraw.cpp",
-      "sha256": "ee0ab2c5ce341dc43160ce49c8bc883bedca1f2e135f2b4d9e8fb23d65d748cb",
+      "sha256": "04b02afe05e258f94fd8684acaa21936b10292c1d7dd49e019c3a2962ca8ca81",
       "upstream_sha256": "9111c3eb5ff4314bc5b4228a186dc367e00d6a5e78a30a32e303b7144cdd979d",
       "origin": "host-adapted"
     },
@@ -1207,13 +1222,13 @@
     },
     {
       "path": "src/graphics/host_gpu/renderer/renderTarget.h",
-      "sha256": "f61d0a5429d9ce9230af78862bcef0cb9e3c18d15f346a1a77db01fb6bf36e8e",
+      "sha256": "1e24f58f9068dc0b248de525bfbf9d7ee654b19149209f55c8858d2b292fea03",
       "upstream_sha256": "f61d0a5429d9ce9230af78862bcef0cb9e3c18d15f346a1a77db01fb6bf36e8e",
-      "origin": "unchanged"
+      "origin": "host-adapted"
     },
     {
       "path": "src/graphics/host_gpu/renderer/sync.cpp",
-      "sha256": "284205a2a07609a7a6124578df7be6ac20549a6ddaa529b6451604445b24b190",
+      "sha256": "1b4155268ef8ae5a77c0e9c8684758ca7612bdfe15dbb24db344d59a92c0e908",
       "upstream_sha256": "eb26d56fa25007852fd9e228724531f94d3898ab460cc47bcfbf75737a6fd89b",
       "origin": "host-adapted"
     },
@@ -1225,9 +1240,9 @@
     },
     {
       "path": "src/graphics/host_gpu/shaders/fault_buffer_process.comp",
-      "sha256": "2c2090a0265b77d7a5dd6a9bcfc86d4bafd3f8633b72fb3c1fad42c2b67f0b01",
+      "sha256": "c287c0b5c6a4c7c3e7e98e65afe89d93d135c02cbbc7acb55f8aca3aca2e3d29",
       "upstream_sha256": "2c2090a0265b77d7a5dd6a9bcfc86d4bafd3f8633b72fb3c1fad42c2b67f0b01",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/host_gpu/shaders/gpu_blit_color_to_ms_depth.frag",
@@ -1410,7 +1425,7 @@
     },
     {
       "path": "src/graphics/presentation/presenter.h",
-      "sha256": "f1f354dd41f6b9c014f95a58c796604fe4b441c1e12f7bc3c86df4193d56a6cd",
+      "sha256": "2d4af6ecf80693993c2cbd67feeffa7755b1140ca0cfa834af2c63e2a5007e03",
       "upstream_sha256": "6e772f20354cfd236b19c4cc88bced1225b82500d50910f2ca4f6490fc8d3fc2",
       "origin": "host-adapted"
     },
@@ -1428,21 +1443,21 @@
     },
     {
       "path": "src/graphics/presentation/systemOverlay.cpp",
-      "sha256": "1cea2c839c3265cbf0eeb1b3062c9cd7b077cc43212c7b8888eae06a23c41714",
+      "sha256": "b131cb27339204b95a4377f8e3c1feaa826bcdab78a183ddedcaa6b0d1bcbb4e",
       "upstream_sha256": "16f369b6477a00352cec685b785274e90bcf5e1eafb40f3d0bbb8fd646dbf4ff",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/presentation/systemOverlay.h",
-      "sha256": "43d6dcccf0a0597d8bea3b22f16ef5657fb93059ed62672e0b22cb3aa1a4b874",
+      "sha256": "39bb9541c155d1987c5ce73a493b495be08475b42b76f815bec878a90b378a59",
       "upstream_sha256": "63cd216dc188f0171e06ad1c9cc1b2994118238aeb79d8bedbe80ba33a0de189",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/presentation/videoOut.cpp",
-      "sha256": "7ac0fe94fde334eadd654e81e167a1c5077fe012ff5b03449c7959a97e8267a2",
+      "sha256": "db14ca058c68577ed826ef9363983de5b84e34a8cafef285632a4ebc7f608097",
       "upstream_sha256": "7ac0fe94fde334eadd654e81e167a1c5077fe012ff5b03449c7959a97e8267a2",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/presentation/videoOut.h",
@@ -1470,13 +1485,13 @@
     },
     {
       "path": "src/graphics/presentation/window/swapchain.cpp",
-      "sha256": "92b30f8261bece95246c29b63277702846367231d343e8918c9c516be0cec1bd",
+      "sha256": "0512a0403c47d58cf66f38cf4c121b691686763c74a378bbb2b066fdd046b0e7",
       "upstream_sha256": "dd1fbd1bd36d6a77af5228bf883189db5ea3b8900333989ef118b728b6234cb4",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/presentation/window/vulkanWindow.cpp",
-      "sha256": "57a9da90b085400e6d73298b47b6e7dcccc0976ffb353ab42454a84c345462c5",
+      "sha256": "c3a0ff153d033791e559ff2a5a75168e9acd5e69413977abd7c47b53a7bacd40",
       "upstream_sha256": "52aeec5ff66d3ca2d5f083b55983ab2e911fec4839c56dd16d05c0ef2f5e265c",
       "origin": "host-adapted"
     },
@@ -1499,7 +1514,7 @@
     },
     {
       "path": "src/graphics/shader/barycentricFallback.cpp",
-      "sha256": "1cdcd8d9c247acb58ea578f42c45ddf979e5a6da8cf2aef3f6d016c8b3e35d42",
+      "sha256": "77ae229d6ba78f658f1fb330b2bcaa9704857760cb03b4c8d7ed5d6a5a3fcb85",
       "origin": "host-adapter"
     },
     {
@@ -1509,9 +1524,9 @@
     },
     {
       "path": "src/graphics/shader/recompiler/BufferFormat.h",
-      "sha256": "402cd8ede66d93949dbc1aed493c1fa3137ab92f3ae7fbf5ce97a0d52159742a",
+      "sha256": "43d5f2c8caa83ec015751cbd5dd01987ab9cc4d24529228c1bbd7dcba2a3e13b",
       "upstream_sha256": "402cd8ede66d93949dbc1aed493c1fa3137ab92f3ae7fbf5ce97a0d52159742a",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/shader/recompiler/ShaderRecompiler.cpp",
@@ -1539,15 +1554,15 @@
     },
     {
       "path": "src/graphics/shader/recompiler/backend/spirv/SpirvBuilder.cpp",
-      "sha256": "ae1c633f20920466ce320afd924ff33497758beb819a98d3ac992ec2df524530",
+      "sha256": "23e78057c6b6cc42d8dedcae9297c5dd95c53e34a4180adaccba01b510db5957",
       "upstream_sha256": "ae1c633f20920466ce320afd924ff33497758beb819a98d3ac992ec2df524530",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/shader/recompiler/backend/spirv/SpirvBuilder.h",
-      "sha256": "a51ab06974eb30b15ba8870fb06116592c079107af7b04fdc1b297b435d41e7b",
+      "sha256": "f05bc7f63459fe882f261a047ca9704f38f68067a82eb2d20e56ac9929faf9c2",
       "upstream_sha256": "a51ab06974eb30b15ba8870fb06116592c079107af7b04fdc1b297b435d41e7b",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp",
@@ -1559,7 +1574,7 @@
       "path": "src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h",
       "sha256": "640e3fd3690120dead9fae5b8f2e9b42dbea6058b963776b60d32856d0d9fca9",
       "upstream_sha256": "af3ff291d73c429361b91ebb41396b99bd366c7c5a52f01bfc7afd14ee091834",
-      "origin": "unchanged"
+      "origin": "host-adapted"
     },
     {
       "path": "src/graphics/shader/recompiler/backend/spirv/spirvEmitterAlu.cpp",
@@ -1581,13 +1596,13 @@
     },
     {
       "path": "src/graphics/shader/recompiler/backend/spirv/spirvEmitterBvh.cpp",
-      "sha256": "332f75a7cff620551f5448a760e302bc31d6067fea2412c188194a4ede390079",
+      "sha256": "fed9be473f924eeb65a898a27dd07a959eb6d1ac121cde22e9105f8823282382",
       "upstream_sha256": "332f75a7cff620551f5448a760e302bc31d6067fea2412c188194a4ede390079",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp",
-      "sha256": "7377a408dc65b2639ad3301b92097a160aedb1af4ce3d5e6bdfa84fe1eb71f97",
+      "sha256": "5acfd21dd6311fc6fdc00cb68ec1814a7b350bdcd3f1af8b3cce5a0f9461231e",
       "upstream_sha256": "b0203fe1d958f6b67bd1b578297672796dbc536ee5e0f94a9cda352ca202264a",
       "origin": "host-adapted"
     },
@@ -1611,13 +1626,13 @@
     },
     {
       "path": "src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h",
-      "sha256": "3f156e8846e15cc0cab4805bf3da86e9f4ca9b6df86574374e66cc94ef860f4a",
+      "sha256": "9e0592a23c7f6433e476d2fa2cc6f4d3377f5f1e3fb74c3fbfb4647dcba2717f",
       "upstream_sha256": "fa28500594e325b41be9060a3a7e35baa27696e526de2442b32fb3ed621bcf58",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp",
-      "sha256": "20740f6ef2e58f03668fc4106483b82f785f14dfd49121f00a996c1672d315af",
+      "sha256": "1c02e29d406ba76845b0e35f5116542011270ea41ad93af75c2ed4521dca5b98",
       "upstream_sha256": "fcb1b6e47d4254e85d468a25fcf35348fc036681cef569b13290b6977fc86ab6",
       "origin": "modified"
     },
@@ -1635,27 +1650,27 @@
     },
     {
       "path": "src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp",
-      "sha256": "c3cdda502a3604a094e76250ba9f2622982987ee39bfe7274b99a055560ea2c1",
+      "sha256": "73c0b67cb93ea211499d51bda10c82d7bb0db2277dfaa258654ceb78bb320bd2",
       "upstream_sha256": "712ebfa58a7da8bfc1699a366c03573c036a5f53f4b1aefc73b27c8dfd4a895d",
       "origin": "modified"
     },
     {
       "path": "src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp",
-      "sha256": "8ad188cf2d5a232be1055f8c3bec755b24b8047c8bef9f6bfb98ed52cff24bf5",
+      "sha256": "a82554c63c0ebfd5f797c1f33dafc97ede740a6aa4f6ef8dec978e62db100b2f",
       "upstream_sha256": "ed747ccf6ec001b597ba13a02cef6aa2e3b461aaa57077751c197d42eee8d77e",
       "origin": "modified"
     },
     {
       "path": "src/graphics/shader/recompiler/backend/spirv/spirvEmitterTessellation.cpp",
-      "sha256": "40fcbf7aca5cda7c1cc130115674656fd3345a8e24d59861289b16a6a4d599f2",
+      "sha256": "f189a995afca0b53450eec1fefac2ec78bb5160cecf6f176b0e6a8b77c6a2290",
       "upstream_sha256": "40fcbf7aca5cda7c1cc130115674656fd3345a8e24d59861289b16a6a4d599f2",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/shader/recompiler/frontend/cfg/ShaderCFG.cpp",
-      "sha256": "74eeff67c03aeb9f8c7f31b19724ccb7bcd3bdba78ee210fa77677e06544165b",
+      "sha256": "854df9edba4674069e1d6d6adbc9f7c8eaa868578f271be59c7807c4550735aa",
       "upstream_sha256": "74eeff67c03aeb9f8c7f31b19724ccb7bcd3bdba78ee210fa77677e06544165b",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/shader/recompiler/frontend/cfg/ShaderCFG.h",
@@ -1791,13 +1806,13 @@
     },
     {
       "path": "src/graphics/shader/recompiler/frontend/translate/Scalar.cpp",
-      "sha256": "cd812a7e2e3d531b73b605d2e8a049f87eb5a15d55fed961cc09a48d9dd192c6",
+      "sha256": "18bff0a371d751d56a526ff9277f27d9995b26925331965f83c8b397b1110a51",
       "upstream_sha256": "cd812a7e2e3d531b73b605d2e8a049f87eb5a15d55fed961cc09a48d9dd192c6",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/shader/recompiler/frontend/translate/Translate.cpp",
-      "sha256": "d43bafd7deb90d1a44b27392df02aabd6165baf3ae4e3a723c1b5955796ea33d",
+      "sha256": "d3534b316e511f3c062d4fec4f7ff99a2b7f83acba6962f70bfb5ebb5d5ebdd3",
       "upstream_sha256": "b9fdd9e81b72482fc30be293494a97cc5d82ac297e4f91d03aa0530d4f1ae183",
       "origin": "modified"
     },
@@ -1827,9 +1842,9 @@
     },
     {
       "path": "src/graphics/shader/recompiler/ir/Block.h",
-      "sha256": "ccdb55b13d9c7698fd823415b2c864705ffe5f7848b4bbd8d99991d22338b82f",
+      "sha256": "b0c4b76078f68564b51f069bf1c7efef70bc863ad64ff513938f7ff7c84439cc",
       "upstream_sha256": "ccdb55b13d9c7698fd823415b2c864705ffe5f7848b4bbd8d99991d22338b82f",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/shader/recompiler/ir/IREmitter.cpp",
@@ -1863,7 +1878,7 @@
     },
     {
       "path": "src/graphics/shader/recompiler/ir/ShaderIR.h",
-      "sha256": "3f674b1c071b5cf5fffd1fe1ecb9bd3d7e493d49080b7deec1ca845aebd3610b",
+      "sha256": "5141740084970fdc7512534f389156c0063a055918643764510ff06accf4a987",
       "upstream_sha256": "a2299e07418c2d01b4029b0fc7821adfb6e55781f4213bea6e8aef0508ce5c86",
       "origin": "host-adapted"
     },
@@ -1916,9 +1931,9 @@
     },
     {
       "path": "src/graphics/shader/recompiler/ir/passes/ConstantPropagation.cpp",
-      "sha256": "7a16acce882668255ac10294a46d8d1939d4a6b630fd58677687ab4e11c28f81",
+      "sha256": "5d5d572ed3d3ae49a7f0301e055b34843379247e008b8d102ead85615ce3f46b",
       "upstream_sha256": "7a16acce882668255ac10294a46d8d1939d4a6b630fd58677687ab4e11c28f81",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/shader/recompiler/ir/passes/ConstantPropagation.h",
@@ -1967,19 +1982,19 @@
     },
     {
       "path": "src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp",
-      "sha256": "ca5a22f624292a1c618718d526d8c0b82408d7683ccc63d0336fca43bf5170bb",
+      "sha256": "1401083903cab68d22d09db3c833063d96d2893d15cb7a1e7f354cd22d8806e8",
       "upstream_sha256": "7f74fb3706d83a7079c1af192b1d6af6e603ba2cc2ba6481810089457adc6aee",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.h",
-      "sha256": "c6ea07360901e2e08a1c99d263ef56900fa68a323342ca97f7c4cdeb554c4362",
+      "sha256": "accd33ef521cb622b10149685ca5c018a69a8e6583e6fd3c67433ff0fbd4cd02",
       "upstream_sha256": "49a9265c646a4f76b490e6ba1f54efeb9bf1fbf42d2211a97f9030bbdfdf5ab5",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp",
-      "sha256": "1e07a3edd58163a0b6e99a89e03bb8237265ad4db7629a6038432fd2fa5116e4",
+      "sha256": "33f088c5433cb88719c800741e1e8f7c8826ff15179216e6eac5297990c3f04c",
       "upstream_sha256": "f5a2f42ff6b07df39ec2e077de9fc56f18578bee27ffc45fd1b7fc7b09cd618f",
       "origin": "modified"
     },
@@ -1991,9 +2006,9 @@
     },
     {
       "path": "src/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp",
-      "sha256": "d8e16c0877b3fbc8441ea8cee0429ebf810bb051caa86cd6a91a9c499efadb11",
+      "sha256": "b09e35a8eecfaf32385dc506f57fe0a041b8a48fbebe544fe39a1091c3634441",
       "upstream_sha256": "d8e16c0877b3fbc8441ea8cee0429ebf810bb051caa86cd6a91a9c499efadb11",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h",
@@ -2003,19 +2018,19 @@
     },
     {
       "path": "src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp",
-      "sha256": "5158ca9006c784cf85bcc85ac97546077d648ca3ca71fbd6e69b019eaf02c12b",
+      "sha256": "9a34d351a25e063c4a4f696ff0e65eb936d2c7aa0c24f322ea883f87e0d19adf",
       "upstream_sha256": "4f6e7d99ffadaf2d22e59efd3858918a3f654c0ac0ab978f3836d2dffd1b22a2",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/shader/recompiler/ir/passes/SrtWalker.h",
-      "sha256": "81ac709dc8b5eb3112ba00e06103419e5be6618b3936dac94ac7b8fbcadf122a",
+      "sha256": "052049786644cca2c66797380df2e75b669cf89748c4edd049392e585dc91bc7",
       "upstream_sha256": "95da134e5b1dc4bcd6c917dc56140e0834214f467021fe0380d227da2512caf0",
       "origin": "host-adapted"
     },
     {
       "path": "src/graphics/shader/recompiler/ir/passes/SsaRewrite.cpp",
-      "sha256": "2e00471267868fadcd5194a728f97b6826411ed02c906516b9756b13f1eb2a2f",
+      "sha256": "166bfae3873321700a889ecde4e6664fa102939739903285e13f2550ebc1d331",
       "upstream_sha256": "455da1f1fd654aed146f01254edde64ff215746727cb4c84aefba9478d657b3d",
       "origin": "modified"
     },
@@ -2044,13 +2059,13 @@
     },
     {
       "path": "src/graphics/shader/shader.cpp",
-      "sha256": "56d6003ce2706d76e46435658b9db485c9d947f9743c62ec1ab9c19365f67967",
+      "sha256": "c38924263d90604818261c25e3f183ba20f02b10c3a02484ffa0493f3fee2109",
       "upstream_sha256": "7e543fe181d99137c895ecc80d09a9f1be474b6a0bd1c6309dfa762f9e241ac3",
       "origin": "modified"
     },
     {
       "path": "src/graphics/shader/shader.h",
-      "sha256": "664bbeacf84e73bfc911d166294019717448bfa4679315348ec3a0522e73b07d",
+      "sha256": "21840689b0aded776804ccc6f65c04d79f4142bdbaab09dd2e3e9bc3fee460fd",
       "upstream_sha256": "89f9e97a21ecb963cf97f3314390e49532774ae498ae602127690af44c60e352",
       "origin": "host-adapted"
     },
@@ -2062,9 +2077,9 @@
     },
     {
       "path": "src/graphics/shader/shaderBindings.h",
-      "sha256": "51b99ee66407565f7fb4832cc68bbaf5c890dfd28c0cce0e32f51d3ad39728a3",
+      "sha256": "59a8e453e2518417413c190e6b81624431c34839abe50703409fc24cefff7e7b",
       "upstream_sha256": "51b99ee66407565f7fb4832cc68bbaf5c890dfd28c0cce0e32f51d3ad39728a3",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/graphics/shader/shaderCompiler.h",
@@ -2091,6 +2106,16 @@
       "origin": "unchanged"
     },
     {
+      "path": "src/graphics/shader/spirvBinary/androidTools.cpp",
+      "origin": "integration",
+      "sha256": "149ea39d648ce6dfd81525e6063dfea3844991da7148ccdbfc166963289deadc"
+    },
+    {
+      "path": "src/graphics/shader/spirvBinary/androidTools.h",
+      "origin": "integration",
+      "sha256": "481309b39629f6e590bee440e7cef1d2a0848edc6674f843deaca2c50925b5a9"
+    },
+    {
       "path": "src/graphics/shader/spirvBinary/reader.cpp",
       "sha256": "3b2def72ca026fb7b392384338801dc46e02dd3778368e9187b166a1057a2a35",
       "origin": "host-adapter"
@@ -2107,15 +2132,20 @@
     },
     {
       "path": "src/kernel/eventFlag.cpp",
-      "sha256": "35709328a95678080ca7a96c2cfefaa6f02fd719f8f0b2eec1a48d2849ce266e",
+      "sha256": "7cd657d64e55bb7b7f08c6ef4eecb469b48f609c17a35cd4305ff6b0366951c5",
       "upstream_sha256": "35709328a95678080ca7a96c2cfefaa6f02fd719f8f0b2eec1a48d2849ce266e",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/kernel/eventFlag.h",
       "sha256": "9409f571876f252e274c4fb5eb8bd83f40143380cd8175d47837719f71b3857f",
       "upstream_sha256": "9409f571876f252e274c4fb5eb8bd83f40143380cd8175d47837719f71b3857f",
       "origin": "unchanged"
+    },
+    {
+      "path": "src/kernel/eventFlagState.h",
+      "sha256": "1ad181e4edb9582883464d9ca725acab76578660ad9159633834dc05faf672c9",
+      "origin": "integration"
     },
     {
       "path": "src/kernel/eventQueue.cpp",
@@ -2131,7 +2161,7 @@
     },
     {
       "path": "src/kernel/fileSystem.cpp",
-      "sha256": "318ded2e372027e1660792d7cdfe8e7391be4edc9e267769387f5c3592a2edec",
+      "sha256": "02908a89d1f9b62e200f95acca45172ae4db7b90d4aaebad3838ae6fef86ef73",
       "upstream_sha256": "a96fac79fb5b71331f0289a3ea4af27cfdd76909a74487b6308c5c9d5a31b29d",
       "origin": "modified"
     },
@@ -2154,19 +2184,19 @@
     },
     {
       "path": "src/kernel/memory.cpp",
-      "sha256": "aabf7b3db66c2abe1fb46379b5d75449c5c4f3d1af3e4317e29a6916b23774fc",
+      "sha256": "b6a207453ebe1ff717498c4f6df7ed46f0511bc68dd6f0527b4491d6f8421a29",
       "upstream_sha256": "93232c868951052370463eb39fa1a0b291865e8d68b1b9e534f9222bab6410fd",
       "origin": "host-adapted"
     },
     {
       "path": "src/kernel/memory.h",
-      "sha256": "569de69f69ba5dd8286000b2f80483203d9b739dfd270417e56db8c65454f2c2",
+      "sha256": "ce9371f873e55e8b08b845cd32a8e33ccf5d1362eac67a2696608c047a2e9a2e",
       "upstream_sha256": "3bbff2981b75cad8c899187d841cf2011ec98235faa8b2b0d6f20005773edbc4",
       "origin": "host-adapted"
     },
     {
       "path": "src/kernel/memoryAddressSpace.inc",
-      "sha256": "2b16d417ac4e2f199492cc3b397bf70cdaa873cb7afd2ee5eb36111b917fd61e",
+      "sha256": "e5569b66ac302a255fa5eb7cac6216aebf318095988c94489f3ff795f33b0444",
       "upstream_sha256": "baa9bd40c8eff8d9299b22b541af59d8f2da12279870f9a47bc3ff3c05f2cc7c",
       "origin": "host-adapted"
     },
@@ -2178,19 +2208,19 @@
     },
     {
       "path": "src/kernel/pthread.cpp",
-      "sha256": "98772f28addfafd03ba3b45825e3e998555975839f45c1515ed27e6423d792fc",
+      "sha256": "a82b5d364b40aad28aef8b4e3c5fe2da247badaad4529b0eca919210bfe4e6f0",
       "upstream_sha256": "8087768f46f8948699d5f788f97ac225a3a4688c855ab0684c52b5f7c83d3c8d",
       "origin": "host-adapted"
     },
     {
       "path": "src/kernel/pthread.h",
-      "sha256": "5da1ec2f8dee5ae514b533c4464a7c5b0087fde3a8c2e357090f72696c423892",
+      "sha256": "01096b5508d66dc03d14362a9c75888a1e7466a5d3eb948f84791be971cb4151",
       "upstream_sha256": "a2eb988b69d17c28c8233ee8c8fd09175e0ce72d69e7361fffb17dfd4133de67",
       "origin": "host-adapted"
     },
     {
       "path": "src/kernel/semaphore.cpp",
-      "sha256": "f35708f00c9be49b42cc3e13c43390fdf787a761a77b49d72570ac48d65c64f7",
+      "sha256": "696f411936212d1909ccfebe5c17846737b82504ca72580bf6b9efa59d42b9cc",
       "upstream_sha256": "bf372fba59c8e0de7b4cba676752d608a653240eaea7d4d78a867437b86a1d93",
       "origin": "host-adapted"
     },
@@ -2232,7 +2262,7 @@
     },
     {
       "path": "src/libs/agc.cpp",
-      "sha256": "f5af3ca5b71833c0cf4c963a83ebc7f6900b6315fdfc055dcd7dfde792a338f8",
+      "sha256": "eb538609a190827dcf43f018101e53472835ad44e9ebdc681f52d2a3359050f8",
       "upstream_sha256": "769f9decae2728333d62c055d3ce93691e2f034d3dbb17ce8e03bda53334d505",
       "origin": "host-adapted"
     },
@@ -2292,7 +2322,7 @@
     },
     {
       "path": "src/libs/audio.cpp",
-      "sha256": "8ad76b0ce4d4611b5d6e96b2597e18ba4d9fee19f348cfd12429d70165390ca5",
+      "sha256": "adb457ffc769214a347aca4bd70ed82d309a38ee44755a279945e0fddfb9e129",
       "upstream_sha256": "f65614cd21a1ec652a6d7e7e41641da80cbbb4d5a65ab486a7a1c1e752578225",
       "origin": "host-adapted"
     },
@@ -2446,9 +2476,9 @@
     },
     {
       "path": "src/libs/libAmpr.cpp",
-      "sha256": "a604f6382bd60874bcdf0b0d84676d4bb4e6f18a0592b07fd2b77dc5c3a3320f",
+      "sha256": "ec7e899c658d4ca887a4dfdc028ab9d4d1a83abcaa3f1e5f631ff29420456e86",
       "upstream_sha256": "a604f6382bd60874bcdf0b0d84676d4bb4e6f18a0592b07fd2b77dc5c3a3320f",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/libs/libAppContent.cpp",
@@ -2464,7 +2494,7 @@
     },
     {
       "path": "src/libs/libAudio2.cpp",
-      "sha256": "d89e7d0c522b780e9cf8bebf2835ffc0567b37093fc03830d1b4c469fffecbf3",
+      "sha256": "c9c244d385ae25fd951f0ad17b8cf1c0b2455923429ad51d626f8a9ce4814f58",
       "upstream_sha256": "042246eedd01ba640e1a68c39b1892d72a058d7d85bfd92e968a607b72e30a01",
       "origin": "host-adapted"
     },
@@ -2560,9 +2590,9 @@
     },
     {
       "path": "src/libs/libPlayGo.cpp",
-      "sha256": "fa0086a95809a1fd38c4896b09b75113a0ff696716212729c605f1f3d8110517",
+      "sha256": "b9dec8829e65fe5dccbbd92b496da3c65748017b024b1276f1679669b0033e3a",
       "upstream_sha256": "fa0086a95809a1fd38c4896b09b75113a0ff696716212729c605f1f3d8110517",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/libs/libPngDec.cpp",
@@ -2602,9 +2632,9 @@
     },
     {
       "path": "src/libs/libSaveData.cpp",
-      "sha256": "6a76e20695de8f50f6f8bd8e45b0284cb6c7614c909e5274220902646fb72692",
+      "sha256": "b4d781bccb12f16a5b6f28170da55d0436fc8d69b5ba328e1cca542f81d2f6e5",
       "upstream_sha256": "6a76e20695de8f50f6f8bd8e45b0284cb6c7614c909e5274220902646fb72692",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/libs/libShare.cpp",
@@ -2662,9 +2692,9 @@
     },
     {
       "path": "src/libs/libVideoDec2.cpp",
-      "sha256": "b48fd39eae5178be875512fb6d980012df2b03167ff8d3590b42cb8c5b0096e1",
+      "sha256": "5aca75cb60c88afb01dd91b94563ab01ee1a0e7959f6894ea409cc96d8b91256",
       "upstream_sha256": "b48fd39eae5178be875512fb6d980012df2b03167ff8d3590b42cb8c5b0096e1",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "src/libs/libVideoOut.cpp",
@@ -2755,6 +2785,11 @@
       "sha256": "31de05b4b73e4c67b518004ed33017eca3616104a900ca6a83cecfd3cfc5a5f2",
       "upstream_sha256": "31de05b4b73e4c67b518004ed33017eca3616104a900ca6a83cecfd3cfc5a5f2",
       "origin": "unchanged"
+    },
+    {
+      "path": "src/libs/videoDec2FrameMemory.h",
+      "sha256": "98f486d5746c7e07a348965d46c8d7f9c2caf919d5a342cf6175046221b39a80",
+      "origin": "integration"
     },
     {
       "path": "src/loader/additionalContent.cpp",
@@ -2951,18 +2986,18 @@
     },
     {
       "path": "tests/Arm64MemoryAccessTests.cpp",
-      "sha256": "3420e6417c579bd88cbda91dc05aae1e3e70d3aa65399296d8ce51e9bff6b4e7",
+      "sha256": "43b20ab33d572a54b4016b3d137c00917d4a6e773d91af8e3753c7b762f201a7",
       "origin": "integration"
     },
     {
       "path": "tests/AudioOut2PortTests.cpp",
-      "sha256": "f7e75a4e802cdc0ec6c20eac59bff3e756843768a391a5b56a366f675614a3a8",
+      "sha256": "7413a59a5e1b3e56900f4e1ec08a90cb21547d085b7b44252a4cee96e37fe0ed",
       "upstream_sha256": "f7e75a4e802cdc0ec6c20eac59bff3e756843768a391a5b56a366f675614a3a8",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "tests/AudioOutTimingTests.cpp",
-      "sha256": "fadcdff8256ed6ad4f459f9f128ab9441a50f6de5e094be02dedf731330dfcb9",
+      "sha256": "7462c57889a96c969a9ff03a9ab7ddf3482b25345a15564e6ebdc53802ac9870",
       "upstream_sha256": "20f4a5097d5b602247d533a56bd13971bcb1c3b894dc2dff69a05d7f156331d6",
       "origin": "host-adapted"
     },
@@ -2997,12 +3032,12 @@
     },
     {
       "path": "tests/DirectBarycentricFallbackTests.cpp",
-      "sha256": "684b231f06406e595b8cada8ddeddf3d2a0b44548b1332e0423b5078883f3f81",
+      "sha256": "49cfff91cd71cfd2fe51885513722d14f9e5382de8831dad309943837a3f0def",
       "origin": "integration"
     },
     {
       "path": "tests/DirectBarycentricGpuTests.inc",
-      "sha256": "5eab18701f3fcdf5aaf1f2ff9670b87c067945b8001ee4abd22986abbf9f1a8c",
+      "sha256": "f80698930cdcf0af98a31c791c0bf11401636bc5bf449e579e8d58bcddbbd127",
       "origin": "integration"
     },
     {
@@ -3012,12 +3047,12 @@
     },
     {
       "path": "tests/DirectFilesystemTests.cpp",
-      "sha256": "3d3c73389a15f110eeca442fe77a373cec6381e32d0d759878e240f122ec03bd",
+      "sha256": "16f37c7a9a2ca8a0fa5c0f88959787e167f48300cf828744a959efb0684f9426",
       "origin": "integration"
     },
     {
       "path": "tests/DirectGuestAddressSpaceTests.cpp",
-      "sha256": "88be8ed739478cb06cd76be721bf805ae1b8e0a29e25cbd3b65c9bb9cef8bf25",
+      "sha256": "0fb4000a4a01437fdad2fdfb54e480f1993db6056e5c97ba8aa3c916c75bacb0",
       "origin": "integration"
     },
     {
@@ -3042,12 +3077,12 @@
     },
     {
       "path": "tests/DirectMeshGpuTests.inc",
-      "sha256": "35979d029ba6e8c159a40c54eb13e7d9905db975921cfbc3c187027e3554c85d",
+      "sha256": "24265fa9b345bd497481819738dfd4a0ebbb9056b2919d504a90bb2d761003a5",
       "origin": "integration"
     },
     {
       "path": "tests/DirectMetalWindowTests.cpp",
-      "sha256": "2abcccdf6ca1f53904dd178965a9cc914f802ac62699c421b4842a10ee18c95d",
+      "sha256": "ae58acca7da046f17d14c4e07a494b8c506a1407b28741d66780c05d8deb47be",
       "origin": "integration"
     },
     {
@@ -3057,7 +3092,7 @@
     },
     {
       "path": "tests/DirectServicesTests.cpp",
-      "sha256": "84de94384f31e1726b6e01174dd7e960898af273eb5fcb97f5424a20eac46468",
+      "sha256": "956777b3a4a6bf469fbbb6cb1dfc3260caced0693b923c434d64595c25dfac1c",
       "origin": "integration"
     },
     {
@@ -3102,7 +3137,7 @@
     },
     {
       "path": "tests/KernelFileSystemTests.cpp",
-      "sha256": "bd4657706d5f9aad270f80856b2ba4bcb38ea1a5441bf0af835537169874043a",
+      "sha256": "ed0bc0bd684fc37240226da651a32b890951c0793ffed3848f9b48538a57e2d9",
       "upstream_sha256": "3abcf059446657c5e2dadb67c01915ee8fa15da7c1f7c251ea5c5714dc56aab4",
       "origin": "modified"
     },
@@ -3124,18 +3159,23 @@
       "origin": "modified"
     },
     {
+      "path": "tests/MobileColorPassContract.h",
+      "sha256": "8b0369d10a0d7b00d746952f351f961dd60b1cbf9f0440fd912f4d85a0f5133f",
+      "origin": "integration"
+    },
+    {
       "path": "tests/NativeMetalContractTests.inc",
-      "sha256": "19c3562b9d1e4ea3738ca751fda2c9867b7621cecba213e663a54ebd94eba2a2",
+      "sha256": "23b1ae8a354509ab8c69b5a7227b5f271e2260b4b78e73d021185ed49934127c",
       "origin": "integration"
     },
     {
       "path": "tests/NativeMetalPrimitiveShaders.inc",
-      "sha256": "74c2763945ed84e928dbc87b9a2b879aeac3121abb2adabd7e79004f298a2b47",
+      "sha256": "bee2b5f2d95bb0d89f4e5cfc16eef9551b779f11f07d00e411fa2d10795111a4",
       "origin": "integration"
     },
     {
       "path": "tests/NativeMetalPrimitiveTests.inc",
-      "sha256": "49f9e823a894893e735e0a36113f09e0c9f2871cfde9469677de32101f5de188",
+      "sha256": "94912fa1e5fb92a212a1b0846da98a4e200771722538ede62bd871a0c821217e",
       "origin": "integration"
     },
     {
@@ -3199,13 +3239,13 @@
     },
     {
       "path": "tests/ResourceMaterializationTests.cpp",
-      "sha256": "2688232aea10f400cfacfc152bc93a25f4a85b5cfafdf984a1977bed23831e9f",
+      "sha256": "33b94bb5efbf61c01354985126c123831c57d14982368fcb89f0df7ed6a07618",
       "upstream_sha256": "e88775ded7367e4cd430da7d7e262dc0698d701dde04a65016ebcfbc8b2f524f",
       "origin": "host-adapted"
     },
     {
       "path": "tests/ResourceTrackingTests.cpp",
-      "sha256": "2ff743d3829588ca89a7d2e21377f828f66c6d6641305322d89616b8c6c9967c",
+      "sha256": "3027aeffd29439553a7686580e65b7f22df42200d4bb0cc9da498c8c21f4d57d",
       "upstream_sha256": "2092c441455910b73a9616971a211f26b9947f83709921b6cea945c38b5c00ca",
       "origin": "modified"
     },
@@ -3223,7 +3263,7 @@
     },
     {
       "path": "tests/ScalarProvenanceTests.cpp",
-      "sha256": "02ba3383c3689ac31b39e4476a56fd3de02b3c09dfa6c6e19688fdc259797539",
+      "sha256": "6ba1b0f9520d83291807c02537c639a8ab7cfbd21a1a7229817d16e79febad89",
       "upstream_sha256": "272729142dda68ab484f4ab09e273a941436364379c21b1dc320edebd71a2f6d",
       "origin": "modified"
     },
@@ -3241,15 +3281,15 @@
     },
     {
       "path": "tests/ShaderRecompilerComputeTests.cpp",
-      "sha256": "33df8ef266278b7b62437dc351c0949958d57305986aef70d5ed36c31bc64498",
+      "sha256": "42aa47344c463f0c9186b12f6aeb76c64ca7376b125f3f70f94ccc0e531229da",
       "upstream_sha256": "b811b1966ca00f70cdce49763a4026716a9292bebe19c32f6b473a93c34c8acd",
       "origin": "host-adapted"
     },
     {
       "path": "tests/ShaderVertexMetadataTests.cpp",
-      "sha256": "39651517b09329cd77ea2ee9c469bfbf90e4b6809087227604d9ab2d46d3939f",
+      "sha256": "2053e868a68fb07927efc8092e9c64dfce37f64bd56d16266a484a0ace9584ba",
       "upstream_sha256": "39651517b09329cd77ea2ee9c469bfbf90e4b6809087227604d9ab2d46d3939f",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "tests/SyncOnAddressTests.cpp",
@@ -3259,9 +3299,9 @@
     },
     {
       "path": "tests/TrophySystemTests.cpp",
-      "sha256": "5f2b5b1bdc4942aa80259d54dc26cc19f0ff26da2c47d93fa57c1c045354ce38",
+      "sha256": "a035f6a3d8babe0427fab96fec79f8a1beb481a4b5d54ed5ff5e3fe6c968bdb1",
       "upstream_sha256": "5f2b5b1bdc4942aa80259d54dc26cc19f0ff26da2c47d93fa57c1c045354ce38",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "tests/UniformConditionRefTests.inc",
@@ -3285,15 +3325,20 @@
       "origin": "unchanged"
     },
     {
+      "path": "tests/VideoDec2FrameMemoryTests.cpp",
+      "sha256": "ed94f2eb4ce268acb72e1f1b16f3a9da11cd68dbf1041fe1616d77ff5ae68952",
+      "origin": "integration"
+    },
+    {
       "path": "tests/VideoUploadProbeTests.cpp",
       "sha256": "7c63ff76fb5028b8957c2f9dd11d4179088ee87cf7562145d8adb41de7000cb8",
       "origin": "integration"
     },
     {
       "path": "tests/VirtualMemoryAllocationTests.cpp",
-      "sha256": "1f5e007aa04d41effa94bd5c0a73bdb9e2f16cae7a02baabf3a0745891334825",
+      "sha256": "88b3d57ef56e197659881d182ef1869c42994dea26a5c14d00361d6c0eaef810",
       "upstream_sha256": "1f5e007aa04d41effa94bd5c0a73bdb9e2f16cae7a02baabf3a0745891334825",
-      "origin": "unchanged"
+      "origin": "modified"
     },
     {
       "path": "tests/macosSse4aTests.cpp",
@@ -3303,7 +3348,7 @@
     },
     {
       "path": "tests/native_metal_shaders/generate.py",
-      "sha256": "87a2368bc15bf3324bd2e93f3d8e9b789ec46c3a58d3b41fd002281d7a8a4306",
+      "sha256": "41f4bcdee6c27bc1761cd52fd24a965b51786467b4137b1b2ad3b9041520ad13",
       "origin": "integration"
     },
     {
@@ -3323,7 +3368,7 @@
     },
     {
       "path": "tests/native_metal_shaders/primitive.vert",
-      "sha256": "2678eea2828e8102c4c5001aead1d6756cfdcb31975256f7b434ef03e0341f67",
+      "sha256": "06a0469d168efe8c1fe2cc1d11967fe34fd0aa90678204b13e14ab16f65de1ff",
       "origin": "integration"
     },
     {
@@ -3333,7 +3378,7 @@
     },
     {
       "path": "tests/shaderCfgTests.cpp",
-      "sha256": "0271c6dc391d141b6039b426efaaa1cb52de882db03ec14736c2065b6e80147c",
+      "sha256": "c54553120c754d3a809cdcbbde4162d8de7de9e34bf1858e84241309e79a7658",
       "upstream_sha256": "2b7c7747d56f36f6821808bd2f32c5309ae56b217e619a90abf40ea0836679c0",
       "origin": "modified"
     }
@@ -3448,6 +3493,449 @@
           "subject": "shader: hash only the program code and literal buffer"
         }
       ]
+    },
+    {
+      "reviewed_revision": "613317216495ad7c98ea0e3743cded89d4596062",
+      "date": "2026-11-22",
+      "previous_review": "dfec14aa8c59f8ea2bc4d87eba9854fc370161c6",
+      "scope": "Selective integration of upstream performance and required correctness changes into Lumen DIRECT and compatibility. Partial adaptations are identified per commit. Local ARM64/FEX, Metal, memory ownership and platform policies remain authoritative.",
+      "commits": [
+        {
+          "commit": "21b44f1213d220400d9240308670510509aff43a",
+          "subject": "graphics: apply register ranges through per-register handlers built at compile time",
+          "scope": "Build indirect register function tables at compile time, apply validated spans in one dispatch, preserve local multi-register decoders and bounds."
+        },
+        {
+          "commit": "1db836fbbb4d991c3158b70243a8dc595fbb3b79",
+          "subject": "graphics: inline command buffer and buffer accessors and drop redundant renderer state",
+          "scope": "Inline command buffer accessors while retaining the invalid-handle assertion and descriptor boundary checks."
+        },
+        {
+          "commit": "17df86f46876e5313c65f99af157a85d884aefc7",
+          "subject": "graphics: simplify tiled texture layout and drop unused tile fields and enums",
+          "scope": "Simplified tiled geometry is integrated with the later layout changes. Retain the transfer and extent fields consumed by Lumen uploads/readbacks and its compact mip policy."
+        },
+        {
+          "commit": "5489c8434800ae1fa9dca03ebd5650270731b2e7",
+          "subject": "graphics: merge GPU submissions into one command type and read the dump switch once per batch",
+          "scope": "Read the packet dump switch once per command batch. Retain graphics/constant/compute ownership and Lumen command scheduling, packet accounting and stoppable waits."
+        },
+        {
+          "commit": "6832e5b7b53be844bcb65790c1a7217cf314f830",
+          "subject": "videodec2: size explicit AVC frame buffers from dimensions",
+          "scope": "Compute the per-frame AVC, HEVC and VP9 output buffer size in both DIRECT and compatibility from dimensions, pitch, codec and bit depth. Use checked guest reads for optional parameters. Retain the local decoder workspaces, unknown-size fallback and output implementation."
+        },
+        {
+          "commit": "dd3d48036f5904e0e45720e4f2754c5ec196d0da",
+          "subject": "common: simplify LRU cache and Singleton",
+          "scope": "Reuse LRU slots via a LIFO vector; simplify unlink/relink while keeping stable deque nodes and eviction order. The singleton cleanup has no steady-state cost target; upstream singleton also remains racy on concurrent creation."
+        },
+        {
+          "commit": "45437144cff6660afc7f6f5eec01b73897599bfa",
+          "subject": "kernel, ampr, savedata: query paths through GetInfo",
+          "scope": "Share file/dir/size lookup for APR and filesystem. Save mount queries directory once. Direct APR stores monotonic IDs in a vector, retaining reserved ID exhaustion; facade retains its hashed IDs and stores path and size in one map. Preserve local directory-entry hashes, archives, SAF, errors and cache invalidation."
+        },
+        {
+          "commit": "7e70761f471641354cfae9853f079a97a344ce0d",
+          "subject": "trophy: support persistent signed UDS maximum stats",
+          "scope": "Resolve each UDS numeric input once per event rule before iterating the trophy catalog in DIRECT. Preserve the accepted widths, duplicate rules, result order, persistence and signedness. The compatibility view has a stub for posting events."
+        },
+        {
+          "commit": "fe847be961d1024e51ce8be9e582634a33b3c1a5",
+          "subject": "graphics: check the GPU-dirty conflict in place and drop BitArray::Any",
+          "scope": "Check both directions of CPU/GPU conflict in place over a bounded bit range; compute exact changed bits of each operation, avoiding two redundant masks per region. Retain existing protection accounting including 16 KiB host aggregation."
+        },
+        {
+          "commit": "bdb16c66d37d72c338e95e7a8346d872f5de3d20",
+          "subject": "graphics: drop the redundant VK_EXT_color_write_enable dynamic state",
+          "scope": "Use pipeline component masks and null attachments in place of dynamic color-write enable, remove its Vulkan extension requirement."
+        },
+        {
+          "commit": "5ff1085f29350aade353be3be6e8a6733b17e42b",
+          "subject": "kernel: let fsync succeed on directories, devices and read-only descriptors",
+          "scope": "Skip the physical host flush for virtual directory and device handles with no backing file. Retain guest FD validation and host fsync on all regular files, including read-only handles that may alias outstanding writes."
+        },
+        {
+          "commit": "4dc15e27c23040ac05d0621c84c55f688278f46e",
+          "subject": "shader: keep loop-bound proof valuations across guard edges",
+          "scope": "Retain symbolic valuations per incoming Phi edge and memoize loop bound proofs until descriptor-planning boundaries in both source variants. Local branch, bounds and rejection checks are retained."
+        },
+        {
+          "commit": "34a17b52983427e82323ba3b3ff097103c35425b",
+          "subject": "shader: prove each loop bound once while planning indirect descriptors",
+          "scope": "Retain symbolic valuations per incoming Phi edge and memoize loop bound proofs until descriptor-planning boundaries in both source variants. Local branch, bounds and rejection checks are retained."
+        },
+        {
+          "commit": "4595de2735daae45e88ce8fba30b99d80e1b8c9b",
+          "subject": "shader: queue constant-propagation locations without repeated lookups",
+          "scope": "Direct constant propagation queues stable node locations. Compatibility uses a fixed-point fold with no corresponding map worklist."
+        },
+        {
+          "commit": "f04495ca43bbb55bf389d6d1f8d79d9e0eb6b68c",
+          "subject": "shader: keep SSA flag registers in per-block slots",
+          "scope": "SSA flag values live on their owning block, with the slot count checked against the enum. Shared by direct and compatibility."
+        },
+        {
+          "commit": "953c488e60ff27cea843c0fa316558a1b76a0fab",
+          "subject": "shader: reuse one SPIR-V declaration key and route plain types through the decorated path",
+          "scope": "Reuse declaration scratch across per-module SPIR-V lookups and restrict tessellation interface walks to consuming stages."
+        },
+        {
+          "commit": "5a221ae81a46ba3e40af68fe275d2d37f0a5d70a",
+          "subject": "shader: tie the SSA flag slot count to the flag enum",
+          "scope": "SSA flag values live on their owning block, with the slot count checked against the enum. Shared by direct and compatibility."
+        },
+        {
+          "commit": "b4c0731fc4be7ec994cf724dd82132718c11aed5",
+          "subject": "shader: skip the tessellation interface walk outside tessellation stages",
+          "scope": "Reuse declaration scratch across per-module SPIR-V lookups and restrict tessellation interface walks to consuming stages."
+        },
+        {
+          "commit": "a0268f1de49079700dfbbbbd014822e65faeebc5",
+          "subject": "kernel: a semaphore signal wakes only the waiters it hands counts to",
+          "scope": "Private per-waiter wake on grants, cancellation and deletion. Both views retain signal polling; compatibility retains guest lease boundaries and notification recheck."
+        },
+        {
+          "commit": "7c34acdb7ae0497806ebdde21f1af401cd00d067",
+          "subject": "shader: load BVH node words through one node pointer",
+          "scope": "A single physical pointer to each backed guest BVH block feeds OpAccessChain word loads. The Trinity/BVH8 module does not exist in Lumen."
+        },
+        {
+          "commit": "e58bb4181580dedd76e95fe68f2b538397cba767",
+          "subject": "kernel: skip the pending-signal scan when no signal is pending",
+          "scope": "Direct already has an acquire-mask fast check with a rollback option. Applied to compatibility, retaining its unlocked callback boundary."
+        },
+        {
+          "commit": "c86d31bfcb8557c0afc461de5e4e23da228d93e8",
+          "subject": "graphics: coalesce repeated GPU interrupts with the same data",
+          "scope": "Count consecutive identical pending GPU interrupt payloads in one record. Preserve FIFO order across distinct payloads and start each new run at one."
+        },
+        {
+          "commit": "d6cec240a2ae13c2d8d5f2c5b87690f46d8cccf6",
+          "subject": "videoOut: count repeated events in the undelivered event",
+          "scope": "Count periodic vblank/pre-vblank occurrences in the pending record. Preserve separate flip and mode payload deliveries."
+        },
+        {
+          "commit": "b6cc1fff27c8ee68c14f6eb99d719922335e1358",
+          "subject": "shader: find the strongly connected components of a CFG iteratively",
+          "scope": "Explicit Tarjan DFS frames preserve the existing irreducibility and component order. A 1024-block case exercises a limited thread stack."
+        },
+        {
+          "commit": "182161eb3e31439d97433607a8aa95463c56a9cc",
+          "subject": "graphics: age overlapping images in frames, not command buffers",
+          "scope": "Budget counts actual evictions. Age runs at suspend points; preserve Lumen age threshold and shrinking UMA budgets. Tiled data is evicted only under pressure when download/publication is supported; retain stencil association protection."
+        },
+        {
+          "commit": "79a04b9a1b035ac921a831d9fb4386fa1316a033",
+          "subject": "graphics: drop the region tracker's shadow protection bitsets",
+          "scope": "Check both directions of CPU/GPU conflict in place over a bounded bit range; compute exact changed bits of each operation, avoiding two redundant masks per region. Retain existing protection accounting including 16 KiB host aggregation."
+        },
+        {
+          "commit": "d384084e31dc4bb7f646fc7df66a7b19c8250b1c",
+          "subject": "kernel: unmap each run of committed ranges from the GPU once",
+          "scope": "DIRECT strict and AMM unmap notify the GPU per contiguous committed run, clip direct offsets and restore the surviving suffix on owner failure. The facade already invalidates its whole strict unmap range once. Keep the local transactional pool-decommit implementation."
+        },
+        {
+          "commit": "fd04c3fa9fd488398a03cc46b171ab8ac5c7639a",
+          "subject": "graphics: scan the fault bitmap four words at a time and keep pages past the records",
+          "scope": "Existing GPU shader bitmap scans four words per invocation, retains unreported pages on overflow, bounds host reads by actual output capacity; padded direct invalid-address sentinel preserved."
+        },
+        {
+          "commit": "f314e86b4ddcabeeed5c273db8d5ff57eefbd42a",
+          "subject": "graphics: read only the fault records an overflowing scan stored",
+          "scope": "Existing GPU shader bitmap scans four words per invocation, retains unreported pages on overflow, bounds host reads by actual output capacity; padded direct invalid-address sentinel preserved."
+        },
+        {
+          "commit": "2d84e36b41eba289004aec5ef2b95e22ca2952ea",
+          "subject": "graphics: keep a depth target's HTile clear state when a superseded image is freed",
+          "scope": "Track the current HTile owner on compatibility before erasing a clear flag. Direct already preserves clear state across individual image retirement."
+        },
+        {
+          "commit": "96b2517497303302d69e1d75fc88cccdcdfaff4f",
+          "subject": "graphics: download images larger than the download ring through a temporary buffer",
+          "scope": "Use a mapped temporary buffer when a texture readback exceeds the ring; the temporary survives to native completion. Preserve prefill, alias publication, and the native barrier."
+        },
+        {
+          "commit": "b727a1faa053ed5d2266bea3bfce0d66607a7db8",
+          "subject": "graphics: skip draws whose screen scissor is empty unless a vertex stage writes buffers",
+          "scope": "Cull an empty screen scissor before materializing targets only when no pre-raster memory/GDS/DMA effects or attachment clear, compression or copy semantics require the draw."
+        },
+        {
+          "commit": "f27f4216db7a5c2533cb5c863e4b301fd7608351",
+          "subject": "shader: remap image memory entries through their live image operations",
+          "scope": "Resolve only live image metadata on specialization and apply any changed indices after reads so shared metadata is remapped just once semantically."
+        },
+        {
+          "commit": "16a7bbe3cb463519035e8a953e3d28e92bef462a",
+          "subject": "graphics: stop texture GC from spending its budget on kept images and skipping tiled ones",
+          "scope": "Budget counts actual evictions. Age runs at suspend points; preserve Lumen age threshold and shrinking UMA budgets. Tiled data is evicted only under pressure when download/publication is supported; retain stencil association protection."
+        },
+        {
+          "commit": "26ad49a662a17a252579bbe7cc7e170a745bf3c2",
+          "subject": "shader: collect the scalar reads of a resource plan on an explicit stack",
+          "scope": "Explicit descriptor dependency stack with O(1) membership and postorder reads. The Lumen implementation also preserves the diagnostic for a cycle without a Phi."
+        },
+        {
+          "commit": "937b3766e2283cf1c36baea9125f435ec79a333d",
+          "subject": "videoout: present without holding the port locks",
+          "scope": "Release bus-ordered port locks during host presentation. Keep lifecycle pinning for in-flight frames, generation checks and ordered completion for grouped flips."
+        },
+        {
+          "commit": "0b82396f405421feac112aee36c4d95b11334d7c",
+          "subject": "shader: derive uses_dma from live IR after descriptor specialization",
+          "scope": "Derive final DMA use from live specialized instructions; the existing conservative pre-specialization check used by local uniform-fill planning is retained."
+        },
+        {
+          "commit": "7ae328b317d7f812026efd827de6bfc9439da388",
+          "subject": "graphics: keep draw render targets on the executor instead of zeroing them per draw",
+          "scope": "Reuse executor-owned color target scratch under the renderer lock and explicitly clear the diagnostic sentinel in depth-only draws. Depth attachment storage remains per call."
+        },
+        {
+          "commit": "aecd70b6b886f2b42a432e6d3e10426966ed6892",
+          "subject": "graphics: index image pages in buckets of address-tagged entries",
+          "scope": "Cache-line-sized sparse buckets, full-width tagged address and size (including images over 4 GiB), generation-aware IDs, exact-byte and 4 KiB queries, unique first-shared-page traversal; result snapshots may be mutated/deleted safely by callers."
+        },
+        {
+          "commit": "84419aef776820e0c208a43369c6c16c33516ee9",
+          "subject": "graphics: reuse the depth image's own stencil plane record",
+          "scope": "Prefer a depth image’s own registered stencil record; maintain reverse owner list in compatibility and preserve publication before both parent/child retire."
+        },
+        {
+          "commit": "1d1c10eb9f286a8cce1bf7b9db12f452515c61b6",
+          "subject": "videoout: count the flip rate from the last flip",
+          "scope": "Measure the requested minimum flip interval from the last completed flip on that port, allowing a late frame to present at the next eligible vblank."
+        },
+        {
+          "commit": "e5c35553a9c5b52292dcf2c7863edd235f9c72d8",
+          "subject": "graphics: query tracker dirty bits without the region lock",
+          "scope": "Adopt bounded Any(start,end) lookup. Lumen also queries tracker state from fault handling, CPU-visible publication and native Metal snapshot paths; retain the locked multiword snapshot which the upstream relaxed word loads do not provide."
+        },
+        {
+          "commit": "b510053e8bd1cc01a605f65b6270520285af7c69",
+          "subject": "graphics: upload BDA sync ranges behind one barrier pair",
+          "scope": "Mapped dirty BDA ranges share a staging allocation, a transfer barrier pair and one command per consecutive destination. Preserve requeue of concurrent writes, sparse backing, Metal read-only snapshot retirement, uniform metadata invalidation and recording thread. Compatibility synchronizes each buffer’s revalidated backing and may reacquire a GPU-owned source image between copies; cannot batch these barriers past those interleaved reads."
+        },
+        {
+          "commit": "20f2ec621d9b6600bdd76736c96cc78157a07281",
+          "subject": "graphics: stop zero-filling the detile scratch the upload reads only active texels of",
+          "scope": "Detile overwrites each active texel consumed by the scoped upload; leave transfer-written images in their recorded layout until a consumer requests its access. Padding seed and write-back paths remain."
+        },
+        {
+          "commit": "006e33bd57ed9edd76bcc24f6c8e5e8cacdb9e9d",
+          "subject": "graphics: leave uploaded and copied images in the transfer layout for their next reader",
+          "scope": "Detile overwrites each active texel consumed by the scoped upload; leave transfer-written images in their recorded layout until a consumer requests its access. Padding seed and write-back paths remain."
+        },
+        {
+          "commit": "3e226bff9d757cf973672979050d82d77e5a30ef",
+          "subject": "graphics: acquire vertex buffers into the draw's bindings without zeroing scratch",
+          "scope": "Merge guest vertex ranges in place and populate live draw slots directly. Keep Lumen null binding sizes, host limits and Metal format handling."
+        },
+        {
+          "commit": "7eded28c58a195f5bbeb8b5133c4a39a67152511",
+          "subject": "graphics: allocate descriptor sets one per call after a failed batch allocation",
+          "scope": "Batch descriptor sets, fall back to filling individual sets on exhausted/fragmented pools, refresh the timeline only for possible pending-pool reuse. Propagate other Vulkan allocation errors."
+        },
+        {
+          "commit": "132c23de3b95ed5ad67db6a3df5960d26cf14957",
+          "subject": "graphics: lay out image mips without transfer fields, temporaries or re-zeroing",
+          "scope": "Single reverse mip pass calculates level geometry and offsets while retaining layout/output fields consumed by Lumen copy, partial-mip, buffer/blit and legacy compatibility paths; no wholesale transfer ABI replacement."
+        },
+        {
+          "commit": "c30c7d40a7fd847d2983f9b859c9c1da6f995df0",
+          "subject": "graphics: write direct SH registers with the stack-staged UCONFIG writer",
+          "scope": "One SH/UCONFIG run writer. Inline at most 64 words on the host stack and allocate larger submissions on the heap. Preserve HLE diagnostics and callbacks."
+        },
+        {
+          "commit": "a2ea94e9ab47efa0cacb9ae8ff2d0d467033f274",
+          "subject": "graphics: create no swapchain while a minimized window's surface has no area",
+          "scope": "Defer creation on zero drawable or zero surface extent and retry on the next presentation. Maintain Android surface-loss and iOS drawable size policy."
+        },
+        {
+          "commit": "2d97fb5002f92d98a4fcfe938b3df2b70144fb6a",
+          "subject": "audio: report invalid queue-level queries and a full AudioOut2 queue",
+          "scope": "Return specific errors for invalid/full queue-level requests."
+        },
+        {
+          "commit": "e4cc27d11b16c63b1e0126bad808baad824b7dc3",
+          "subject": "playgo: report one installed chunk for a package without chunk metadata",
+          "scope": "Snapshot the PlayGo count once per request. Retain guest responses, successful zero-chunk counts, late metadata retry, and the existing optional fallback."
+        },
+        {
+          "commit": "cf9b1e6cdb32ccf55dd6539e5a66f816c393fa66",
+          "subject": "kernel: take a string_view in NormalizeGuestPath",
+          "scope": "Normalize the borrowed path in place in ResolvePath. Both views already use string_view-aware slash helpers; retain per-view path normalization and case cache."
+        },
+        {
+          "commit": "b7012cf7e6d730e9ae970791cd9fb1dd31723599",
+          "subject": "kernel: take a string_view in ResolvePath",
+          "scope": "Borrow paths in both ResolvePath implementations; avoid temporary strings for rename, mkdir, rmdir, random device and reachability."
+        },
+        {
+          "commit": "046bf8826a9393635fbd02757bc447e83e7a15ca",
+          "subject": "presentation: copy only layer 0 of a flipped surface's cached image",
+          "scope": "Limit transfer blit source and destination to layer zero when presenting a layered image into a single-layer frame."
+        },
+        {
+          "commit": "8d0ebb8fa9a3caabc3b3f40c4a87db83cbfb6df9",
+          "subject": "shader: evaluate signed minimum in runtime descriptor values",
+          "scope": "Signed minimum admitted and evaluated by the common portable descriptor evaluator; the direct ARM64 walker retains its bounded fast path."
+        },
+        {
+          "commit": "91bc5e2ee9d72b7ff4fec6e848881fbd21652906",
+          "subject": "ampr: resolve AMM submissions to the command buffer that owns the buffer",
+          "scope": "Resolve AMM submissions directly to the owner before reading the shared command buffer state in both views."
+        },
+        {
+          "commit": "f0708e70f0bb26d5f4143e8638e58eb586ffe4af",
+          "subject": "videoout: stop logging flip and vblank status polls",
+          "scope": "Avoid flip/vblank poll formatting on the normal path, retain explicit graphics diagnostics."
+        },
+        {
+          "commit": "ef33c030157059152bf2291631d23f75899467e6",
+          "subject": "agc: check a workload stream's registration before its name and keep no copy",
+          "scope": "Check stream registration before a null name and remove a write-only 32-byte name copy."
+        },
+        {
+          "commit": "94119354c81d30e2d8bb1691c62390cf662aa5be",
+          "subject": "graphics: find a view's mip and layer in one subresource pass",
+          "scope": "Resolve the view mip/layer as one pair, retain the pair through subsequent overlaps, keep span/layer/depth validation and the distinct compact-tail rules in direct and facade."
+        },
+        {
+          "commit": "f216821b50c05abae119f4dc1655083e8460838a",
+          "subject": "graphics: fetch indirect buffers with the target's low bits cleared",
+          "scope": "Mask two reserved target bits at indirect-buffer fetch, retaining nested-chain and RELEASE_MEM boundaries."
+        },
+        {
+          "commit": "4cfdc862ef1fdf8aad556f980784cf34f712bb4b",
+          "subject": "graphics: keep a view's mip and layer across later overlap candidates",
+          "scope": "Resolve the view mip/layer as one pair, retain the pair through subsequent overlaps, keep span/layer/depth validation and the distinct compact-tail rules in direct and facade."
+        },
+        {
+          "commit": "fc705b4b6ba6c1b59c339cb5a535ba11144be3fe",
+          "subject": "graphics: stop dropping DMA_DATA writes whose destination ends in 0x3022c",
+          "scope": "Remove the render-level blanket skip for valid DMA destination addresses with low bits 0x3022c. Retain packet-specific register semantics."
+        },
+        {
+          "commit": "a1ba767cccd3ef4642dba996239cba3d70d1faa7",
+          "subject": "shader: share one compute module between graphics and async queues",
+          "scope": "Queue-independent compute cache keys with checks on queue-sensitive modules on every ordinary lookup, incl. cached call target dependencies. Direct compiler invocations continue to reject an async GETREG."
+        },
+        {
+          "commit": "0a87c6cf8ab89130cd9465e4897ab989713e82b9",
+          "subject": "shader: treat a storage image swizzle that only fills missing channels as the identity",
+          "scope": "Canonicalize a direct unconverted storage swizzle that only fills absent channels; preserve explicit swizzles for format conversions and indirect tables."
+        },
+        {
+          "commit": "b4e48c7ffd5c1e14fdb4fd27e0461055ae4d7a12",
+          "subject": "shader: keep indirect storage candidates' swizzles as given",
+          "scope": "Canonicalize a direct unconverted storage swizzle that only fills absent channels; preserve explicit swizzles for format conversions and indirect tables."
+        },
+        {
+          "commit": "c13c2ca95fccde74097267712a5d2c79bf6a6b54",
+          "subject": "kernel: end sleeps at one deadline instead of summing 10 ms steps",
+          "scope": "Monotonic elapsed duration for all sleep units; retained zero-duration safe points, direct cancellation and compatibility lease reacquisition."
+        },
+        {
+          "commit": "2888ad28a3d3bf06d9a201fcc328e39b8b023e38",
+          "subject": "shader: move vertex fetch formats from the vertex shader key into the pipeline key",
+          "scope": "Raw format participates in graphics pipeline equality/hash. Module identity retains swizzle, channel count, constant representation and the local SPIR-V vertex interface type, including packed integer formats."
+        },
+        {
+          "commit": "32efc2871da9b9dd4b0c8e31fa08068ad8441584",
+          "subject": "videodec2: size HEVC and VP9 frame buffers from dimensions and bit depth",
+          "scope": "Compute the per-frame AVC, HEVC and VP9 output buffer size in both DIRECT and compatibility from dimensions, pitch, codec and bit depth. Use checked guest reads for optional parameters. Retain the local decoder workspaces, unknown-size fallback and output implementation."
+        },
+        {
+          "commit": "39936ffa39237997080f8d169370667ca63d12fa",
+          "subject": "shader: key each tessellation stage only on the layout fields its module reads",
+          "scope": "Stage-specific tessellation module keys. Lumen keys the control stage on all three local admission fields and retains Metal, subgroup and barycentric keys."
+        },
+        {
+          "commit": "7d0484fbd036491f373c88139866bc2d317ff1b2",
+          "subject": "build: compile only the SPIRV-Tools core library",
+          "scope": "Build only the linked SPIRV-Tools core from the desktop graph. Keep the Android standalone tool targets and the core library in test executables that perform validation/disassembly."
+        },
+        {
+          "commit": "75026cbeae80cafa4767521d1e9d8a4c782d9c31",
+          "subject": "audio: return from a synchronous AudioOut2 push only with a free queue entry",
+          "scope": "Synchronous pushes complete with room for another queue entry; the device path is still paced by SDL."
+        },
+        {
+          "commit": "bd4c13dcb9c03373a8692f5cd8738e155e41f740",
+          "subject": "audio: reserve AudioOut2 grains in Advance and commit them in Push",
+          "scope": "Advance reserves grains; Push commits them and submits PCM once. Shared across both source views."
+        },
+        {
+          "commit": "99202b5d7d09ef45f634b2b2b4fa070200b8d185",
+          "subject": "graphics: initialize a draw's vertex inputs with one memset",
+          "scope": "Trivial per-attribute and per-buffer vertex records. Both input aggregates value-initialize their arrays even when a caller default-constructs the outer object."
+        },
+        {
+          "commit": "c2c343442eb7fb75a308db0e55b643423a14cb73",
+          "subject": "graphics: compute tiled texture layouts without divisions or an out-of-line element lookup",
+          "scope": "Shared inline format-to-element layout and power-of-two arithmetic in both tiled layout implementations."
+        },
+        {
+          "commit": "02063de5d6389f206881a128b7bce18b914a94e7",
+          "subject": "graphics: query the GPU timeline for pending operations only when the first one is not known done",
+          "scope": "Drain cached GPU timeline completions without querying an idle queue. Preserve separate priority and shutdown lanes and driver queries outside the pending-queue lock."
+        },
+        {
+          "commit": "613317216495ad7c98ea0e3743cded89d4596062",
+          "subject": "graphics: compare and expand a color metadata slice a 4 KiB block at a time with memcmp and without allocating",
+          "scope": "Allocation-free 4 KiB memcmp across mapped chunks and contiguous memset expansion under a single mapping lock/mutation generation. Both backends retain whole-span validation, alias invalidation, the Lumen uniform metadata fast path and VideoOut treatment."
+        },
+        {
+          "commit": "1ec69f8e7d88c7666b789f9d03025895d8020e0b",
+          "subject": "gpu: make cull mode and front face dynamic state",
+          "scope": "Move front-face and cull mode into dynamic state while keeping polygon/depth-bias choices and Metal capability behavior in the Lumen pipeline."
+        },
+        {
+          "commit": "2efd31443fbc76510f876e5052a84180278b3429",
+          "subject": "audio: support 512 object ports per AudioOut2 context",
+          "scope": "Allocate per-context channel/object slots, index handles by slot and generation and model up to 512 objects. Upstream reset now reports 8 channel ports, one queue entry and 256 samples as guest API defaults."
+        },
+        {
+          "commit": "4592e4c17847eea9b0e7f64ca2c830a5b267841a",
+          "subject": "kernel: destroy untouched static rwlocks without allocation",
+          "scope": "Unused static rwlock destruction requires no allocation. Compatibility keeps validation, registry locking and safe retirement."
+        },
+        {
+          "commit": "5e837a9beac82c031868eaad9348d6a48245fb99",
+          "subject": "shader: share formatted indirect buffer load emission",
+          "scope": "Direct emits one per-module callable formatted indirect load, sharing its existing format helpers. The compatibility port lifts its own guarded format switch into a per-module function while retaining its original address and bounds calculations. Both backends limit the ADD_TID lane index to the guest wave width, including a 32-wide guest on a wider physical subgroup. The Adreno 730 readback caught and verifies this case."
+        },
+        {
+          "commit": "64a554dea7e8eebe89a06f03352239b70b10d2bf",
+          "subject": "audio: a pushed AudioOut2 grain consumes its ports' PCM",
+          "scope": "A push consumes its PCM and clears ports without new data; preserves scratch-buffer ownership."
+        },
+        {
+          "commit": "7ff8aff5e6e531bcb923544aaa52285148dbd597",
+          "subject": "audio: drain the AudioOut2 queue at an exact 48 kHz grain rate",
+          "scope": "Track the precise 48 kHz grain duration in 1/6 microsecond units; keep the existing guest clock source and SDL pacing."
+        },
+        {
+          "commit": "87e49282b854e6237278a190dd22b710af38c35b",
+          "subject": "pipeline: log real shader compiles to the console",
+          "scope": "Maintain compiled shader-stage totals when a new permutation enters the store, avoiding rescans for progress reporting."
+        },
+        {
+          "commit": "b46eeb78664e22bc5fb34e6eace2d25d80385f54",
+          "subject": "audio: stop AudioOut2 contexts from stalling each other (PPSA09809) (#1745)",
+          "scope": "Per-context submissions keep PCM and audio device handles alive during blocking output; independent contexts can submit in parallel."
+        },
+        {
+          "commit": "be9e13915ddd32ae980d1b6e0cb58fafe9599f45",
+          "subject": "log: format LOGF output out of line so small guest fiber stacks do not reserve it",
+          "scope": "Format logs out of line on the facade that can host native guest fiber stacks. Direct FEX HLE executes on a host stack independent of guest fiber storage."
+        },
+        {
+          "commit": "c86c8b4d9333a766cc8c4495f89f893bf35e6199",
+          "subject": "audio: mix AudioOut2 objects and apply port gains",
+          "scope": "AudioOut2 predecessor: engine already had object mixing and gains. Shared with compatibility and forwarded optional per-channel gains to its owned SDL buffer conversion. Retained facade guest-output ownership, telemetry and mute."
+        }
+      ]
     }
   ],
   "host_file_system": {
@@ -3462,6 +3950,48 @@
     "operation_cache": {
       "path": "source/host/DocumentOperationCache.h",
       "sha256": "6b1f819f00ff22f7e3da6f49078500df9416de7d698a5f96a8b32ef48eb7e398"
+    }
+  },
+  "source_identity_reconciliation": {
+    "date": "2026-11-11",
+    "baseline_revision": "ef7db87542b9d704a6a9dd7a2fbf67c42b3931b2",
+    "scope": "Reconciles current source identities for host adaptations already committed in the recorded baseline. This metadata repair introduces no source changes, upstream revision replacement or new runtime qualification; original upstream hashes and import records remain unchanged.",
+    "last_touch_commits": {
+      "src/common/CMakeLists.txt": "ec303b0558cf6a18bd7075cc1ec04bd4722d24d6",
+      "src/common/hostStats.cpp": "ec303b0558cf6a18bd7075cc1ec04bd4722d24d6",
+      "src/common/platform/sysLinuxVirtual.cpp": "ec303b0558cf6a18bd7075cc1ec04bd4722d24d6",
+      "src/emulator.cpp": "ec303b0558cf6a18bd7075cc1ec04bd4722d24d6",
+      "src/graphics/host_gpu/renderer/cache/bufferCache.cpp": "e94f85f1e79559fec270e4074a7a0a4532d8c7cb",
+      "src/graphics/host_gpu/renderer/cache/bufferCache.h": "e94f85f1e79559fec270e4074a7a0a4532d8c7cb",
+      "src/graphics/host_gpu/renderer/cache/faultManager.cpp": "e94f85f1e79559fec270e4074a7a0a4532d8c7cb",
+      "src/graphics/host_gpu/renderer/cache/streamBuffer.cpp": "ec303b0558cf6a18bd7075cc1ec04bd4722d24d6",
+      "src/graphics/host_gpu/renderer/cache/streamBuffer.h": "ec303b0558cf6a18bd7075cc1ec04bd4722d24d6",
+      "src/graphics/host_gpu/renderer/pipeline/descriptors.cpp": "ec303b0558cf6a18bd7075cc1ec04bd4722d24d6",
+      "src/graphics/host_gpu/renderer/render.h": "ec303b0558cf6a18bd7075cc1ec04bd4722d24d6",
+      "src/graphics/host_gpu/renderer/renderDraw.cpp": "ec303b0558cf6a18bd7075cc1ec04bd4722d24d6",
+      "src/graphics/presentation/systemOverlay.cpp": "848c43dfcf029f8d66e72a6c5d3e8a987b089233",
+      "src/graphics/presentation/window/swapchain.cpp": "848c43dfcf029f8d66e72a6c5d3e8a987b089233",
+      "src/graphics/presentation/window/window.cpp": "848c43dfcf029f8d66e72a6c5d3e8a987b089233",
+      "src/graphics/presentation/window/windowInternal.h": "848c43dfcf029f8d66e72a6c5d3e8a987b089233",
+      "src/graphics/shader/recompiler/ShaderRecompiler.cpp": "e94f85f1e79559fec270e4074a7a0a4532d8c7cb",
+      "src/graphics/shader/recompiler/ShaderRecompiler.h": "e94f85f1e79559fec270e4074a7a0a4532d8c7cb",
+      "src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp": "e94f85f1e79559fec270e4074a7a0a4532d8c7cb",
+      "src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h": "e94f85f1e79559fec270e4074a7a0a4532d8c7cb",
+      "src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h": "e94f85f1e79559fec270e4074a7a0a4532d8c7cb",
+      "src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp": "e94f85f1e79559fec270e4074a7a0a4532d8c7cb",
+      "src/graphics/shader/recompiler/ir/passes/Arm64SrtCode.h": "ec303b0558cf6a18bd7075cc1ec04bd4722d24d6",
+      "src/kernel/memory.cpp": "e94f85f1e79559fec270e4074a7a0a4532d8c7cb",
+      "src/kernel/memory.h": "e94f85f1e79559fec270e4074a7a0a4532d8c7cb",
+      "src/kernel/memoryAddressSpace.inc": "e94f85f1e79559fec270e4074a7a0a4532d8c7cb",
+      "src/libs/controller.cpp": "ec303b0558cf6a18bd7075cc1ec04bd4722d24d6",
+      "src/libs/network.cpp": "ec303b0558cf6a18bd7075cc1ec04bd4722d24d6",
+      "src/loader/runtimeLinker.cpp": "ec303b0558cf6a18bd7075cc1ec04bd4722d24d6",
+      "tests/DirectGuestAddressSpaceTests.cpp": "e94f85f1e79559fec270e4074a7a0a4532d8c7cb",
+      "tests/NativeMetalPrimitiveShaders.inc": "df287f79b6b0dba8472890767ef25439ada1254b",
+      "tests/NativeMetalPrimitiveTests.inc": "df287f79b6b0dba8472890767ef25439ada1254b",
+      "tests/ShaderRecompilerComputeTests.cpp": "df287f79b6b0dba8472890767ef25439ada1254b",
+      "tests/native_metal_shaders/generate.py": "df287f79b6b0dba8472890767ef25439ada1254b",
+      "tests/native_metal_shaders/primitive.vert": "df287f79b6b0dba8472890767ef25439ada1254b"
     }
   }
 }

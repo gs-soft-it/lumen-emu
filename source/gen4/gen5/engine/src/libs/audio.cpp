@@ -1,4 +1,5 @@
 #include "libs/audio.h"
+#include "shared/audio/GameAudio.h"
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
@@ -283,8 +284,9 @@ bool Audio::OpenSdlDevice(PortOut* port) {
 		SDL_QuitSubSystem(SDL_INIT_AUDIO);
 		return false;
 	}
-	if (!SDL_ResumeAudioStreamDevice(port->stream)) {
-		LOGF("AudioOut: SDL_ResumeAudioStreamDevice failed: %s\n", SDL_GetError());
+	if ((Lumen::Audio::IsGameAudioMuted() && !SDL_SetAudioStreamGain(port->stream, 0.0f)) ||
+	    !SDL_ResumeAudioStreamDevice(port->stream)) {
+		LOGF("AudioOut: could not start playback: %s\n", SDL_GetError());
 		CloseSdlDevice(port);
 		return false;
 	}

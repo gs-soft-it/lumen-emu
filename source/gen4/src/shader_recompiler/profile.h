@@ -14,6 +14,8 @@ struct Profile {
     u32 max_shared_memory_size{};
     u32 supported_spirv{0x00010000};
     u32 subgroup_size{};
+    bool supports_group_shuffle{};
+    bool supports_subgroup_lane{};
     bool support_int8{};
     bool support_int16{};
     bool support_int64{};
@@ -35,6 +37,7 @@ struct Profile {
     bool support_fp64_signed_zero_inf_nan_preserve{};
     bool support_legacy_vertex_attributes{};
     bool supports_image_load_store_lod{};
+    bool supports_storage_image_multisample{};
     bool supports_native_cube_calc{};
     bool supports_trinary_minmax{};
     bool supports_buffer_fp32_atomic_min_max{};

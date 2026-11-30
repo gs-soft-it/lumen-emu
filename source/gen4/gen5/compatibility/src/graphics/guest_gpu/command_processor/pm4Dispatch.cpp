@@ -2,10 +2,6 @@
 
 namespace Libs::Graphics {
 
-hw_ctx_indirect_func_t g_hw_ctx_indirect_func[Pm4::CX_NUM] = {};
-hw_sh_indirect_func_t  g_hw_sh_indirect_func[Pm4::SH_NUM]  = {};
-hw_uc_indirect_func_t  g_hw_uc_indirect_func[Pm4::UC_NUM]  = {};
-
 namespace {
 
 constexpr auto MakeContextDispatchTable() {
@@ -250,11 +246,5 @@ constinit const std::array<hw_uc_parser_func_t, Pm4::UC_NUM> g_hw_uc_func =
 constinit const std::array<cp_op_parser_func_t, 256> g_cp_op_func = MakeOpcodeDispatchTable();
 constinit const std::array<cp_op_parser_func_t, Pm4::R_NUM> g_cp_op_custom_func =
     MakeCustomOpcodeDispatchTable();
-
-void GraphicsInitJmpTables() {
-	GraphicsInitJmpTablesCxIndirect();
-	GraphicsInitJmpTablesShIndirect();
-	GraphicsInitJmpTablesUcIndirect();
-}
 
 } // namespace Libs::Graphics

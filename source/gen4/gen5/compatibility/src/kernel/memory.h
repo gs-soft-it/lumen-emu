@@ -122,6 +122,8 @@ int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot);
 // These functions never acquire the outer VM operation mutex or wait for GPU work.
 bool QueryUniqueBackingGeneration(uint64_t vaddr, uint64_t size, uint64_t* generation);
 uint64_t BackingMutationGeneration() noexcept;
+bool                   TryCheckBackingByte(uint64_t vaddr, uint64_t size, uint8_t value, bool& matches);
+bool                   TryFillBacking(uint64_t vaddr, uint64_t size, uint8_t value);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 // False includes incomplete/revoked backing. The caller must stabilize CPU writes.

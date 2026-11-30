@@ -1449,14 +1449,22 @@ bool Pthread::DispatchPendingSignals(Siginfo* info, Ucontext* context) {
 }
 
 void FexProcessPendingSignals() {
+    Pthread* const curthread = g_curthread;
+    if (curthread == nullptr) return;
+    const bool check_cancel = !curthread->cancel_point.load(std::memory_order_acquire) &&
+                              curthread->cancel_async.load(std::memory_order_acquire);
+    // Poll at every HLE boundary, but avoid the recursion guard and dispatcher
+    // when there is no work. QueueSignal publishes this total with release;
+    // arrivals after this poll are still handled at the next boundary.
+    if (!check_cancel && curthread->pending_signal_total.load(std::memory_order_acquire) == 0)
+        return;
     static thread_local bool processing{};
-    if (processing || g_curthread == nullptr) return;
+    if (processing) return;
     processing = true;
-    if (!g_curthread->cancel_point.load(std::memory_order_acquire) &&
-        g_curthread->cancel_async.load(std::memory_order_acquire)) {
+    if (check_cancel) {
         PthreadTestCancel();
     }
-    g_curthread->DispatchPendingSignals(nullptr, nullptr);
+    curthread->DispatchPendingSignals(nullptr, nullptr);
     processing = false;
 }
 

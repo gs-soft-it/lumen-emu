@@ -56,7 +56,9 @@ struct GuestExecutionState {
 struct GuestExecutionFailure {
     GuestExecutionStage Stage{};
     int Error{};
-#ifndef LUMEN_GEN4_DIRECT_FEX
+#if defined(__ANDROID__) && defined(LUMEN_GEN4_DIRECT_FEX)
+    std::uint64_t FailedHleOperation{};
+#elif !defined(LUMEN_GEN4_DIRECT_FEX)
     std::uint32_t RuntimeCode{};
     std::uint64_t Rip{}, Rsp{}, FaultAddress{};
     std::uint32_t FaultSignal{};

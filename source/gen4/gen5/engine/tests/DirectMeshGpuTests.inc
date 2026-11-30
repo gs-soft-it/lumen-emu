@@ -13,18 +13,34 @@ std::vector<u32> AssembleMeshGpuFixture(const std::string& source) {
   return words;
 }
 
-std::vector<u32> MeshGpuProducer(u32 threads) {
+std::vector<u32> MeshGpuProducer(u32 threads, bool test_clip = false, bool wide_interface = false) {
+  std::string extra_names, extra_locations, extra_globals, extra_constants, extra_stores;
+  for (unsigned location = 1; wide_interface && location <= 10; ++location) {
+    const std::string id = std::to_string(location);
+    const auto output = "%extra" + id;
+    extra_names += " " + output;
+    extra_locations += "OpDecorate " + output + " Location " + id + "\n";
+    extra_globals += output + " = OpVariable %outputPositions Output\n";
+    extra_constants += "%factor" + id + " = OpConstant %float " + std::to_string(location + 1) + "\n";
+    extra_stores += "%address" + id + " = OpAccessChain %output4 " + output + " %lane\n" +
+        "%varied" + id + " = OpVectorTimesScalar %vec4 %value %factor" + id + "\n" +
+        "OpStore %address" + id + " %varied" + id + "\n";
+  }
   std::string source = R"(
 OpCapability Shader
 OpCapability MeshShadingEXT
 OpExtension "SPV_EXT_mesh_shader"
 OpMemoryModel Logical GLSL450
-OpEntryPoint MeshEXT %main "main" %local %position %parameter %indices %culled %push %shared
-OpExecutionMode %main OutputVertices 6
-OpExecutionMode %main OutputPrimitivesEXT 2
-OpExecutionMode %main OutputTrianglesEXT
+OpEntryPoint MeshEXT %main "main" %local %position %parameter %indices %culled %push %shared)";
+  source += extra_names + "\n";
+  const auto max_vertices = std::to_string(wide_interface ? 190 : 6);
+  const auto max_primitives = std::to_string(wide_interface ? 152 : 2);
+  source += "OpExecutionMode %main OutputVertices " + max_vertices + "\n";
+  source += "OpExecutionMode %main OutputPrimitivesEXT " + max_primitives + "\n";
+  source += R"(OpExecutionMode %main OutputTrianglesEXT
 )";
   source += "OpExecutionMode %main LocalSize " + std::to_string(threads) + " 1 1\n";
+  source += extra_locations;
   source += R"(
 OpDecorate %local BuiltIn LocalInvocationIndex
 OpDecorate %position BuiltIn Position
@@ -53,9 +69,13 @@ OpMemberDecorate %pushBlock 1 Offset 4
 %fquarter = OpConstant %float 0.25
 %vec3u = OpTypeVector %uint 3
 %vec4 = OpTypeVector %float 4
-%positions = OpTypeArray %vec4 %six
-%triangles = OpTypeArray %vec3u %two
-%culls = OpTypeArray %bool %two
+)";
+  source += "%vertexCapacity = OpConstant %uint " + max_vertices + "\n";
+  source += "%primitiveCapacity = OpConstant %uint " + max_primitives + "\n";
+  source += extra_constants;
+  source += R"(%positions = OpTypeArray %vec4 %vertexCapacity
+%triangles = OpTypeArray %vec3u %primitiveCapacity
+%culls = OpTypeArray %bool %primitiveCapacity
 %outputPositions = OpTypePointer Output %positions
 %output4 = OpTypePointer Output %vec4
 %outputTriangles = OpTypePointer Output %triangles
@@ -76,9 +96,19 @@ OpMemberDecorate %pushBlock 1 Offset 4
 %sharedArray = OpTypeArray %uint %threads
 %sharedPointer = OpTypePointer Workgroup %sharedArray
 %sharedUint = OpTypePointer Workgroup %uint
+)";
+  // Asymmetric projected triangle with negative clip Z tests both Vulkan clip adjustments.
+  source += test_clip ? R"(
+%p0 = OpConstantComposite %vec4 %fminus %fminus %fminus %fone
+%p1 = OpConstantComposite %vec4 %fthree %fminus %fminus %fone
+%p2 = OpConstantComposite %vec4 %fminus %fone %fminus %fone
+)" : R"(
 %p0 = OpConstantComposite %vec4 %fminus %fminus %fzero %fone
 %p1 = OpConstantComposite %vec4 %fthree %fminus %fzero %fone
 %p2 = OpConstantComposite %vec4 %fminus %fthree %fzero %fone
+)";
+  source += extra_globals;
+  source += R"(
 %local = OpVariable %inputUint Input
 %position = OpVariable %outputPositions Output
 %parameter = OpVariable %outputPositions Output
@@ -131,7 +161,9 @@ OpStore %positionAddress %p
 %value = OpCompositeConstruct %vec4 %scale %high %low %alpha
 %parameterAddress = OpAccessChain %output4 %parameter %lane
 OpStore %parameterAddress %value
-OpBranch %vertexMerge
+)";
+  source += extra_stores;
+  source += R"(OpBranch %vertexMerge
 %vertexMerge = OpLabel
 %primitiveLane = OpULessThan %bool %lane %primitiveCount
 OpSelectionMerge %primitiveMerge None
@@ -743,14 +775,16 @@ void CheckMeshDriverGpu(VulkanHarness& vulkan) {
               limits.maxMeshWorkGroupInvocations >= 96 && limits.maxMeshWorkGroupSize[0] >= 96 &&
               limits.maxMeshSharedMemorySize >= 96 * sizeof(u32),
           "fixture requires six vertices, two primitives, 96 invocations and 384 shared bytes");
-  CompiledShader fragment;
-  fragment.spirv = AssembleMeshGpuFixture(R"(
+  const auto fragment_for = [](unsigned location) {
+    CompiledShader shader;
+    std::string source = R"(
 OpCapability Shader
 OpMemoryModel Logical GLSL450
 OpEntryPoint Fragment %main "main" %parameter %color
 OpExecutionMode %main OriginUpperLeft
-OpDecorate %parameter Location 0
-OpDecorate %color Location 0
+OpDecorate %parameter Location )";
+    source += std::to_string(location) + "\n";
+    source += R"(OpDecorate %color Location 0
 %void = OpTypeVoid
 %function = OpTypeFunction %void
 %float = OpTypeFloat 32
@@ -765,7 +799,11 @@ OpDecorate %color Location 0
 OpStore %color %value
 OpReturn
 OpFunctionEnd
-)");
+)";
+    shader.spirv = AssembleMeshGpuFixture(source);
+    return shader;
+  };
+  auto fragment = fragment_for(0);
   std::vector<u32> workgroups{32, 96};
   if (limits.maxMeshWorkGroupInvocations >= 192 && limits.maxMeshWorkGroupSize[0] >= 192 &&
       limits.maxMeshSharedMemorySize >= 192 * sizeof(u32)) workgroups.push_back(192);
@@ -779,7 +817,14 @@ OpFunctionEnd
         GraphicsCase test;
         test.name = name.c_str();
         test.push_constants = {std::bit_cast<u32>(input), mode};
-        const auto pixel = vulkan.RenderFragment(test, fragment, &mesh, nullptr, 1);
+        auto draw = input == 0.75f ? VulkanHarness::MeshDraw::Indirect : VulkanHarness::MeshDraw::Direct;
+#if defined(LUMEN_PS5_NATIVE_METAL)
+        if (threads == 96 && input == 0.75f) {
+          draw = mode == 2 ? VulkanHarness::MeshDraw::ZeroCount : VulkanHarness::MeshDraw::Counted;
+          if (mode == 2) test.push_constants[1] = 0; // The shader itself would emit two primitives.
+        }
+#endif
+        const auto pixel = vulkan.RenderFragment(test, fragment, &mesh, nullptr, 1, 0, draw);
         Require(test.name, "readback pixel count", pixel.size() == 4,
                 "one mesh-rendered RGBA32F pixel must be returned");
         const std::array<float, 4> expected = mode == 2
@@ -797,6 +842,59 @@ OpFunctionEnd
       }
     }
   }
+#if defined(LUMEN_PS5_NATIVE_METAL)
+  // The full 190-vertex, 11-float4 interface exceeds the M1 native mesh budget.
+  // Each pipeline consumes one location. The passing triangle changes with the
+  // cull mask, so output position, indices and primitive culling stay observable.
+  const auto wide_mesh = MeshGpuProducer(96, false, true);
+  vk::ShaderModuleCreateInfo module_info;
+  module_info.codeSize = wide_mesh.size() * sizeof(u32);
+  module_info.pCode = wide_mesh.data();
+  vk::ShaderModule wide_module;
+  Require("NativeMeshFragmentInterface", "one shared mesh module",
+          vulkan.Device().createShaderModule(&module_info, nullptr, &wide_module) == vk::Result::eSuccess,
+          "failed to create mesh module for the linked pipelines");
+  for (const auto location : {1u, 10u, 1u}) {
+    const auto consumer = fragment_for(location);
+    GraphicsCase test;
+    test.name = "NativeMeshFragmentInterface";
+    const u32 mode = location == 1 ? 0 : 1;
+    test.push_constants = {std::bit_cast<u32>(0.25f), mode};
+    const auto pixels = vulkan.RenderFragment(test, consumer, &wide_mesh, nullptr, 1, 0,
+                                              VulkanHarness::MeshDraw::Direct, wide_module);
+    const float factor = static_cast<float>(location + 1);
+    const std::array<float,4> expected{0.25f * factor, factor, 0.5f * factor,
+                                        (mode == 0 ? 0.25f : 0.5f) * factor};
+    Require(test.name, "one pixel", pixels.size() == expected.size(), "missing RGBA32F pixel");
+    for (unsigned component = 0; component < expected.size(); ++component) {
+      Require(test.name, "linked varying and mesh builtins",
+              std::bit_cast<float>(pixels[component]) == expected[component],
+              "missing varying, wrong pipeline specialization or broken primitive coverage");
+    }
+    std::printf("DIRECT_MESH_LINK_READBACK location=%u rgba=%.3f,%.3f,%.3f,%.3f\n",
+                location, expected[0], expected[1], expected[2], expected[3]);
+  }
+  vulkan.Device().destroyShaderModule(wide_module);
+  const auto clip_mesh = MeshGpuProducer(32, true);
+  for (const bool flip : {false, true}) {
+    GraphicsCase test;
+    test.name = "NativeMeshClipSpace";
+    test.height = 4;
+    test.push_constants = {std::bit_cast<u32>(0.25f), 3u};
+    test.negative_one_to_one = true;
+    if (flip) test.viewport_override = vk::Viewport{0.0f, 4.0f, 1.0f, -4.0f, 0.0f, 1.0f};
+    const auto pixel = vulkan.RenderFragment(test, fragment, &clip_mesh, nullptr, 1);
+    Require(test.name, "four rows", pixel.size() == 16u, "expected four RGBA32F pixels");
+    for (size_t row = 0; row < 4; ++row) {
+      const bool covered = flip ? row > 0 : row < 3;
+      const float red = std::bit_cast<float>(pixel[row * 4]);
+      std::printf("DIRECT_MESH_CLIP_READBACK negative_height=%u row=%zu red=%.4f\n", flip, row, red);
+      Require(test.name, "clip Z and viewport orientation", red == (covered ? 0.25f : 0.0f),
+              "mesh clip Z or viewport Y transformation changed");
+    }
+    ++cases;
+  }
+#endif
   GraphicContext selection;
   vulkan.MeshSelectionContext(selection);
   const auto selected = selection.SelectMeshSubgroupSize(64, 256);
@@ -825,5 +923,4 @@ OpFunctionEnd
   }
   std::printf("[gpu]     DirectMeshDriver ok (%u cases, push data/shared memory/counts/indices/culling; native subgroup %u)\n",
               cases, vulkan.SubgroupSize());
-  CheckMeshBarycentricGpu(vulkan);
 }

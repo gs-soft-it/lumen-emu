@@ -1,7 +1,9 @@
 #include "common/abi.h"
+#include "kernel/memory.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/videoDec2Decoder.h"
+#include "libs/videoDec2FrameMemory.h"
 #include "loader/symbolDatabase.h"
 
 #include <cstddef>
@@ -40,31 +42,7 @@ constexpr int32_t VIDEODEC2_ERROR_ACCESS_UNIT          = -2128805119; // 0x811d0
 constexpr int32_t VIDEODEC2_ERROR_OVERSIZE_DECODE      = -2128805118; // 0x811d0302
 
 constexpr uint32_t VIDEODEC2_RESOURCE_TYPE_COMPUTE = 1;
-constexpr size_t   VIDEODEC2_MIN_MEMORY_SIZE       = 16ull * 1024ull * 1024ull;
 constexpr uint32_t VIDEODEC2_FRAME_FORMAT_DEFAULT  = 0;
-
-using Videodec2Decoder      = void*;
-using Videodec2ComputeQueue = void*;
-
-struct Videodec2DecoderConfigInfo {
-	size_t                this_size;
-	uint32_t              resource_type;
-	uint32_t              codec_type;
-	uint32_t              profile;
-	uint32_t              max_level;
-	int32_t               max_frame_width;
-	int32_t               max_frame_height;
-	int32_t               max_dpb_frame_count;
-	uint32_t              decode_input_queue_depth;
-	Videodec2ComputeQueue compute_queue;
-	uint64_t              cpu_affinity_mask;
-	int32_t               cpu_thread_priority;
-	bool                  optimize_progressive_video;
-	bool                  check_memory_type;
-	uint8_t               reserved0;
-	uint8_t               reserved1;
-	void*                 extra_config_info;
-};
 
 struct Videodec2DecoderMemoryInfo {
 	size_t   this_size;
@@ -385,7 +363,7 @@ static int32_t KYTY_SYSV_ABI QueryDecoderMemoryInfo(const Videodec2DecoderConfig
 	memory_info->gpu_memory             = nullptr;
 	memory_info->cpu_gpu_memory_size    = VIDEODEC2_MIN_MEMORY_SIZE;
 	memory_info->cpu_gpu_memory         = nullptr;
-	memory_info->max_frame_buffer_size  = VIDEODEC2_MIN_MEMORY_SIZE;
+	memory_info->max_frame_buffer_size  = FrameBufferSize(*config, LibKernel::Memory::ReadGuestMemory);
 	memory_info->frame_buffer_alignment = 0x100;
 	memory_info->reserved0              = 0;
 
@@ -414,7 +392,7 @@ static int32_t KYTY_SYSV_ABI CreateDecoder(const Videodec2DecoderConfigInfo* con
 	if (memory_info->cpu_memory_size < VIDEODEC2_MIN_MEMORY_SIZE ||
 	    memory_info->gpu_memory_size < VIDEODEC2_MIN_MEMORY_SIZE ||
 	    memory_info->cpu_gpu_memory_size < VIDEODEC2_MIN_MEMORY_SIZE ||
-	    memory_info->max_frame_buffer_size < VIDEODEC2_MIN_MEMORY_SIZE) {
+	    memory_info->max_frame_buffer_size < FrameBufferSize(*config, LibKernel::Memory::ReadGuestMemory)) {
 		return VIDEODEC2_ERROR_MEMORY_SIZE;
 	}
 

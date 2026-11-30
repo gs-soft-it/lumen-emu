@@ -448,7 +448,7 @@ add_subdirectory("${LUMEN_GEN4_DEPS_DIR}/openal-soft" "${CMAKE_CURRENT_BINARY_DI
 endif()
 
 # HTTPS backend
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
     # Select the upstream GPLv2 library targets without the optional crypto
     # drivers from the top-level build (including Apache-only Everest).
     include(GNUInstallDirs)
@@ -457,7 +457,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(USE_SHARED_MBEDTLS_LIBRARY OFF)
     add_subdirectory("${MBEDTLS_DIR}/library" "${CMAKE_CURRENT_BINARY_DIR}/mbedtls"
                      EXCLUDE_FROM_ALL SYSTEM)
-    set(SSL_DEPENDENCIES MbedTLS::mbedtls "-framework CoreFoundation" "-framework Security")
+    set(SSL_DEPENDENCIES MbedTLS::mbedtls)
+    if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        list(APPEND SSL_DEPENDENCIES "-framework CoreFoundation" "-framework Security")
+    endif()
     set(SSL_BACKEND_DEFINITION CPPHTTPLIB_MBEDTLS_SUPPORT)
 elseif (TARGET LibreSSL::SSL OR TARGET LibreSSL::Crypto)
     set(SSL_DEPENDENCIES LibreSSL::SSL LibreSSL::Crypto)

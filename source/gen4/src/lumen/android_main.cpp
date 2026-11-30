@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "lumen/session.h"
+#include "lumen/android_session_failure.h"
 #include "lumen/succi_benchmark.h"
 #include "video_core/renderer_vulkan/bounded_draw_diagnostics.h"
+#include "video_core/renderer_vulkan/vk_startup_error.h"
 #include "AndroidVulkanDriver.h"
 #include <SDL3/SDL_system.h>
 #include <SDL3/SDL_error.h>
 #include <android/log.h>
+#include <jni.h>
+#include <mutex>
 #include <charconv>
 #include <cstring>
 #include <cstdlib>
@@ -13,6 +17,55 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdexcept>
+
+namespace Lumen::Gen4 {
+namespace {
+std::mutex failure_mutex;
+char system_gpu[256]{};
+}
+
+void ObserveAndroidVulkanDevice(const char* gpu_name) {
+    std::lock_guard lock(failure_mutex);
+    std::snprintf(system_gpu, sizeof(system_gpu), "%s", gpu_name);
+    // The Android driver matcher only consumes ASCII product identifiers.
+    for (char& c : system_gpu) {
+        if (c && (c < ' ' || c > '~')) c = ' ';
+    }
+}
+
+[[noreturn]] void FailAndroidSession(const char* message, bool graphics) {
+    // A session owns an isolated process and may have live FEX/GPU workers.
+    // Deliver the first failure before retiring it, including on a guest thread.
+    std::lock_guard lock(failure_mutex);
+    __android_log_print(ANDROID_LOG_ERROR, "LumenGen4", "PS4 session stopped: %s", message);
+    auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (env && activity && !env->ExceptionCheck()) {
+        auto type = env->GetObjectClass(activity);
+        auto callback = type ? env->GetMethodID(type, "onNativeSessionFailure",
+            "([BZLjava/lang/String;)V") : nullptr;
+        if (callback) {
+            auto length = static_cast<jsize>(strnlen(message, 2048));
+            auto bytes = env->NewByteArray(length);
+            if (bytes) {
+                env->SetByteArrayRegion(bytes, 0, length, reinterpret_cast<const jbyte*>(message));
+                if (!env->ExceptionCheck()) {
+                    auto name = env->NewStringUTF(system_gpu);
+                    if (name) env->CallVoidMethod(activity, callback, bytes,
+                                                  graphics ? JNI_TRUE : JNI_FALSE, name);
+                }
+            }
+        }
+    }
+    if (env && env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+    // As on normal Gen4 shutdown, never reuse process-lifetime guest state.
+    // A failed worker may hold emulator locks, so do not run exit handlers on it.
+    std::_Exit(EXIT_FAILURE);
+}
+}
 
 extern "C" __attribute__((visibility("default"))) int LumenAndroidGen4MainV1(int argc, char** argv) {
     try {
@@ -71,11 +124,13 @@ extern "C" __attribute__((visibility("default"))) int LumenAndroidGen4MainV1(int
 #endif
         const LumenAndroidVulkanHost host{SDL_GetAndroidInternalStoragePath, SDL_GetAndroidJNIEnv, SDL_GetAndroidActivity};
         if (!LumenAndroidConfigureVulkanDriver("PS4", argv[8], argv[9], host, loader))
-            throw std::runtime_error(LumenAndroidVulkanDriverError());
+            throw Vulkan::StartupError(std::string("The selected PS4 graphics driver could not be loaded (") +
+                                       LumenAndroidVulkanDriverError() + ").");
         return Lumen::Gen4::RunSession(options);
+    } catch (const Vulkan::StartupError& error) {
+        Lumen::Gen4::FailAndroidSession(error.what(), true);
     } catch (const std::exception& error) {
-        __android_log_print(ANDROID_LOG_ERROR, "LumenGen4", "PS4 launch failed: %s", error.what());
-        return 1;
+        Lumen::Gen4::FailAndroidSession(error.what());
     }
 }
 extern "C" void* LumenGen4SDL_LoadObject(const char* path) {

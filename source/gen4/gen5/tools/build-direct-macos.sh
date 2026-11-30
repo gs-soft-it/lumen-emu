@@ -31,5 +31,5 @@ cmake -S "$repository/source/gen4/gen5/compatibility" -B "$build_dir" -G Ninja \
   -DLUMEN_PS5_DIRECT_FEX=ON -DLUMEN_PS5_FEXCORE=ON \
   -DFFMPEG_PREBUILT_DIR="$ffmpeg_prebuilt" "$@"
 cmake --build "$build_dir" --target kyty_emulator --parallel "$build_jobs"
-python3 "$script_dir/VerifyDirectMac.py" --build "$build_dir" \
+"${LUMEN_PS5_AUDIT_PYTHON:-python3}" "$script_dir/VerifyDirectMac.py" --build "$build_dir" \
   --output "$build_dir/direct-audit.json"

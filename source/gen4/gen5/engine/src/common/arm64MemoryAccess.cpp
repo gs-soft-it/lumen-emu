@@ -258,6 +258,43 @@ bool Execute(uint32_t i, uint64_t fault, State& s, Resolve resolve, void* opaque
         if (writeback) s.x[rn] = base + offset;
         std::atomic_thread_fence(std::memory_order_seq_cst); return true;
     }
+    // Advanced SIMD single-structure transfers select one lane in each
+    // consecutive register. LD1R through LD4R broadcast the value instead.
+    if ((i & 0xbf000000u) == 0x0d000000u) {
+        const bool post = (i & (1u << 23)) != 0;
+        if (!post && rs != 0) return false;
+        const bool load = (i & (1u << 22)) != 0;
+        const unsigned registers = 1 + ((i >> 21) & 1) + 2 * ((i >> 13) & 1);
+        const unsigned scale = (i >> 14) & 3, lane_size = (i >> 10) & 3;
+        const bool s_bit = (i & (1u << 12)) != 0;
+        const bool replicate = scale == 3;
+        if ((replicate && (!load || s_bit)) || (scale == 1 && (lane_size & 1)) ||
+            (scale == 2 && (lane_size > 1 || (lane_size == 1 && s_bit)))) return false;
+        const size_t element = replicate ? size_t{1} << lane_size :
+                               (scale == 2 && lane_size == 1) ? 8 : size_t{1} << scale;
+        const size_t vector_size = (i & (1u << 30)) ? 16 : 8;
+        const size_t lane_offset = ((vector_size - 8) + 4 * s_bit + lane_size) & ~(element - 1);
+        const size_t size = registers * element;
+        if (!Operand(resolve, opaque, fault, base, size, load ? Access::Read : Access::Write, &host)) return false;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for (unsigned reg = 0; reg < registers; ++reg) {
+            auto* memory = static_cast<std::byte*>(host) + reg * element;
+            auto& lanes = s.v[(rt + reg) & 31];
+            if (replicate) {
+                const auto value = Load(memory, element);
+                lanes.fill(std::byte{});
+                for (size_t offset = 0; offset < vector_size; offset += element)
+                    std::memcpy(lanes.data() + offset, &value, element);
+            } else if (load) {
+                CopyScalar(lanes.data() + lane_offset, memory, element);
+            } else {
+                CopyScalar(memory, lanes.data() + lane_offset, element);
+            }
+        }
+        if (post) s.x[rn] = base + (rs == 31 ? size : Reg(s, rs));
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return true;
+    }
     // Advanced SIMD multiple structures, including the LD1/ST1 sequences used
     // by native memcpy/memset. Deinterleave only the requested element lanes.
     if ((i & 0xbf200000u) == 0x0c000000u) {

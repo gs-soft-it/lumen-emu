@@ -52,8 +52,8 @@ static uint32_t Morton8(uint32_t x, uint32_t y) {
 }
 
 struct Mip { uint32_t size, pitch, height, offset; };
-struct Params { uint32_t bank, layers, count; Mip mips[16]; };
-static_assert(sizeof(Params) == 268);
+struct Params { uint32_t bank, layers, count; Mip mips[16]; uint32_t total_texels; };
+static_assert(sizeof(Params) == 272);
 
 int main() { @autoreleasepool {
     CHECK(glslang::InitializeProcess());
@@ -123,6 +123,7 @@ int main() { @autoreleasepool {
                 params.mips[0] = {16 * 8 * 2 * samples * bytes, 16, 8, 64};
                 params.mips[1] = {8 * 8 * 2 * samples * bytes, 8, 8, 128 + params.mips[0].size};
                 const auto end = params.mips[1].offset + params.mips[1].size;
+                params.total_texels = end / bytes;
                 CHECK(DescriptorOffset + end + 64 < BufferSize);
                 std::array<uint8_t, BufferSize> linear, tiled;
                 linear.fill(0xA5); tiled.fill(0xA5);

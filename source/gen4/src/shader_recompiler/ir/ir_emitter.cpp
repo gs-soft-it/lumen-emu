@@ -2074,8 +2074,8 @@ void IREmitter::SetImageTableIndex(const U32& handle, const U32& index) {
     Inst(Opcode::SetImageTableIndex, handle, index);
 }
 
-Value IREmitter::ImageHandle(const Value& tsharp_low, const Value& tsharp_high) {
-    return Inst(Opcode::ImageHandle, tsharp_low, tsharp_high);
+Value IREmitter::ImageHandle(const Value& tsharp_low, const Value& tsharp_high, const Value& sampler) {
+    return Inst(Opcode::ImageHandle, tsharp_low, tsharp_high, sampler);
 }
 
 Value IREmitter::ImageSampleRaw(const Value& image_handle, const Value& sampler_handle,

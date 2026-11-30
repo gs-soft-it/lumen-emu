@@ -149,7 +149,7 @@ The emulator-core sources are public at [gs-soft-it/lumen-emu](https://github.co
 
 Included: emulator engines, CPU translation and virtual memory, rendering, native host bridges, build scripts, dependency locks, local patches, tests and licence records. Runtime input, IME and in-game guest dialogs remain part of the core.
 
-The Lumen dashboard, game-library UI, Android Java/resources/Gradle application, Qt desktop frontend, UIKit application and application packaging are excluded. There is no `lumen_dashboard` target. Native Android entry points still need a host application to supply their window, input and lifecycle callbacks, as well as the Java document-provider callbacks when using the Android document-filesystem bridge.
+The Lumen dashboard, game-library UI, Android application activities, resources and Gradle packaging, Qt desktop frontend, UIKit application and application packaging are excluded. There is no `lumen_dashboard` target. Native Android entry points still need a host application to supply their window, input and lifecycle callbacks, as well as the Java document-provider callbacks when using the Android document-filesystem bridge.
 
 | Path | Contents |
 | --- | --- |
@@ -279,6 +279,14 @@ cmake --build build/android-arm64 \
 ```
 
 The PS4 library is staged at `build/android-arm64/gen4-stage/arm64-v8a/liblumen_android_gen4.so`; the PS5 target produces `liblumen_android_ps5.so` in its CMake output tree. Additional JNI glue is available as `lumen_android_spike`. These libraries alone are not an Android application. Optional AdrenoTools support needs the separately prepared, verified source closure described by [prepare-ps5-adrenotools.py](android/scripts/prepare-ps5-adrenotools.py).
+
+For PS4 HTTPS, the native bridge looks up `verifyHttpsPeer` on the active SDL activity. Include the [Android trust helper](android/app/src/main/java/it/gssoft/lumenemu/spike/Gen4HttpsTrust.java) in your host app. Place the following method in your SDL activity in the same Java package, `it.gssoft.lumenemu.spike`. Keep the method name and signature when enabling code shrinking.
+
+```java
+public static boolean verifyHttpsPeer(byte[] hostname, byte[][] certificates) {
+    return Gen4HttpsTrust.verify(hostname, certificates);
+}
+```
 
 ### iOS ARM64 components
 

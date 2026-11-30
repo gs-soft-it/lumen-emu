@@ -1,3 +1,4 @@
+#include "../../shared/audio/GameAudio.h"
 #include "Emulator/AudioOutputBackend.h"
 
 #include "SDL.h"
@@ -710,6 +711,7 @@ private:
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_device        = device;
 		m_device_rate   = spec.sample_rate;
+		m_muted         = Lumen::Audio::IsGameAudioMuted();
 		m_device_paused = true;
 		return true;
 	}
@@ -767,13 +769,16 @@ private:
 				while (remaining != 0)
 				{
 					const size_t part = std::min(remaining, state->ring.size() - state->read_index);
-					for (size_t sample = 0; sample < part; sample++)
+					if (!m_muted)
 					{
-						const float value = state->ring[state->read_index + sample];
-						output[output_offset + sample] += value;
-						if (std::isfinite(value))
+						for (size_t sample = 0; sample < part; sample++)
 						{
-							callback_peak = std::max(callback_peak, std::fabs(value));
+							const float value = state->ring[state->read_index + sample];
+							output[output_offset + sample] += value;
+							if (std::isfinite(value))
+							{
+								callback_peak = std::max(callback_peak, std::fabs(value));
+							}
 						}
 					}
 					state->read_index = (state->read_index + part) % state->ring.size();
@@ -810,6 +815,7 @@ private:
 	std::vector<std::shared_ptr<MixerStreamState>> m_streams;
 	SDL_AudioDeviceID                              m_device           = 0;
 	uint32_t                                       m_device_rate      = 0;
+	bool                                           m_muted            = false;
 	bool                                           m_device_paused    = true;
 	bool                                           m_accepting_streams = false;
 #if defined(LUMEN_AUDIO_OUT_TEST_HOOK)

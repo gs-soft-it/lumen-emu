@@ -119,6 +119,10 @@ public:
         return maintenance_8;
     }
 
+    bool HasSeparateDepthStencilAttachmentAccess() const {
+        return separate_depth_stencil_attachment_access;
+    }
+
     /// Returns true if VK_EXT_attachment_feedback_loop_layout is supported
     bool IsAttachmentFeedbackLoopLayoutSupported() const {
         return attachment_feedback_loop;
@@ -321,6 +325,10 @@ public:
         return properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu;
     }
 
+    bool IsStorageImageMultisampleSupported() const {
+        return features.shaderStorageImageMultisample;
+    }
+
     /// Returns the pipeline cache unique identifier
     const auto GetPipelineCacheUUID() const {
         return properties.pipelineCacheUUID;
@@ -349,6 +357,16 @@ public:
     /// Returns the subgroup size of the selected physical device.
     u32 SubgroupSize() const {
         return vk11_props.subgroupSize;
+    }
+
+    bool IsSubgroupLaneSupported(vk::ShaderStageFlagBits stage) const {
+        return bool(vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eBasic) &&
+               bool(vk11_props.subgroupSupportedStages & stage);
+    }
+
+    bool IsSubgroupShuffleSupported(vk::ShaderStageFlagBits stage) const {
+        return bool(vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eShuffle) &&
+               bool(vk11_props.subgroupSupportedStages & stage);
     }
 
     /// Returns the maximum size of compute shared memory.
@@ -488,7 +506,7 @@ public:
 
 private:
     /// Creates the logical device opportunistically enabling extensions
-    bool CreateDevice();
+    void CreateDevice();
 
     /// Creates the VMA allocator handle
     void CreateAllocator();
@@ -503,6 +521,7 @@ private:
     [[nodiscard]] vk::FormatFeatureFlags2 GetFormatFeatureFlags(vk::Format format) const;
 
 private:
+    u32 loader_version{};
     vk::UniqueInstance instance;
     vk::PhysicalDevice physical_device;
     vk::UniqueDevice device;
@@ -557,6 +576,7 @@ private:
     bool shader_atomic_float{};
     bool shader_atomic_float2{};
     bool workgroup_memory_explicit_layout{};
+    bool separate_depth_stencil_attachment_access{};
     bool maintenance_8{};
     bool attachment_feedback_loop{};
     bool image_2d_view_of_3d{};

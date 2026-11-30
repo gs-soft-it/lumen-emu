@@ -36,7 +36,9 @@ enum class EngineStage {
 struct EngineFailure final {
   EngineStage Stage;
   int Error;
-#ifndef LUMEN_GEN4_DIRECT_FEX
+#if defined(__ANDROID__) && defined(LUMEN_GEN4_DIRECT_FEX)
+  std::uint64_t FailedHleOperation{};
+#elif !defined(LUMEN_GEN4_DIRECT_FEX)
   std::uint32_t RuntimeCode{};
   std::uint64_t Rip{}, Rsp{}, FaultAddress{};
   std::uint32_t FaultSignal{};
@@ -54,9 +56,7 @@ public:
   virtual std::optional<GuestExecutionRange> QueryExecutableRange(std::uintptr_t) {
     return std::nullopt;
   }
-#ifndef LUMEN_GEN4_DIRECT_FEX
   virtual bool QueryMemoryAccess(std::uintptr_t, std::size_t, bool) { return false; }
-#endif
 };
 
 struct GuestRunResult final {

@@ -222,17 +222,44 @@ void CheckHost(MntPoints& mounts, const fs::path& root) {
     WriteHost(base / "common", "base-value");
     WriteHost(base / "host.bin", payload);
     WriteHost(base / "folder" / "base-only", "base");
+    WriteHost(base / "Mixed" / "Nested" / "Case.bin", "mixed-case");
     WriteHost(root / "base-UPDATE" / "common", "patch-value");
     WriteHost(root / "base-UPDATE" / "folder" / "patch-only", "patch");
     WriteHost(root / "base-mods" / "common", "mods-value");
     WriteHost(root / "base-mods" / "folder" / "mod-only", "mod");
+    WriteHost(root / "base-patch" / "fallback-only", "fallback-patch");
     mounts.Mount(base, "/app0");
-    CHECK(ReadBackend(mounts, "/app0/common") == "mods-value");
+    CHECK(mounts.GetMount("/app0")->backends.size() == 1);
+    CHECK(ReadBackend(mounts, "/app0/common") == "base-value");
     CHECK(ReadBackend(mounts, "/app0//host.bin") == payload);
     CHECK(ReadBackend(mounts, "/app0/HOST.BIN") == payload);
     CHECK(!mounts.Exists("/app00/host.bin"));
-    CheckDirectory(mounts, "/app0/folder", {"base-only", "patch-only", "mod-only"});
-    CheckKernelFile("/app0/common", "mods-value");
+    CHECK(ReadBackend(mounts, "/app0/mixed/NESTED/case.BIN") == "mixed-case");
+    CHECK(fs::equivalent(mounts.GetHostPath("/app0/mixed/NESTED/case.BIN"),
+                         base / "Mixed" / "Nested" / "Case.bin"));
+    CHECK(mounts.GetHostPath("/app0/common") == base / "common");
+    CHECK(mounts.GetHostPath("/app0") == base);
+    for (const auto kind : {MntPoints::HostPathType::Mod, MntPoints::HostPathType::Patch}) {
+        CHECK(mounts.GetHostPath("/app0", nullptr, kind).empty());
+        CHECK(mounts.GetHostPath("/app0/common", nullptr, kind).empty());
+    }
+    for (const auto leaf : {"folder/patch-only", "folder/mod-only", "fallback-only", "missing"}) {
+        const auto guest = std::string{"/app0/"} + leaf;
+        CHECK(!mounts.Exists(guest) && !mounts.Open(guest));
+        CHECK(mounts.GetHostPath(guest) == base / leaf);
+    }
+    // A miss remains a base-root path for creation/error handling. It never
+    // consults an identically named file that exists only in a sibling root.
+    for (int i = 0; i < 32; ++i) {
+        CHECK(mounts.GetHostPath("/app0/folder/mod-only") == base / "folder/mod-only");
+    }
+    CheckDirectory(mounts, "/app0/folder", {"base-only"});
+    std::set<std::string> iterated;
+    mounts.IterateDirectory("/app0/folder", [&](const fs::path& path, bool is_file) {
+        if (is_file) iterated.insert(path.filename().string());
+    });
+    CHECK(iterated == std::set<std::string>{"base-only"});
+    CheckKernelFile("/app0/common", "base-value");
     CheckKernelFile("/app0/host.bin", payload);
     auto host = mounts.Open("/app0/host.bin");
     CHECK(host && host->GetMmapPolicy() == MmapPolicy::Native);
@@ -266,17 +293,22 @@ void CheckHost(MntPoints& mounts, const fs::path& root) {
     CHECK(posix_open("/app0/missing", ORBIS_KERNEL_O_RDONLY, 0) < 0);
     mounts.UnmountAll();
 
-    // A patch is used when the higher-priority mod is absent; the flag drops
-    // only the patch layer, matching the original mount construction.
+    // Removing one sibling, changing the legacy patch flag, and remounting do
+    // not change which root supplies bytes. A separately selected root still works.
     fs::remove_all(root / "base-mods");
     mounts.Mount(base, "/app0");
-    CHECK(ReadBackend(mounts, "/app0/common") == "patch-value");
-    mounts.UnmountAll();
+    CHECK(ReadBackend(mounts, "/app0/common") == "base-value");
+    mounts.Unmount(base, "/app0");
+    CHECK(!mounts.Exists("/app0/common"));
     MntPoints::ignore_game_patches = true;
     mounts.Mount(base, "/app0");
     CHECK(ReadBackend(mounts, "/app0/common") == "base-value");
     mounts.UnmountAll();
     MntPoints::ignore_game_patches = false;
+    mounts.Mount(root / "base-UPDATE", "/hostapp");
+    CHECK(ReadBackend(mounts, "/hostapp/common") == "patch-value");
+    CHECK(mounts.GetHostPath("/hostapp/common") == root / "base-UPDATE/common");
+    mounts.UnmountAll();
 }
 
 void CheckArchive(MntPoints& mounts, const fs::path& root) {
@@ -299,7 +331,10 @@ void CheckArchive(MntPoints& mounts, const fs::path& root) {
         writer.Finalize();
     }
     output.close();
+    WriteHost(root / "archive-mods" / "nested" / "item.bin", "unmounted-sibling");
     mounts.Mount(archive_path, "/archive", true);
+    CHECK(mounts.GetMount("/archive")->backends.size() == 1);
+    CHECK(mounts.GetHostPath("/archive/nested/item.bin") == archive_path / "nested/item.bin");
     CHECK(mounts.IsDirectory("/archive/nested"));
     CheckDirectory(mounts, "/archive/nested", {"item.bin"});
     CHECK(ReadBackend(mounts, "/archive/nested/item.bin") == payload);
@@ -331,5 +366,5 @@ int main(int argc, char** argv) {
     CheckFios(*mounts, root);
     Common::Log::Shutdown();
     fs::remove_all(root);
-    std::puts("VFS DIRECT contracts PASS: overlays, merged directories, case lookup, host/archive reads, writes, stat/fstat, read-only failures, real backend file mappings and original Fios boundaries");
+    std::puts("VFS DIRECT contracts PASS: authoritative root, ignored siblings, missing/case lookup, host/archive reads, writes, stat/fstat, read-only failures, real backend file mappings and original Fios boundaries");
 }

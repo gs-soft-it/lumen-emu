@@ -28,7 +28,7 @@ struct InitInfo {
     vk::DeviceSize min_allocation_size; // Minimum allocation size
     vk::PipelineCache pipeline_cache;
     uint32_t subpass;
-    vk::PipelineRenderingCreateInfoKHR pipeline_rendering_create_info;
+    vk::Format surface_format;
 
     // (Optional) Allocation, Logging
     const vk::AllocationCallbacks* allocator{};

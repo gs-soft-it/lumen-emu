@@ -48,6 +48,14 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 	if (variable == 0) {
 		return ConstantU32(state, 0);
 	}
+	if (kind == IR::StageInputKind::HelperInvocation) {
+		const auto helper = state.builder.AllocateId();
+		const auto bits = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeBool(state), helper, variable);
+		state.builder.AddFunction(spv::OpSelect, TypeU32(state), bits, helper,
+		                          ConstantU32(state, 1), ConstantU32(state, 0));
+		return bits;
+	}
 	if (kind == IR::StageInputKind::FrontFacing) {
 		const auto value = state.builder.AllocateId();
 		const auto bits  = state.builder.AllocateId();
@@ -84,7 +92,8 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 	    kind == IR::StageInputKind::BaryCoordNoPerspective) {
 		const auto value   = state.builder.AllocateId();
 		const auto bits    = state.builder.AllocateId();
-		if (centroid || sample) {
+		// At one rasterization sample both interpolation locations are the pixel center.
+		if ((centroid || sample) && state.input_info.pixel->rasterization_samples != 1) {
 			const auto coordinates = state.builder.AllocateId();
 			state.builder.RequireCapability(spv::CapabilityInterpolationFunction);
 			if (sample) {

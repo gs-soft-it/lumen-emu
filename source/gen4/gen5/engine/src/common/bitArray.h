@@ -155,6 +155,18 @@ public:
 
 	[[nodiscard]] constexpr bool Any() const { return !None(); }
 
+	[[nodiscard]] constexpr bool Any(size_t start, size_t end) const {
+		if (start >= end || end > N) return false;
+		const auto last_word = (end - 1) / BITS_PER_WORD;
+		auto word = start / BITS_PER_WORD;
+		uint64_t bits = m_data[word] & (~uint64_t {0} << (start % BITS_PER_WORD));
+		while (word != last_word) {
+			if (bits != 0) return true;
+			bits = m_data[++word];
+		}
+		return (bits & (~uint64_t {0} >> ((N - end) % BITS_PER_WORD))) != 0;
+	}
+
 	[[nodiscard]] constexpr Range FirstRangeFrom(size_t start) const {
 		if (start >= N) {
 			return {N, N};

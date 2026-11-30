@@ -81,6 +81,9 @@ public:
     /// Unmaps specified virtual memory area.
     void Unmap(VAddr virtual_addr, u64 size);
 
+    /// Zeros released backing bytes, reclaiming physical pages where supported.
+    void ZeroBacking(PAddr phys_addr, u64 size);
+
     /// Protects requested region.
     void Protect(VAddr virtual_addr, u64 size, MemoryPermission perms);
 

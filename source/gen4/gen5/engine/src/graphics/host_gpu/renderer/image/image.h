@@ -69,6 +69,7 @@ public:
 	void CopyMip(Image& source, uint32_t mip, uint32_t layer);
 
 	void MarkCpuDirty() {
+		full_color_clear.reset();
 		m_cpu_dirty       = true;
 		m_maybe_cpu_dirty = false;
 	}
@@ -77,6 +78,7 @@ public:
 	[[nodiscard]] bool IsDefinitelyCpuDirty() const { return m_cpu_dirty; }
 	[[nodiscard]] bool IsMaybeCpuDirty() const { return m_maybe_cpu_dirty; }
 	void               MarkMaybeCpuDirty(uint64_t host_page_size) {
+		full_color_clear.reset();
 		if (!IsCpuDirty()) {
 			m_maybe_cpu_hash  = HashGuestEdges(host_page_size);
 			m_maybe_cpu_dirty = true;
@@ -100,11 +102,11 @@ public:
 	}
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
-	void               MarkGpuModified() noexcept { m_gpu_modified = true; }
+	void               MarkGpuModified() noexcept { full_color_clear.reset(); m_gpu_modified = true; }
 	void               ClearGpuModified() noexcept { m_gpu_modified = false; }
 
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
-	void               MarkBufferModified() noexcept { m_buffer_modified = true; }
+	void               MarkBufferModified() noexcept { full_color_clear.reset(); m_buffer_modified = true; }
 	void               ClearBufferModified() noexcept { m_buffer_modified = false; }
 
 	[[nodiscard]] bool Overlaps(uint64_t address, uint64_t size,
@@ -121,13 +123,14 @@ public:
 	}
 	[[nodiscard]] uint64_t HashGuestEdges(uint64_t host_page_size) const;
 
+	// Available only between an explicit full color clear and the next write.
+	std::optional<std::array<uint32_t, 4>> full_color_clear;
 	ImageInfo        info;
 	VulkanImage      backing;
 	std::vector<CachedImageView> views;
 	ImageUsage       usage;
 	ImageBinding     binding;
 	bool             registered     = false;
-	mutable uint32_t query_epoch    = 0;
 	uint64_t         track_addr     = 0;
 	uint64_t         track_addr_end = 0;
 	ImageId          depth_id {};

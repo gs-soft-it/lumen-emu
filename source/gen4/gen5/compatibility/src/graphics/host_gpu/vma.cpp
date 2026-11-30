@@ -18,7 +18,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
-#include "../../../../engine/src/common/memoryBudget.h"
+#include "common/memoryBudget.h"
 
 #include <algorithm>
 #include <cinttypes>

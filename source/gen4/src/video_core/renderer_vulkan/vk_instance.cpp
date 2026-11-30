@@ -13,9 +13,16 @@
 #include "video_core/renderer_vulkan/legacy_vertex_attributes.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_memory_budget.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/vk_startup_error.h"
 
 #include <vk_mem_alloc.h>
+
+#ifdef __ANDROID__
+#include "AndroidVulkanDriver.h"
+#include "lumen/android_session_failure.h"
+#endif
 
 namespace Vulkan {
 
@@ -23,18 +30,13 @@ namespace {
 
 std::vector<vk::PhysicalDevice> EnumeratePhysicalDevices(vk::UniqueInstance& instance) {
     auto [devices_result, devices] = instance->enumeratePhysicalDevices();
-    ASSERT_MSG(devices_result == vk::Result::eSuccess, "Failed to enumerate physical devices: {}",
-               vk::to_string(devices_result));
+    CheckVulkanStartupResult(devices_result, "enumerate graphics devices");
     return std::move(devices);
 }
 
 std::vector<std::string> GetSupportedExtensions(vk::PhysicalDevice physical) {
     const auto [extensions_result, extensions] = physical.enumerateDeviceExtensionProperties();
-    if (extensions_result != vk::Result::eSuccess) {
-        LOG_ERROR(Render_Vulkan, "Could not query supported extensions: {}",
-                  vk::to_string(extensions_result));
-        return {};
-    }
+    CheckVulkanStartupResult(extensions_result, "read the GPU's supported extensions");
     std::vector<std::string> supported_extensions;
     supported_extensions.reserve(extensions.size());
     for (const auto& extension : extensions) {
@@ -97,26 +99,23 @@ Instance::Instance(bool enable_validation, bool enable_crash_diagnostic)
 Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
                    bool enable_validation /*= false*/, bool enable_crash_diagnostic /*= false*/)
     : instance{CreateInstance(window.GetWindowInfo().type, enable_validation,
-                              enable_crash_diagnostic)},
+                              enable_crash_diagnostic, &loader_version)},
       physical_devices{EnumeratePhysicalDevices(instance)} {
-    if (enable_validation) {
-        debug_callback = CreateDebugCallback(*instance);
+    const std::size_t num_physical_devices = physical_devices.size();
+    if (num_physical_devices == 0) {
+        throw StartupError("The selected Vulkan driver did not report any GPU.");
     }
-    const std::size_t num_physical_devices = static_cast<u16>(physical_devices.size());
-    ASSERT_MSG(num_physical_devices > 0, "No physical devices found");
     LOG_INFO(Render_Vulkan, "Found {} physical devices", num_physical_devices);
 
     if (physical_device_index < 0) {
-        std::vector<
-            std::tuple<size_t, vk::PhysicalDeviceProperties2, vk::PhysicalDeviceMemoryProperties>>
-            properties2{};
+        std::vector<std::tuple<size_t, vk::PhysicalDeviceProperties, vk::PhysicalDeviceMemoryProperties>>
+            candidates;
         for (auto const& physical : physical_devices) {
-            properties2.emplace_back(properties2.size(), physical.getProperties2(),
-                                     physical.getMemoryProperties());
+            candidates.emplace_back(candidates.size(), physical.getProperties(), physical.getMemoryProperties());
         }
-        std::sort(properties2.begin(), properties2.end(), [](const auto& left, const auto& right) {
-            const vk::PhysicalDeviceProperties& left_prop = std::get<1>(left).properties;
-            const vk::PhysicalDeviceProperties& right_prop = std::get<1>(right).properties;
+        std::sort(candidates.begin(), candidates.end(), [](const auto& left, const auto& right) {
+            const auto& left_prop = std::get<1>(left);
+            const auto& right_prop = std::get<1>(right);
             const bool left_supports_api = left_prop.apiVersion >= TargetVulkanApiVersion;
             const bool right_supports_api = right_prop.apiVersion >= TargetVulkanApiVersion;
             if (left_supports_api != right_supports_api) {
@@ -145,26 +144,35 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
             size_t right_mem_size = get_mem(std::get<2>(right));
             return left_mem_size > right_mem_size;
         });
-        physical_device = physical_devices[std::get<0>(properties2[0])];
+        physical_device = physical_devices[std::get<0>(candidates.front())];
     } else {
-        ASSERT_MSG(physical_device_index < num_physical_devices,
-                   "Invalid physical device index {} provided when only {} devices exist",
-                   physical_device_index, num_physical_devices);
+        if (static_cast<std::size_t>(physical_device_index) >= num_physical_devices) {
+            throw StartupError(fmt::format(
+                "The selected Vulkan GPU index {} is unavailable ({} devices found).",
+                physical_device_index, num_physical_devices));
+        }
 
         physical_device = physical_devices[physical_device_index];
     }
 
+    properties = physical_device.getProperties();
+#ifdef __ANDROID__
+    if (LumenAndroidVulkanIsSystemDriver() &&
+        (properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu ||
+         properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu)) {
+        Lumen::Gen4::ObserveAndroidVulkanDevice(properties.deviceName.data());
+    }
+#endif
+    RequireVulkanVersion("The selected graphics driver", loader_version);
+    RequireVulkanVersion(properties.deviceName.data(), properties.apiVersion);
+    if (enable_validation) {
+        debug_callback = CreateDebugCallback(*instance);
+    }
     available_extensions = GetSupportedExtensions(physical_device);
     format_properties = GetFormatProperties(physical_device);
-    properties = physical_device.getProperties();
     memory_properties = physical_device.getMemoryProperties();
     CollectDeviceParameters();
-    ASSERT_MSG(properties.apiVersion >= TargetVulkanApiVersion,
-               "Vulkan {}.{} is required, but only {}.{} is supported by device!",
-               VK_VERSION_MAJOR(TargetVulkanApiVersion), VK_VERSION_MINOR(TargetVulkanApiVersion),
-               VK_VERSION_MAJOR(properties.apiVersion), VK_VERSION_MINOR(properties.apiVersion));
-
-    if (!CreateDevice()) UNREACHABLE_MSG("Required graphics device initialization failed");
+    CreateDevice();
     std::fprintf(stderr, "LUMEN_HOST_INSTANCE_DEVICE_READY\n");
     CollectPhysicalMemoryInfo();
     std::fprintf(stderr, "LUMEN_HOST_INSTANCE_MEMORY_READY\n");
@@ -198,11 +206,24 @@ std::string Instance::GetDriverVersionName() {
     return GetReadableVersion(version);
 }
 
-bool Instance::CreateDevice() {
+void Instance::CreateDevice() {
     const vk::StructureChain feature_chain =
         physical_device
             .getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
                           vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features,
+                          vk::PhysicalDeviceMaintenance7FeaturesKHR,
+                          vk::PhysicalDeviceMaintenance8FeaturesKHR,
+                          vk::PhysicalDeviceCustomBorderColorFeaturesEXT,
+                          vk::PhysicalDeviceDepthClipControlFeaturesEXT,
+                          vk::PhysicalDeviceDepthClipEnableFeaturesEXT,
+                          vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT,
+                          vk::PhysicalDeviceVertexAttributeDivisorFeatures,
+                          vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
+                          vk::PhysicalDeviceLegacyVertexAttributesFeaturesEXT,
+                          vk::PhysicalDeviceProvokingVertexFeaturesEXT,
+                          vk::PhysicalDeviceImageViewMinLodFeaturesEXT,
+                          vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT,
+                          vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT,
                           vk::PhysicalDeviceRobustness2FeaturesEXT,
                           vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
                           vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
@@ -228,17 +249,12 @@ bool Instance::CreateDevice() {
     const vk::StructureChain properties_chain = physical_device.getProperties2<
         vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties,
         vk::PhysicalDeviceVulkan12Properties, vk::PhysicalDeviceVulkan13Properties,
-        vk::PhysicalDevicePushDescriptorPropertiesKHR>();
+        vk::PhysicalDevicePushDescriptorPropertiesKHR, vk::PhysicalDeviceMaintenance7PropertiesKHR>();
     vk11_props = properties_chain.get<vk::PhysicalDeviceVulkan11Properties>();
     vk12_props = properties_chain.get<vk::PhysicalDeviceVulkan12Properties>();
     vk13_props = properties_chain.get<vk::PhysicalDeviceVulkan13Properties>();
     push_descriptor_props = properties_chain.get<vk::PhysicalDevicePushDescriptorPropertiesKHR>();
     LOG_INFO(Render_Vulkan, "Physical device subgroup size {}", vk11_props.subgroupSize);
-
-    if (available_extensions.empty()) {
-        LOG_CRITICAL(Render_Vulkan, "No extensions supported by device.");
-        return false;
-    }
 
     boost::container::static_vector<const char*, 64> enabled_extensions;
     const auto add_extension = [&](std::string_view extension) -> bool {
@@ -257,16 +273,19 @@ bool Instance::CreateDevice() {
     };
 
     // Required
-    ASSERT_MSG(add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME),
-               "Required Vulkan extension unavailable: {}", VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    constexpr const char* required_extensions[] = {
+        VK_KHR_SWAPCHAIN_EXTENSION_NAME,
 #if defined(LUMEN_GEN4_NATIVE_METAL)
-    for (const auto* extension : {VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
-                                  VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
-                                  VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
-                                  VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME}) {
-        if (!add_extension(extension)) return false;
-    }
+        VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+        VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
 #endif
+    };
+    for (const auto* extension : required_extensions) {
+        if (!add_extension(extension)) {
+            throw StartupError(fmt::format(
+                "The graphics driver lacks the required Vulkan device extension {}.", extension));
+        }
+    }
     // VK_KHR_push_descriptor is optional. A queried maxPushDescriptors value alone
     // does not establish that the extension is available and enabled. All descriptor
     // layouts must check this capability before selecting the push-descriptor path.
@@ -274,11 +293,22 @@ bool Instance::CreateDevice() {
     // VK_EXT_vertex_attribute_divisor is also optional. When unavailable, instanced
     // (step-rate) vertex fetch silently degrades to per-vertex (divisor=1). Per-vertex
     // attributes are unaffected. Mali/Immortalis drivers do not expose this extension.
-    vertex_attribute_divisor = add_extension(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+    vertex_attribute_divisor =
+        feature_chain.get<vk::PhysicalDeviceVertexAttributeDivisorFeatures>().vertexAttributeInstanceRateDivisor &&
+        add_extension(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
 
     // Optional
-    maintenance_8 = add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
-    attachment_feedback_loop = add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
+    const auto& maintenance7_props = properties_chain.get<vk::PhysicalDeviceMaintenance7PropertiesKHR>();
+    separate_depth_stencil_attachment_access =
+        feature_chain.get<vk::PhysicalDeviceMaintenance7FeaturesKHR>().maintenance7 &&
+        maintenance7_props.separateDepthStencilAttachmentAccess &&
+        add_extension(VK_KHR_MAINTENANCE_7_EXTENSION_NAME);
+    maintenance_8 = feature_chain.get<vk::PhysicalDeviceMaintenance8FeaturesKHR>().maintenance8 &&
+                    add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+    attachment_feedback_loop =
+        feature_chain.get<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>().attachmentFeedbackLoopLayout &&
+        feature_chain.get<vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT>().attachmentFeedbackLoopDynamicState &&
+        add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
     if (attachment_feedback_loop) {
         attachment_feedback_loop =
             add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
@@ -304,10 +334,15 @@ bool Instance::CreateDevice() {
                  robustness2_features.robustImageAccess2);
         LOG_INFO(Render_Vulkan, "- nullDescriptor: {}", robustness2_features.nullDescriptor);
     }
-    custom_border_color = add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
-    depth_clip_control = add_extension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
-    depth_clip_enable = add_extension(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
-    vertex_input_dynamic_state = add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    custom_border_color = feature_chain.get<vk::PhysicalDeviceCustomBorderColorFeaturesEXT>().customBorderColors &&
+                          add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+    depth_clip_control = feature_chain.get<vk::PhysicalDeviceDepthClipControlFeaturesEXT>().depthClipControl &&
+                        add_extension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
+    depth_clip_enable = feature_chain.get<vk::PhysicalDeviceDepthClipEnableFeaturesEXT>().depthClipEnable &&
+                       add_extension(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+    vertex_input_dynamic_state =
+        feature_chain.get<vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT>().vertexInputDynamicState &&
+        add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
     list_restart = add_extension(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
     if (list_restart) {
         list_restart_features =
@@ -321,6 +356,7 @@ bool Instance::CreateDevice() {
         add_extension(VK_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER_EXTENSION_NAME);
     if (!amd_shader_explicit_vertex_parameter) {
         fragment_shader_barycentric =
+            feature_chain.get<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>().fragmentShaderBarycentric &&
             add_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
     }
     if (ShouldDisableLegacyVertexAttributes(properties.deviceName)) {
@@ -330,9 +366,12 @@ bool Instance::CreateDevice() {
                     GetModelName());
         legacy_vertex_attributes = false;
     } else {
-        legacy_vertex_attributes = add_extension(VK_EXT_LEGACY_VERTEX_ATTRIBUTES_EXTENSION_NAME);
+        legacy_vertex_attributes =
+            feature_chain.get<vk::PhysicalDeviceLegacyVertexAttributesFeaturesEXT>().legacyVertexAttributes &&
+            add_extension(VK_EXT_LEGACY_VERTEX_ATTRIBUTES_EXTENSION_NAME);
     }
-    provoking_vertex = add_extension(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+    provoking_vertex = feature_chain.get<vk::PhysicalDeviceProvokingVertexFeaturesEXT>().provokingVertexLast &&
+                      add_extension(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
     shader_stencil_export = add_extension(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
     image_load_store_lod = add_extension(VK_AMD_SHADER_IMAGE_LOAD_STORE_LOD_EXTENSION_NAME);
     amd_gcn_shader = add_extension(VK_AMD_GCN_SHADER_EXTENSION_NAME);
@@ -372,7 +411,8 @@ bool Instance::CreateDevice() {
         LOG_INFO(Render_Vulkan, "- sampler2DViewOf3D: {}",
                  image_2d_view_of_3d_features.sampler2DViewOf3D);
     }
-    image_view_min_lod = add_extension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
+    image_view_min_lod = feature_chain.get<vk::PhysicalDeviceImageViewMinLodFeaturesEXT>().minLod &&
+                        add_extension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     shader_clock = add_extension(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
     if (shader_clock) {
@@ -384,11 +424,6 @@ bool Instance::CreateDevice() {
         TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
-    if (family_properties.empty()) {
-        LOG_CRITICAL(Render_Vulkan, "Physical device reported no queues.");
-        return false;
-    }
-
     bool graphics_queue_found = false;
     for (std::size_t i = 0; i < family_properties.size(); i++) {
         const u32 index = static_cast<u32>(i);
@@ -399,8 +434,7 @@ bool Instance::CreateDevice() {
     }
 
     if (!graphics_queue_found) {
-        LOG_CRITICAL(Render_Vulkan, "Unable to find graphics and/or present queues.");
-        return false;
+        throw StartupError("The selected Vulkan GPU has no graphics queue.");
     }
 
     static constexpr std::array queue_priorities = {1.0f};
@@ -417,13 +451,14 @@ bool Instance::CreateDevice() {
     vk13_features.dynamicRendering = feature_chain.get<vk::PhysicalDeviceDynamicRenderingFeatures>().dynamicRendering;
     vk13_features.synchronization2 = feature_chain.get<vk::PhysicalDeviceSynchronization2Features>().synchronization2;
 #endif
-    if (!vk12_features.timelineSemaphore || !vk12_features.bufferDeviceAddress ||
-        !vk13_features.dynamicRendering || !vk13_features.synchronization2) {
-        LOG_CRITICAL(Render_Vulkan, "Required graphics capabilities unavailable: timeline={}, "
-                     "buffer address={}, dynamic rendering={}, synchronization2={}",
-                     bool(vk12_features.timelineSemaphore), bool(vk12_features.bufferDeviceAddress),
-                     bool(vk13_features.dynamicRendering), bool(vk13_features.synchronization2));
-        return false;
+    std::vector<std::string_view> missing;
+    if (!vk12_features.timelineSemaphore) missing.emplace_back("timelineSemaphore");
+    if (!vk12_features.bufferDeviceAddress) missing.emplace_back("bufferDeviceAddress");
+    if (!vk13_features.dynamicRendering) missing.emplace_back("dynamicRendering");
+    if (!vk13_features.synchronization2) missing.emplace_back("synchronization2");
+    if (!missing.empty()) {
+        throw StartupError(fmt::format(
+            "The graphics driver lacks required Vulkan features ({}).", fmt::join(missing, ", ")));
     }
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
@@ -499,7 +534,6 @@ bool Instance::CreateDevice() {
         // Extensions
         vk::PhysicalDeviceCustomBorderColorFeaturesEXT{
             .customBorderColors = true,
-            .customBorderColorWithoutFormat = true,
         },
         vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT{
             .extendedDynamicState3ColorWriteMask =
@@ -536,6 +570,7 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceVertexAttributeDivisorFeatures{
             .vertexAttributeInstanceRateDivisor = true,
         },
+        vk::PhysicalDeviceMaintenance7FeaturesKHR{.maintenance7 = true},
         vk::PhysicalDeviceMaintenance8FeaturesKHR{
             .maintenance8 = true,
         },
@@ -613,6 +648,9 @@ bool Instance::CreateDevice() {
     if (!vertex_attribute_divisor) {
         device_chain.unlink<vk::PhysicalDeviceVertexAttributeDivisorFeatures>();
     }
+    if (!separate_depth_stencil_attachment_access) {
+        device_chain.unlink<vk::PhysicalDeviceMaintenance7FeaturesKHR>();
+    }
     if (!maintenance_8) {
         device_chain.unlink<vk::PhysicalDeviceMaintenance8FeaturesKHR>();
     }
@@ -637,10 +675,7 @@ bool Instance::CreateDevice() {
     }
 
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
-    if (device_result != vk::Result::eSuccess) {
-        LOG_CRITICAL(Render_Vulkan, "Failed to create device: {}", vk::to_string(device_result));
-        return false;
-    }
+    CheckVulkanStartupResult(device_result, "create the graphics device");
     device = std::move(dev);
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
@@ -738,7 +773,6 @@ bool Instance::CreateDevice() {
     }
 
     CreateAllocator();
-    return true;
 }
 
 void Instance::CreateAllocator() {
@@ -751,16 +785,14 @@ void Instance::CreateAllocator() {
         .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
         .physicalDevice = physical_device,
         .device = *device,
+        .preferredLargeHeapBlockSize = PreferredVmaLargeHeapBlockSize(IsIntegrated()),
         .pVulkanFunctions = &functions,
         .instance = *instance,
         .vulkanApiVersion = TargetVulkanApiVersion,
     };
 
     const VkResult result = vmaCreateAllocator(&allocator_info, &allocator);
-    if (result != VK_SUCCESS) {
-        UNREACHABLE_MSG("Failed to initialize VMA with error {}",
-                        vk::to_string(vk::Result{result}));
-    }
+    CheckVulkanStartupResult(vk::Result{result}, "initialize the graphics memory allocator");
 }
 
 void Instance::CollectDeviceParameters() {
@@ -796,8 +828,6 @@ void Instance::CollectPhysicalMemoryInfo() {
     const auto& memory_props = props.memoryProperties;
     const size_t num_props = memory_props.memoryHeapCount;
     total_memory_budget = 0;
-    u64 device_initial_usage = 0;
-    u64 local_memory = 0;
     for (size_t i = 0; i < num_props; ++i) {
         const bool is_device_local =
             (memory_props.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal) !=
@@ -807,27 +837,14 @@ void Instance::CollectPhysicalMemoryInfo() {
             continue;
         }
         valid_heaps.push_back(i);
-        if (is_device_local) {
-            local_memory += memory_props.memoryHeaps[i].size;
-        }
         if (supports_memory_budget) {
-            device_initial_usage += budget.heapUsage[i];
             total_memory_budget += budget.heapBudget[i];
             continue;
         }
         // If memory budget is not supported, use the size of the heap as the budget.
         total_memory_budget += memory_props.memoryHeaps[i].size;
     }
-    if (!IsIntegrated()) {
-        // We reserve some memory for the system.
-        const u64 system_memory = std::min<u64>(total_memory_budget / 8, 1_GB);
-        total_memory_budget -= system_memory;
-        return;
-    }
-    // Leave at least 8 GB for the system on integrated GPUs.
-    const s64 available_memory = static_cast<s64>(total_memory_budget - device_initial_usage);
-    total_memory_budget =
-        static_cast<u64>(std::max<s64>(available_memory - 8_GB, static_cast<s64>(local_memory)));
+    total_memory_budget = ApplyDeviceMemoryBudgetReserve(total_memory_budget, IsIntegrated());
 }
 
 void Instance::CollectImageFormatInfo() {

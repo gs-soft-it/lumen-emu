@@ -65,8 +65,11 @@ void MasterSemaphore::Wait(u64 tick) {
         .pValues = &tick,
     };
 
-    while (instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT) != vk::Result::eSuccess) {
-    }
+    vk::Result result;
+    do {
+        result = instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT);
+    } while (result == vk::Result::eTimeout);
+    Check<"wait for master semaphore">(result);
     Refresh();
 }
 

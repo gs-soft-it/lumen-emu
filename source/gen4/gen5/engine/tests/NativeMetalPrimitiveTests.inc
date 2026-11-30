@@ -55,7 +55,8 @@ std::vector<std::vector<u32>> VulkanHarness::RenderPrimitiveContract(
     const std::vector<u32> &indices, std::span<const PrimitiveContractDraw> draws,
     vk::PrimitiveTopology topology, vk::Format color_format,
     const CompiledShader *fragment_resources, std::span<const u32> fragment_constants,
-    const Image *fragment_texture, vk::Sampler fragment_sampler, bool fixed_vertex_input) {
+    const Image *fragment_texture, vk::Sampler fragment_sampler, bool fixed_vertex_input,
+    bool instanced_color) {
   using namespace PrimitiveContract;
   const bool tessellated = !control.empty();
   const bool fragment_buffer = fragment_resources != nullptr;
@@ -249,11 +250,13 @@ std::vector<std::vector<u32>> VulkanHarness::RenderPrimitiveContract(
       vk::ImageUsageFlagBits::eColorAttachment, {}, words_per_pixel, vk::ImageLayout::eGeneral,
       vk::ImageType::e2D, vk::ImageViewType::e2D, 1);
   vk::PipelineVertexInputStateCreateInfo vertex_input{};
-  const vk::VertexInputBindingDescription vertex_binding{0, 8 * sizeof(u32),
-                                                        vk::VertexInputRate::eVertex};
+  const std::array vertex_bindings{
+      vk::VertexInputBindingDescription{0, 8 * sizeof(u32), vk::VertexInputRate::eVertex},
+      vk::VertexInputBindingDescription{1, 8 * sizeof(u32), vk::VertexInputRate::eInstance}};
+  const u32 binding_count = instanced_color ? 2 : 1;
   const std::array vertex_attributes{
       vk::VertexInputAttributeDescription{0, 0, vk::Format::eR32G32B32A32Sfloat, 0},
-      vk::VertexInputAttributeDescription{1, 0, vk::Format::eR32G32B32A32Sfloat, 4 * sizeof(u32)}};
+      vk::VertexInputAttributeDescription{1, binding_count - 1, vk::Format::eR32G32B32A32Sfloat, 4 * sizeof(u32)}};
   const bool dynamic_stride = fixed_vertex_input && std::ranges::any_of(
       draws, [](const auto &draw) { return draw.vertex_stride.has_value(); });
   const bool dynamic_cull = std::ranges::any_of(
@@ -266,8 +269,8 @@ std::vector<std::vector<u32>> VulkanHarness::RenderPrimitiveContract(
       .pDynamicStates = dynamic_states.data(),
   };
   if (fixed_vertex_input) {
-    vertex_input.vertexBindingDescriptionCount = 1;
-    vertex_input.pVertexBindingDescriptions = &vertex_binding;
+    vertex_input.vertexBindingDescriptionCount = binding_count;
+    vertex_input.pVertexBindingDescriptions = vertex_bindings.data();
     vertex_input.vertexAttributeDescriptionCount = static_cast<u32>(vertex_attributes.size());
     vertex_input.pVertexAttributeDescriptions = vertex_attributes.data();
   }
@@ -315,6 +318,7 @@ std::vector<std::vector<u32>> VulkanHarness::RenderPrimitiveContract(
       &pipeline_info, nullptr, &pipeline), "vkCreateGraphicsPipelines");
 
   std::vector<Buffer> readbacks;
+  std::vector<Buffer> indirect_buffers;
   const std::vector<u32> initial_readback(Width * Height * words_per_pixel + 8, Guard);
   for (size_t i = 0; i < draws.size(); ++i)
     readbacks.push_back(CreateHostBuffer(name, initial_readback.size() * sizeof(u32),
@@ -349,13 +353,15 @@ std::vector<std::vector<u32>> VulkanHarness::RenderPrimitiveContract(
     if (dynamic_cull) {
       cmd.setCullMode(draw.raster_cull_mode.value_or(vk::CullModeFlagBits::eNone));
     }
-    const vk::DeviceSize vertex_stride = draw.vertex_stride.value_or(vertex_binding.stride);
+    const vk::DeviceSize vertex_stride = draw.vertex_stride.value_or(vertex_bindings[0].stride);
     if (fixed_vertex_input) {
-      const vk::DeviceSize offset = 4 * sizeof(u32);
+      const std::array offsets{vk::DeviceSize(4 * sizeof(u32)), vk::DeviceSize(4 * sizeof(u32))};
+      const std::array buffers{vertex_buffer.buffer, vertex_buffer.buffer};
+      const std::array strides{vertex_stride, vk::DeviceSize(vertex_bindings[1].stride)};
       if (dynamic_stride) {
-        cmd.bindVertexBuffers2(0, 1, &vertex_buffer.buffer, &offset, nullptr, &vertex_stride);
+        cmd.bindVertexBuffers2(0, binding_count, buffers.data(), offsets.data(), nullptr, strides.data());
       } else {
-        cmd.bindVertexBuffers(0, 1, &vertex_buffer.buffer, &offset);
+        cmd.bindVertexBuffers(0, binding_count, buffers.data(), offsets.data());
       }
     }
     cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 0, 1, &set, 0, nullptr);
@@ -370,12 +376,32 @@ std::vector<std::vector<u32>> VulkanHarness::RenderPrimitiveContract(
       Require(name, "index range", draw.first_index + draw.vertex_count <= indices.size(),
               "indexed fixture references unavailable indices");
       cmd.bindIndexBuffer(index_buffer.buffer, 4 * sizeof(u32), vk::IndexType::eUint32);
-      cmd.drawIndexed(draw.vertex_count, draw.instance_count, draw.first_index,
-                      draw.vertex_offset, draw.first_instance);
     } else {
       Require(name, "vertex range",
               (draw.first_vertex + draw.vertex_count) * vertex_stride <= vertices.size() * sizeof(u32),
               "direct fixture references unavailable vertices");
+    }
+    if (draw.indirect) {
+      std::vector<u32> arguments{draw.indirect_count.value_or(1u), Guard, draw.vertex_count,
+                                 draw.instance_count, draw.indexed ? draw.first_index : draw.first_vertex};
+      if (draw.indexed) arguments.push_back(std::bit_cast<u32>(draw.vertex_offset));
+      arguments.push_back(draw.first_instance);
+      indirect_buffers.push_back(CreateHostBuffer(name, arguments.size() * sizeof(u32),
+          vk::BufferUsageFlagBits::eIndirectBuffer, arguments));
+      const auto buffer = indirect_buffers.back().buffer;
+      const u32 offset = 2 * sizeof(u32);
+      if (draw.indexed && draw.indirect_count)
+        cmd.drawIndexedIndirectCount(buffer, offset, buffer, 0, 1, sizeof(VkDrawIndexedIndirectCommand));
+      else if (draw.indexed)
+        cmd.drawIndexedIndirect(buffer, offset, 1, sizeof(VkDrawIndexedIndirectCommand));
+      else if (draw.indirect_count)
+        cmd.drawIndirectCount(buffer, offset, buffer, 0, 1, sizeof(VkDrawIndirectCommand));
+      else
+        cmd.drawIndirect(buffer, offset, 1, sizeof(VkDrawIndirectCommand));
+    } else if (draw.indexed) {
+      cmd.drawIndexed(draw.vertex_count, draw.instance_count, draw.first_index,
+                      draw.vertex_offset, draw.first_instance);
+    } else {
       cmd.draw(draw.vertex_count, draw.instance_count, draw.first_vertex, draw.first_instance);
     }
     cmd.endRendering();
@@ -410,6 +436,7 @@ std::vector<std::vector<u32>> VulkanHarness::RenderPrimitiveContract(
           ReadBuffer(name, vertex_buffer, guarded_vertices.size()) == guarded_vertices &&
               ReadBuffer(name, index_buffer, guarded_indices.size()) == guarded_indices,
           "stage expansion changed guarded vertex/index input buffers");
+  for (auto& buffer : indirect_buffers) DestroyBuffer(&buffer);
   if (fragment_buffer) {
     Require(name, "fragment constant guards and contents",
             ReadBuffer(name, fragment_buffer_storage, guarded_constants.size()) == guarded_constants,
@@ -574,6 +601,20 @@ void VulkanHarness::CheckNativeTessellation() {
   Solid("TessellationFixedRestoredIndexedStride", stride_pixels[3], Color);
   Solid("TessellationFixedRestoredDirectStride", stride_pixels[4], Color);
 
+  auto color_instances = Triangle();
+  color_instances[8 + 4] = std::bit_cast<u32>(0.875f);
+  auto instance_draw = Draw();
+  instance_draw.first_instance = 1;
+  instance_draw.push[5] = 1;
+  auto indexed_instance_draw = instance_draw;
+  indexed_instance_draw.indexed = true;
+  const std::array instance_draws{instance_draw, indexed_instance_draw};
+  const auto instance_colors = RenderPrimitiveContract("TessellationInstanceColor", fixed_vertex,
+      control3, triangle, fragment, 3, color_instances, {0, 1, 2}, instance_draws,
+      vk::PrimitiveTopology::eTriangleList, vk::Format::eR32G32B32A32Sfloat,
+      nullptr, {}, nullptr, nullptr, true, true);
+  for (const auto &frame : instance_colors) Solid("TessellationInstanceColor", frame, wide_color);
+
   constexpr std::array<std::array<float, 2>, 6> patch_positions{{
       {-1, -1}, {0, -1}, {-1, 1}, {0, -1}, {1, -1}, {1, 1}}};
   auto patch_vertices = Vertices(patch_positions);
@@ -672,6 +713,79 @@ void VulkanHarness::CheckNativeCullDistance() {
       {1, 0, 1, 2}, indexed_draws), instanced_color);
   Check(RenderPrimitiveContract(name, vertex, control, evaluation, fragment, 3, offset_vertices,
       {1, 0, 1, 2}, indexed_draws), instanced_color);
+
+  auto indirect = std::array{draws[1], indexed_draws[1], draws[1], indexed_draws[1], draws[1], indexed_draws[1]};
+  for (auto& draw : indirect) {
+    draw.indirect = true;
+    if (!draw.indexed) draw.first_vertex = 1;
+  }
+  indirect[2].indirect_count = indirect[3].indirect_count = 2; // Clamped to maxDrawCount=1.
+  indirect[4].indirect_count = indirect[5].indirect_count = 0;
+  const auto indirect_frames = RenderPrimitiveContract(name, cull_vertex, {}, {}, fragment, 0,
+      offset_vertices, {1, 0, 1, 2}, indirect);
+  for (size_t i = 0; i < indirect.size(); ++i)
+    Solid("CullIndirect", indirect_frames[i], i >= 4 ? std::array<float, 4>{} :
+          indirect[i].indexed ? instanced_color : Color);
+
+  // One triangle per cell. Later instances revisit cells, while every seventh
+  // instance is culled. Attribute 1 advances per instance independently of the ID.
+  constexpr u32 first_instance = 23;
+  constexpr u32 long_draw = 2049;
+  constexpr std::array<std::array<float, 2>, 3> corners{{{-0.49f, -0.49f}, {0.49f, -0.49f}, {0.f, 0.49f}}};
+  std::vector<u32> instance_vertices((long_draw + 1) * 8);
+  std::vector<u32> instance_indices(long_draw + 1);
+  for (u32 i = 0; i <= long_draw; ++i) {
+    // The first vertex/index are outside the requested range.
+    const auto xy = i ? corners[(i - 1) % 3] : std::array{10.f, 10.f};
+    instance_vertices[i * 8] = std::bit_cast<u32>(xy[0]);
+    instance_vertices[i * 8 + 1] = std::bit_cast<u32>(xy[1]);
+    instance_vertices[i * 8 + 4] = std::bit_cast<u32>(float(2 * i + 3));
+    instance_indices[i] = i ? i - 1 : long_draw - 1;
+  }
+  const auto CheckInstances = [&](const char *shader, bool legacy_base) {
+    std::array<PrimitiveContractDraw, 4> cases;
+    for (size_t i = 0; i < cases.size(); ++i) {
+      auto &draw = cases[i];
+      draw = Draw();
+      draw.first_instance = draw.push[5] = first_instance;
+      draw.first_vertex = draw.first_index = draw.vertex_offset = 1;
+      draw.indexed = i % 2 == 1;
+      draw.vertex_count = i < 2 ? 3 : long_draw;
+      draw.instance_count = legacy_base ? 19 : i < 2 ? 306 : 97;
+    }
+    // The scalar Metal capture exposes the current region origin as BaseInstance.
+    // Preserve its historical output; Vulkan BaseInstance is draw-wide.
+    const auto active = std::span{cases}.first(legacy_base ? 2 : 4);
+    const auto frames = RenderPrimitiveContract(name, AssembleNativeMetalContract(shader),
+        {}, {}, fragment, 0, instance_vertices, instance_indices, active,
+        vk::PrimitiveTopology::eTriangleList, vk::Format::eR32G32B32A32Sfloat,
+        nullptr, {}, nullptr, nullptr, true, true);
+    for (size_t draw = 0; draw < frames.size(); ++draw) {
+      std::vector<u32> expected(Width * Height * 4);
+      for (u32 instance = 0; instance < active[draw].instance_count; ++instance) {
+        if (instance % 7 == 0) continue;
+        const u32 cell = instance % (Width * Height);
+        expected[cell * 4] = std::bit_cast<u32>(float(instance));
+        expected[cell * 4 + 1] = std::bit_cast<u32>(float(2 * (first_instance + instance) + 3));
+        expected[cell * 4 + 2] = std::bit_cast<u32>(float(cell));
+        expected[cell * 4 + 3] = std::bit_cast<u32>(1.f);
+      }
+      Require(name, legacy_base ? "scalar BaseInstance capture" : "instance batch and draw order",
+              frames[draw] == expected, fmt::format("instance grid mismatch at draw {}", draw));
+    }
+  };
+  CheckInstances(PrimitiveContractSpv::CullInstanceGrid, false);
+  CheckInstances(PrimitiveContractSpv::CullBaseInstanceGrid, true);
+
+  // Only the primitive in the second Metal grid has a nondegenerate triangle.
+  auto split_draw = Draw();
+  split_draw.vertex_count = 3u * (65535u * 8u + 1u);
+  std::vector<u32> split_vertices(8u * (split_draw.vertex_count - 3u));
+  const auto final_triangle = Triangle();
+  split_vertices.insert(split_vertices.end(), final_triangle.begin(), final_triangle.end());
+  const auto split_frame = RenderPrimitiveContract("CullSplitGrid", cull_vertex, {}, {}, fragment, 0,
+      split_vertices, {}, std::span{&split_draw, 1});
+  Solid("CullSplitGrid", split_frame.front(), Color);
 
   // At level two, two lower triangles have all-negative d0 while their
   // neighbors touch d0==0 and survive. A skew prevents pixel centers lying on

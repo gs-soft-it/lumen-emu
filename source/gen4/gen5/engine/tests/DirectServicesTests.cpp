@@ -4,8 +4,11 @@
 #include "common/logging/log.h"
 #include "common/singleton.h"
 #include "common/threads.h"
+#include "kernel/eventFlag.h"
+#include "kernel/eventFlagState.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
+#include "kernel/semaphore.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/guestCallback.h"
@@ -22,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +33,11 @@
 #include <thread>
 #include <vector>
 #include <unistd.h>
+#if defined(__APPLE__) && defined(LUMEN_PS5_DIRECT_FEX)
+#include "graphics/host_gpu/pageManager.h"
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 
 namespace {
 namespace Kernel = Libs::LibKernel;
@@ -45,6 +54,115 @@ void Check(bool ok, const char* name) {
     std::fflush(stdout);
     if (!ok) std::abort();
 }
+void CheckSemaphoreHandoff() {
+    namespace Sema = Kernel::Semaphore;
+    Sema::KernelSema sem {};
+    Check(Sema::KernelCreateSema(&sem, "handoff", 1, 0, 2, nullptr) == 0,
+          "create FIFO semaphore for two waiters");
+    int small_result = -1, large_result = -1;
+    std::thread large([&] {
+        Kernel::KernelUseconds timeout = 3000000;
+        large_result = Sema::KernelWaitSema(sem, 2, &timeout);
+    });
+    std::thread small([&] {
+        Kernel::KernelUseconds timeout = 3000000;
+        small_result = Sema::KernelWaitSema(sem, 1, &timeout);
+    });
+    Check(Sema::KernelSignalSema(sem, 1) == 0, "release a single count");
+    small.join();
+    Check(small_result == 0, "a single count satisfies only the smaller request");
+
+    int canceled = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    do {
+        if (Sema::KernelCancelSema(sem, 0, &canceled) != 0) Check(false, "cancel remaining waiter");
+        if (!canceled) std::this_thread::yield();
+    } while (!canceled && std::chrono::steady_clock::now() < deadline);
+    large.join();
+    Check(canceled == 1 && large_result == Kernel::KERNEL_ERROR_ECANCELED,
+          "cancellation wakes the unsatisfied waiter");
+    Kernel::KernelUseconds timeout = 1000;
+    Check(Sema::KernelWaitSema(sem, 1, &timeout) == Kernel::KERNEL_ERROR_ETIMEDOUT && timeout == 0,
+          "timed-out waiter removes itself before semaphore reuse");
+    Check(Sema::KernelSignalSema(sem, 2) == 0 && Sema::KernelPollSema(sem, 2) == 0 &&
+          Sema::KernelDeleteSema(sem) == 0, "reuse all counts and delete the drained semaphore");
+}
+
+void WaitForRegisteredEventWaiter(Kernel::EventFlag::KernelEventFlag flag) {
+    namespace EventFlag = Kernel::EventFlag;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    int admission;
+    do {
+        admission = EventFlag::KernelPollEventFlag(flag, 8, 1, nullptr);
+        if (admission == Kernel::KERNEL_ERROR_EPERM) break;
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    Check(admission == Kernel::KERNEL_ERROR_EPERM, "event waiter has registered");
+}
+
+void CheckEventFlagHandoff() {
+    namespace EventFlag = Kernel::EventFlag;
+    using Queue = EventFlag::EventFlagWaitQueue;
+    Queue queue;
+    Queue::Request later {1, Queue::WaitMode::Or, Queue::ClearMode::Bits};
+    Queue::Request first {1, Queue::WaitMode::And, Queue::ClearMode::None};
+    Queue::Request second {1, Queue::WaitMode::And, Queue::ClearMode::All};
+    Queue::Registration low(queue, later, 700);
+    Queue::Registration high1(queue, first, 400);
+    Queue::Registration high2(queue, second, 400);
+    uint64_t pattern = 5;
+    Check(queue.Satisfy(pattern) && first.snapshot == 5 && second.snapshot == 5 && !later.complete &&
+          pattern == 0, "higher-priority event waiters consume the pattern in FIFO order");
+    pattern = 3;
+    Check(queue.Satisfy(pattern) && later.snapshot == 3 && pattern == 2 &&
+          first.snapshot == 5 && second.snapshot == 5, "later set preserves all prior results");
+    EventFlag::KernelEventFlag flag {};
+    Check(EventFlag::KernelCreateEventFlag(&flag, "event handoff", 0x11, 0, nullptr) == 0,
+          "create single-waiter event flag");
+    uint64_t observed = 0;
+    int result = -1;
+    std::thread worker([&] {
+        Kernel::KernelUseconds timeout = 1000000;
+        result = EventFlag::KernelWaitEventFlag(flag, 3, 0x21, &observed, &timeout);
+    });
+    WaitForRegisteredEventWaiter(flag);
+    EventFlag::KernelSetEventFlag(flag, 5);
+    EventFlag::KernelSetEventFlag(flag, 2);
+    EventFlag::KernelClearEventFlag(flag, 4);
+    worker.join();
+    Check(result == 0 && observed == 7, "a completed AND wait retains the set-time pattern after clear");
+    Check(EventFlag::KernelPollEventFlag(flag, 4, 0x12, &observed) == 0 && observed == 4 &&
+          EventFlag::KernelPollEventFlag(flag, 4, 2, nullptr) == Kernel::KERNEL_ERROR_EBUSY,
+          "clear-pattern preserves unrelated bits and clear-all consumes them");
+    Kernel::KernelUseconds timeout = 1000;
+    Check(EventFlag::KernelWaitEventFlag(flag, 1, 1, &observed, &timeout) == Kernel::KERNEL_ERROR_ETIMEDOUT &&
+          timeout == 0 && observed == 0, "a timed-out waiter removes its request");
+    auto wait_for_bit = [&] {
+        Kernel::KernelUseconds bounded = 1000000;
+        result = EventFlag::KernelWaitEventFlag(flag, 1, 1, &observed, &bounded);
+    };
+    std::thread canceled(wait_for_bit);
+    WaitForRegisteredEventWaiter(flag);
+    int count = -1;
+    Check(EventFlag::KernelCancelEventFlag(flag, 4, &count) == 0 && count == 1,
+          "cancel counts only the pending event waiter");
+    Check(EventFlag::KernelPollEventFlag(flag, 4, 0x11, nullptr) == 0,
+          "cancel releases the single-waiter slot immediately");
+    canceled.join();
+    Check(result == Kernel::KERNEL_ERROR_ECANCELED && observed == 4, "cancel preserves its pattern");
+
+    std::thread deleted(wait_for_bit);
+    WaitForRegisteredEventWaiter(flag);
+    Check(EventFlag::KernelDeleteEventFlag(flag) == 0, "delete with an admitted waiter");
+    deleted.join();
+    Check(result == Kernel::KERNEL_ERROR_EACCES && observed == 0, "deletion releases the admitted waiter");
+    EventFlag::KernelEventFlag replacement {};
+    Check(EventFlag::KernelCreateEventFlag(&replacement, "event handoff", 0x11, 0, nullptr) == 0 &&
+          replacement != flag && EventFlag::KernelSetEventFlag(flag, 1) == Kernel::KERNEL_ERROR_ESRCH &&
+          EventFlag::KernelPollEventFlag(replacement, 1, 1, nullptr) == Kernel::KERNEL_ERROR_EBUSY &&
+          EventFlag::KernelDeleteEventFlag(replacement) == 0, "stale handle cannot signal the replacement");
+}
+
 void Ready() { ready.store(true, std::memory_order_release); }
 uint64_t Sum8(uint64_t a, uint64_t b, uint64_t c, uint64_t d,
               uint64_t e, uint64_t f, uint64_t g, uint64_t h) {
@@ -189,6 +307,52 @@ void LoadDlsymFixture(Loader::RuntimeLinker* rt) {
     Check(loaded,"production loader accepts synthetic module");
 }
 
+#if defined(__APPLE__) && defined(LUMEN_PS5_DIRECT_FEX)
+void CheckPartialUnmapKeepsWatcher(uint64_t owner) {
+    Libs::Graphics::PageManager pages;
+    const auto slice = pages.GetPageSize();
+    if (pages.GetHostPageSize() <= slice) return;
+
+    const auto watched = owner + slice;
+    uint64_t host = 0;
+    Check(Memory::TranslateGuestMemory(watched, 1, &host), "resolve watched slice");
+    const auto native_write = [&] {
+        uint8_t value = 0x5a;
+        return mach_vm_write(mach_task_self(), host, reinterpret_cast<vm_offset_t>(&value), sizeof(value));
+    };
+    Check(native_write() == KERN_SUCCESS, "adjacent slice initially accepts native writes");
+    pages.UpdatePageWatchers<true>(watched, slice);
+    Check(native_write() != KERN_SUCCESS, "GPU watcher protects the adjacent slice");
+    Check(Memory::KernelMunmap(owner, slice) == Kernel::KERNEL_ERROR_EACCES &&
+          native_write() != KERN_SUCCESS, "failed partial unmap preserves adjacent GPU write protection");
+    pages.UpdatePageWatchers<false>(watched, slice);
+    Check(native_write() == KERN_SUCCESS, "removing the watcher restores native writes");
+}
+#endif
+
+void CheckFragmentedUnmap() {
+    constexpr int fixed = 0x10;
+    constexpr int read_write = 2;
+    void* reservation = nullptr;
+    Check(Memory::KernelReserveVirtualRange(&reservation, 4 * Page, 0, Page) == 0,
+          "reserve space around two adjacent mappings");
+    const auto base = reinterpret_cast<uint64_t>(reservation);
+    for (unsigned page : {1u, 2u}) {
+        void* address = reinterpret_cast<void*>(base + Page * page);
+        Check(Memory::KernelMapNamedFlexibleMemory(&address, Page, read_write, fixed,
+                                                  page == 1 ? "first" : "second") == 0,
+              "commit the middle pages as distinct owners");
+    }
+#if defined(__APPLE__) && defined(LUMEN_PS5_DIRECT_FEX)
+    CheckPartialUnmapKeepsWatcher(base + 2 * Page);
+#endif
+    Check(Memory::KernelMunmap(base, 4 * Page) == 0 &&
+          !Memory::QueryGuestAccess(base + Page, Page, Mode::Read) &&
+          !Memory::QueryGuestAccess(base + 2 * Page, Page, Mode::Read) &&
+          Memory::KernelMunmap(base, 4 * Page) == Kernel::KERNEL_ERROR_EACCES,
+          "unmap releases both owners across reserved edges exactly once");
+}
+
 void CheckGuestMemoryAccess() {
     const auto base = Memory::AllocateRuntimeMemory(0, 3 * Page, Mode::ReadWrite,
                                                    "guest access fixture");
@@ -298,13 +462,36 @@ int main() {
     Kernel::Initialize();
     Memory::Initialize();
     Kernel::PthreadInitSelfForMainThread();
+    CheckSemaphoreHandoff();
+    CheckEventFlagHandoff();
+    Kernel::PthreadRwlock untouched {};
+    Check(Kernel::PthreadRwlockDestroy(&untouched) == 0 && untouched == nullptr &&
+          Kernel::PthreadRwlockDestroy(nullptr) == Kernel::KERNEL_ERROR_EINVAL,
+          "destroying an unused static rwlock needs no allocation");
     Kernel::PthreadCreateMainGuestStack();
     Check(Loader::GuestExecution::InitializeRuntime(), "production direct engine bootstrap");
     auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();
     Libs::InitAll(rt->Symbols());
     Check(Loader::GuestExecution::PrepareRuntime(), "complete service import registration");
     CheckGuestMemoryAccess();
+    CheckFragmentedUnmap();
     const auto self = Kernel::PthreadSelf();
+    struct Scheduling {
+        Kernel::KernelSchedParam priority;
+        int policy;
+    } scheduling {};
+    static_assert(offsetof(Scheduling, policy) == 4);
+    Check(Libs::Posix::pthread_getschedparam(self, &scheduling.policy, &scheduling.priority) == 0 &&
+          scheduling.policy == 1 && scheduling.priority.sched_priority == 700,
+          "main thread reports the default guest scheduling policy and priority");
+    Kernel::PthreadAttr attr {};
+    const Kernel::KernelSchedParam requested {640};
+    Check(Kernel::PthreadAttrInit(&attr) == 0 &&
+          Kernel::PthreadAttrSetschedparam(&attr, &requested) == 0 &&
+          Libs::Posix::pthread_attr_getschedparam(&attr, &scheduling.priority) == 0 &&
+          scheduling.priority.sched_priority == requested.sched_priority && scheduling.policy == 1 &&
+          Kernel::PthreadAttrDestroy(&attr) == 0,
+          "guest scheduling attributes preserve the requested priority");
     Check(!Kernel::PthreadHasAnyPendingSignal(self) && !Kernel::PthreadHasAnyPendingSignal(nullptr),
           "signal mask initially empty and null thread denied");
     Kernel::PthreadQueuePendingSignal(self,5);

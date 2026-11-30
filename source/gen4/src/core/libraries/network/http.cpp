@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Lumen modification, 2026-11-09: use system certificate trust on iOS.
+// Lumen modification, 2026-11-09: use platform certificate trust for Mbed TLS.
 
 #include <algorithm>
 #include <atomic>
@@ -36,7 +36,7 @@
 #define ORBIS_HTTP_WITH_HTTPLIB 1
 #endif
 #ifdef CPPHTTPLIB_MBEDTLS_SUPPORT
-#include "ios_https_trust.h"
+#include "platform_https_trust.h"
 #endif
 
 namespace Libraries::Http {
@@ -771,7 +771,7 @@ static s32 RunRealHttpRequest(const SendRequestPlan& plan_in, HttpResponse& out_
             const bool game_disabled_verify =
                 (plan.settings.ssl_flags & ORBIS_HTTPS_FLAG_SERVER_VERIFY) == 0;
 #ifdef CPPHTTPLIB_MBEDTLS_SUPPORT
-            ConfigureIosHttpsVerification(cli, plan.host, !game_disabled_verify);
+            ConfigurePlatformHttpsVerification(cli, plan.host, !game_disabled_verify);
 #else
             bool verify_server = !game_disabled_verify;
             if (verify_server && plan.ctx_has_loaded_certs) {
@@ -1803,11 +1803,11 @@ int PS4_SYSV_ABI sceHttpsLoadCert(int libhttpCtxId, int caCertNum, const void** 
     }
     // Firmware would hand caList/cert/privKey to libSceSsl, which would parse
     // them into an X509_STORE used by the TLS layer. We record this for the
-    // existing guest compatibility behavior on other platforms. The iOS
+    // existing guest compatibility behavior on other platforms. The Mbed TLS
     // transport keeps system verification because the guest CA list is not parsed.
     g_state.contexts_with_loaded_certs.insert(libhttpCtxId);
 #ifdef CPPHTTPLIB_MBEDTLS_SUPPORT
-    LOG_WARNING(Lib_Http, "ctxId={} custom CAs are unsupported on iOS; keeping system trust",
+    LOG_WARNING(Lib_Http, "ctxId={} custom CAs are unsupported; keeping system trust",
                 libhttpCtxId);
 #else
     LOG_ERROR(Lib_Http,

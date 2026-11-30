@@ -540,7 +540,154 @@ static bool CheckGpuPageWatches(const Vulkan::Instance& instance, Vulkan::Schedu
     return true;
 }
 
-int main() {
+static bool CheckImageStagingCapacity(const Vulkan::Instance& instance,
+                                      Vulkan::Scheduler& scheduler) {
+    constexpr u64 RingBytes = 4096;
+    constexpr u32 SliceBytes = 1536;
+    constexpr u32 Rounds = 7;
+    constexpr u32 GuardBytes = 256;
+    constexpr u32 ImageBytes = 32_KB;
+    constexpr u32 GpuBytes = 4096;
+    constexpr u32 Canary = 0x2468ace0;
+    constexpr u32 GpuPattern = 0xa7b93c51;
+    const auto pattern = [](u32 index) { return (index * 0x9e3779b9u) ^ 0x13579bdfu; };
+    auto* memory = Core::Memory::Instance();
+    const auto saved_readbacks = EmulatorSettings.GetReadbacksMode();
+    EmulatorSettings.SetReadbacksMode(GpuReadbacksMode::Disabled);
+    bool valid = false;
+    {
+        AmdGpu::Liverpool liverpool;
+        Vulkan::Rasterizer rasterizer(instance, scheduler, &liverpool);
+        void* mapping{};
+        if (memory->MapMemory(&mapping, 0, ImageBytes, Core::MemoryProt::CpuReadWrite |
+                             Core::MemoryProt::GpuReadWrite, Core::MemoryMapFlags::NoFlags,
+                             Core::VMAType::Flexible, "Image staging capacity contract") != 0) {
+            EmulatorSettings.SetReadbacksMode(saved_readbacks);
+            return false;
+        }
+        const auto base = reinterpret_cast<VAddr>(mapping);
+        auto* words = static_cast<u32*>(mapping);
+        for (u32 index = 0; index < ImageBytes / sizeof(u32); ++index) words[index] = pattern(index);
+        const auto original_hash = XXH3_64bits(mapping, ImageBytes);
+        auto& cache = rasterizer.GetBufferCache();
+        auto& staging = cache.GetUtilityBuffer(VideoCore::MemoryUsage::Upload);
+        scheduler.Finish();
+        // Replace only this fixture's idle ring. Using a small real capacity
+        // exercises wrap and oversized paths on every host without allocating
+        // hundreds of MiB of fixture payload or changing production defaults.
+        auto original_staging = std::move(staging);
+        staging = VideoCore::StreamBuffer{instance, scheduler, VideoCore::MemoryUsage::Upload,
+                                          RingBytes};
+        VideoCore::Buffer readback{instance, scheduler, VideoCore::MemoryUsage::Download, 0,
+                                    VideoCore::AllFlags, ImageBytes + 2 * GuardBytes};
+        const auto barrier = [&](VideoCore::Buffer& buffer, vk::AccessFlags2 source_access,
+                                  vk::PipelineStageFlags2 source_stage,
+                                  vk::AccessFlags2 destination_access,
+                                  vk::PipelineStageFlags2 destination_stage) {
+            const vk::BufferMemoryBarrier2 dependency{
+                .srcStageMask = source_stage, .srcAccessMask = source_access,
+                .dstStageMask = destination_stage, .dstAccessMask = destination_access,
+                .buffer = buffer.Handle(), .offset = 0, .size = buffer.SizeBytes(),
+            };
+            scheduler.CommandBuffer().pipelineBarrier2(vk::DependencyInfo{
+                .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &dependency});
+        };
+        const auto prepare_readback = [&] {
+            readback.Fill(0, readback.SizeBytes(), Canary);
+            barrier(readback, vk::AccessFlagBits2::eTransferWrite,
+                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+                    vk::PipelineStageFlagBits2::eTransfer);
+        };
+        const auto complete_readback = [&] {
+            barrier(readback, vk::AccessFlagBits2::eTransferWrite,
+                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eHostRead,
+                    vk::PipelineStageFlagBits2::eHost);
+            scheduler.Finish();
+            readback.InvalidateReadback();
+        };
+        const auto guard_intact = [&] {
+            const auto* observed = reinterpret_cast<const u32*>(readback.mapped_data.data());
+            return std::all_of(observed, observed + GuardBytes / sizeof(u32),
+                               [](u32 value) { return value == Canary; }) &&
+                   std::all_of(observed + (ImageBytes + GuardBytes) / sizeof(u32),
+                               observed + readback.SizeBytes() / sizeof(u32),
+                               [](u32 value) { return value == Canary; });
+        };
+        liverpool.SendCommand<true>([&] {
+            valid = [&] {
+                prepare_readback();
+                u32 previous_offset = 0;
+                u32 wraps = 0;
+                for (u32 round = 0; round < Rounds; ++round) {
+                    const auto [buffer, offset] =
+                        cache.ObtainBufferForImage(base + round * SliceBytes, SliceBytes);
+                    if (buffer != &staging || offset % 16 != 0 ||
+                        offset + SliceBytes > staging.SizeBytes()) return false;
+                    if (round != 0 && offset < previous_offset) ++wraps;
+                    previous_offset = offset;
+                    scheduler.CommandBuffer().copyBuffer(buffer->Handle(), readback.Handle(),
+                        vk::BufferCopy{offset, GuardBytes + round * SliceBytes, SliceBytes});
+                }
+                // No explicit submit occurs inside the loop. Reusing ring
+                // storage must submit/wait for its previous GPU readers.
+                complete_readback();
+                const auto* observed = reinterpret_cast<const u32*>(
+                    readback.mapped_data.data() + GuardBytes);
+                for (u32 index = 0; index < Rounds * SliceBytes / sizeof(u32); ++index)
+                    if (observed[index] != pattern(index)) return false;
+                if (wraps < 2 || !guard_intact()) return false;
+
+                const auto check_image = [&](bool gpu_written) {
+                    prepare_readback();
+                    const auto [buffer, offset] = cache.ObtainBufferForImage(base, ImageBytes);
+                    if (buffer == &staging || offset + ImageBytes > buffer->SizeBytes()) return false;
+                    barrier(*buffer, vk::AccessFlagBits2::eMemoryWrite,
+                            vk::PipelineStageFlagBits2::eAllCommands,
+                            vk::AccessFlagBits2::eTransferRead, vk::PipelineStageFlagBits2::eTransfer);
+                    scheduler.CommandBuffer().copyBuffer(buffer->Handle(), readback.Handle(),
+                        vk::BufferCopy{offset, GuardBytes, ImageBytes});
+                    complete_readback();
+                    const auto* image = reinterpret_cast<const u32*>(
+                        readback.mapped_data.data() + GuardBytes);
+                    for (u32 index = 0; index < ImageBytes / sizeof(u32); ++index) {
+                        const auto expected = gpu_written && index >= (ImageBytes - GpuBytes) / sizeof(u32)
+                            ? GpuPattern : pattern(index);
+                        if (image[index] != expected) return false;
+                    }
+                    return guard_intact();
+                };
+                // A whole image larger than the actual ring goes through the
+                // cache's production oversized upload and temporary staging.
+                if (!check_image(false)) return false;
+                const auto [owned, owned_offset] = cache.ObtainBuffer(base, ImageBytes, true);
+                owned->Fill(owned_offset + ImageBytes - GpuBytes, GpuBytes, GpuPattern);
+                const auto [image, image_offset] = cache.ObtainBufferForImage(base, ImageBytes);
+                if (image != owned || image_offset != owned_offset ||
+                    !cache.IsRegionGpuModified(base, ImageBytes) ||
+                    memory->HashSparseMemoryFromBacking(base, ImageBytes) != original_hash ||
+                    !check_image(true)) return false;
+                // Retire the real GPU write before restoring the fixture's
+                // readback setting and releasing its guest mapping.
+                return cache.ReadMemoryDirect(base, ImageBytes);
+            }();
+            scheduler.Finish();
+        });
+        // Move the fixture ring out before restoring: Buffer's move assignment
+        // assumes an empty destination, as in the original replacement above.
+        auto fixture_staging = std::move(staging);
+        staging = std::move(original_staging);
+        if (memory->UnmapMemory(base, ImageBytes) != 0) valid = false;
+        scheduler.Finish();
+    }
+    EmulatorSettings.SetReadbacksMode(saved_readbacks);
+    if (valid) std::fprintf(stderr,
+        "GRAPHICS_CONTRACT_IMAGE_STAGING_CAPACITY_READY wraps=3 queued_copy_bytes=10752 "
+        "oversized_image_bytes=32768 gpu_owned_tail_preserved=1 readback_guards=2\n");
+    return valid;
+}
+
+int main(int argc, char** argv) {
+    const bool staging_only = argc == 2 && std::string_view{argv[1]} == "--staging-only";
     std::fprintf(stderr,"GRAPHICS_CONTRACT_START\n");
     auto path = std::filesystem::temp_directory_path() / ("lumen-graphics-contract-" + std::to_string(getpid()));
     Common::FS::InitializeUserPaths(path);
@@ -558,6 +705,12 @@ int main() {
         Frontend::WindowSDL window(320,240,&controllers,"Lumen graphics contract","graphics-contract");
         Vulkan::Instance instance(window,-1,false,false);
         std::fprintf(stderr,"GRAPHICS_CONTRACT_DEVICE_READY\n");
+        if (staging_only) {
+            Vulkan::Scheduler scheduler(instance);
+            if (!CheckImageStagingCapacity(instance, scheduler)) return 9;
+            std::puts("Production image staging wrap, oversized fallback and GPU ownership PASS");
+            return 0;
+        }
         EmulatorSettings.SetPipelineCacheEnabled(true);
         {
             Vulkan::DriverPipelineCache cache(instance);
@@ -584,6 +737,7 @@ int main() {
         }
         std::fprintf(stderr,"GRAPHICS_CONTRACT_PIPELINE_CACHE_READY\n");
         Vulkan::Scheduler scheduler(instance);
+        if (!CheckImageStagingCapacity(instance, scheduler)) return 9;
         if (!CheckGpuPageWatches(instance, scheduler)) return 8;
         VideoCore::BlitHelper blit(instance,scheduler);
         Vulkan::Swapchain swapchain(instance,window);
@@ -626,7 +780,10 @@ int main() {
             command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
                                     vk::PipelineStageFlagBits::eAllCommands,
                                     vk::DependencyFlagBits::eByRegion,{}, {},barrier);
-            Vulkan::SubmitInfo submit{};submit.AddWait(swapchain.GetImageAcquiredSemaphore());submit.AddSignal(swapchain.GetPresentReadySemaphore());
+            Vulkan::SubmitInfo submit{};
+            submit.AddWait(swapchain.GetImageAcquiredSemaphore(),
+                           vk::PipelineStageFlagBits::eColorAttachmentOutput);
+            submit.AddSignal(swapchain.GetPresentReadySemaphore());
             scheduler.Flush(submit);
             if (!swapchain.Present()) return 4;
             scheduler.Finish();

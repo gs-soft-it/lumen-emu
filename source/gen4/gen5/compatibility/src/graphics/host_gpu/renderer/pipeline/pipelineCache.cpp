@@ -208,6 +208,7 @@ std::size_t PipelineCache::GraphicsPipelineKeyHash::operator()(const GraphicsPip
 	for (uint32_t i = 0; i < key.vertex_input.attribute_count; i++) {
 		PipelineKeyHash::Mix(hash, key.vertex_input.attributes[i].offset);
 		PipelineKeyHash::Mix(hash, key.vertex_input.attributes[i].binding);
+		PipelineKeyHash::Mix(hash, key.vertex_input.attributes[i].format);
 	}
 	PipelineKeyHash::Mix(hash, XXH3_64bits(&key.static_params, sizeof(key.static_params)));
 	return hash;
@@ -437,6 +438,7 @@ struct PipelineCache::ProgramCache {
 				if (entry == programs.end()) ShaderRecompiler::RefreshShaderSource(*current, runtime);
 				translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
 				translated.program.source_reads = current->reads;
+				translated.program.info.reads_queue_id |= current->call_targets.info.reads_queue_id;
 			} else {
 				translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
 			}
@@ -465,19 +467,16 @@ struct PipelineCache::ProgramCache {
 		input_info.stage = {.program = &permutation.program, .resources = &entry->second.resources};
 		permutation.program.bindings.AdvancePushData(push_data_cursor);
 
-		std::array<size_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> counts {};
-		for (const auto& [key, source]: programs) {
-			counts[static_cast<size_t>(key.stage)] += source.permutations.size();
-		}
+		++compiled_counts[static_cast<size_t>(entry->first.stage)];
 		// Guest geometry shaders are compiled through the host mesh stage.
 		std::printf("Shaders: VS %zu | PS %zu | CS %zu | GS %zu | LS %zu | HS %zu | TES %zu\n",
-		            counts[static_cast<size_t>(ShaderType::Vertex)],
-		            counts[static_cast<size_t>(ShaderType::Pixel)],
-		            counts[static_cast<size_t>(ShaderType::Compute)],
-		            counts[static_cast<size_t>(ShaderType::Mesh)],
-		            counts[static_cast<size_t>(ShaderType::Local)],
-		            counts[static_cast<size_t>(ShaderType::TessellationControl)],
-		            counts[static_cast<size_t>(ShaderType::TessellationEvaluation)]);
+		            compiled_counts[static_cast<size_t>(ShaderType::Vertex)],
+		            compiled_counts[static_cast<size_t>(ShaderType::Pixel)],
+		            compiled_counts[static_cast<size_t>(ShaderType::Compute)],
+		            compiled_counts[static_cast<size_t>(ShaderType::Mesh)],
+		            compiled_counts[static_cast<size_t>(ShaderType::Local)],
+		            compiled_counts[static_cast<size_t>(ShaderType::TessellationControl)],
+		            compiled_counts[static_cast<size_t>(ShaderType::TessellationEvaluation)]);
 		return permutation.handle;
 	}
 
@@ -493,6 +492,7 @@ struct PipelineCache::ProgramCache {
 		}
 	}
 
+	std::array<size_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> compiled_counts {};
 	std::unordered_map<ProgramKey, SourceEntry, ProgramKeyHash> programs;
 	ProgramKey                                                  lookup_key;
 	vk::Device                                                  device;
@@ -800,7 +800,10 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	input_info.lds_storage = input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
 	uint32_t          push_data_cursor = 0;
-	return m_program_cache->Get(params, input_info, push_data_cursor);
+	const auto module = m_program_cache->Get(params, input_info, push_data_cursor);
+	// A graphics queue module can also serve async compute unless it consumed HW_ID2.
+	EXIT_NOT_IMPLEMENTED(module && input_info.async_compute && input_info.stage.program->info.reads_queue_id);
+	return module;
 }
 
 bool PipelineStaticParameters::operator==(const PipelineStaticParameters& other) const noexcept {
@@ -963,12 +966,9 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 		EXIT("Pipeline: sample-rate shading is required but unsupported by the host\n");
 	}
 	const bool rect_list = Prospero::IsRectList(command.GetUserConfig().GetPrimType());
-	static_params.cull_back  = !rect_list && mc.cull_back;
-	static_params.cull_front = !rect_list && mc.cull_front;
-	static_params.face       = mc.face;
 	static_params.provoking_vtx_last = mc.provoking_vtx_last;
 	static_params.polygon_mode =
-	    ResolvePolygonMode(mc, static_params.cull_front, static_params.cull_back);
+	    ResolvePolygonMode(mc, !rect_list && mc.cull_front, !rect_list && mc.cull_back);
 
 	if (vs_input_info.stage.program->stage != ShaderType::Mesh) {
 		EXIT_IF(vs_input_info.buffers_num < 0 ||
@@ -986,6 +986,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 			const auto binding = vs_input_info.resources_dst[attribute].buffer_index;
 			EXIT_IF(binding < 0 || binding >= vs_input_info.buffers_num);
 			key.vertex_input.attributes[attribute] = {
+			    .format = vs_input_info.resources[attribute].RawFormat(),
 			    .offset = static_cast<uint32_t>(vs_input_info.resources[attribute].Base48() -
 			                                    vs_input_info.buffers[binding].addr),
 			    .binding = static_cast<uint8_t>(binding),

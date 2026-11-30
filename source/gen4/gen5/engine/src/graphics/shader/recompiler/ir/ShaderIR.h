@@ -166,6 +166,9 @@ struct ImageResource {
 	bool                          atomic            = false;
 	bool                          atomic64          = false;
 	bool                          unfiltered_access_only = true;
+	bool                          filtered_sample_only = true;
+	bool                          sampler_min_lod = false;
+	uint32_t                      min_lod_group = UINT32_MAX;
 	bool                          depth_compare     = false;
 	bool                          cube              = false;
 	// Capability fallback: no shader access may reach the replacement descriptor.
@@ -198,6 +201,7 @@ struct SamplerResource {
 	uint32_t first_use_pc          = 0;
 	// Native filtering/border variants share the original sampler's runtime descriptor.
 	uint32_t snapshot_index        = 0;
+	uint32_t image_min_lod_source  = UINT32_MAX;
 	uint32_t indirect_root = NoIndirectSampler;
 	uint32_t indirect_mapping_offset = 0;
 	uint32_t indirect_search_iterations = 0;
@@ -247,6 +251,7 @@ enum class StageInputKind {
 	LocalInvocationId,
 	LocalInvocationIndex,
 	GlobalInvocationId,
+	HelperInvocation,
 	Parameter,
 };
 
@@ -513,6 +518,7 @@ struct ShaderInfo {
 	int32_t                          vertex_offset_sgpr = -1;
 	int32_t                          instance_offset_sgpr = -1;
 	bool                            has_bitwise_xor               = false;
+	bool                            reads_queue_id                = false;
 	bool                            uses_dma                      = false;
 	bool                            uses_swizzle                  = false;
 	bool                            uses_lds                      = false;

@@ -15,6 +15,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 PIN = "f2b679f6028ce1c38875233aecfcf5d3f8ebecec"
@@ -77,6 +78,8 @@ def verify(args):
     require(preparer.PIN == PIN, "Darwin preparer changed its expected FEX pin")
     identity = {"schema": 1, "pin": PIN, "submodules": preparer.SUBMODULES,
                 "darwin_patch_sha256": digest(preparer_path.with_name("fex-f2b679f-darwin.patch")),
+                "ios_patch_sha256": digest(preparer_path.with_name("fex-f2b679f-ios-jit-callback.patch")),
+                "ios_debugger_patch_sha256": digest(preparer_path.with_name("fex-f2b679f-ios-debugger-jit.patch")),
                 "preparer_sha256": digest(preparer_path)}
     require(manifest["identity"] == identity, "Darwin overlay identity differs from the selected pin/patch")
     require(capture("git", "-C", str(source), "remote", "get-url", "origin") ==
@@ -174,13 +177,50 @@ def verify(args):
                 "executable imports an external Vulkan implementation")
         msl_units = [unit for unit in units if unit.name == "spirv_msl.cpp"]
         require(len(msl_units) == 1, "expected exactly one SPIRV-Cross MSL compiler")
-        msl_source = msl_units[0].parent
+        glsl_units = [unit for unit in units if unit.name == "spirv_glsl.cpp"]
+        require(len(glsl_units) == 1, "expected exactly one pinned SPIRV-Cross GLSL compiler")
+        msl_source = glsl_units[0].parent
         require(capture("git", "-C", str(msl_source), "rev-parse", "HEAD") == MSL_PIN,
                 "SPIRV-Cross MSL revision differs from the shared Metal pin")
         require(not capture("git", "-C", str(msl_source), "status", "--porcelain", "--untracked-files=all"),
                 "SPIRV-Cross MSL checkout has local changes")
+        msl_patch = repository / "source/3rdparty/spirv_cross_msl_buffer_alias_arrays.patch"
+        mesh_patch = repository / "source/3rdparty/spirv_cross_msl_mesh_clip.patch"
+        mesh_lane_patch = repository / "source/3rdparty/spirv_cross_msl_mesh_lane.patch"
+        fragment_fence_patch = repository / "source/3rdparty/spirv_cross_msl_fragment_fence.patch"
+        masked_mesh_patch = repository / "source/3rdparty/spirv_cross_msl_masked_mesh_output.patch"
+        cfg_patch = repository / "source/3rdparty/spirv_cross_cfg_postorder.patch"
+        cfg_units = [unit for unit in units if unit.name == "spirv_cfg.cpp"]
+        require(len(cfg_units) == 1 and cfg_units[0].is_relative_to(build),
+                "expected one build-local SPIRV-Cross CFG implementation")
+        require(msl_units[0].is_relative_to(build), "SPIRV-Cross MSL overlay is outside this build")
+        with tempfile.TemporaryDirectory() as directory:
+            cfg_expected = Path(directory) / "spirv_cfg.cpp"
+            capture("patch", "-s", "-o", str(cfg_expected), str(msl_source / cfg_expected.name),
+                    "-i", str(cfg_patch))
+            require(digest(cfg_expected) == digest(cfg_units[0]), "SPIRV-Cross CFG patch differs from compiled source")
+            expected = Path(directory) / "spirv_msl.cpp"
+            capture("patch", "-s", "-o", str(expected), str(msl_source / expected.name),
+                    "-i", str(msl_patch))
+            mesh_expected = Path(directory) / "mesh.cpp"
+            capture("patch", "-s", "-o", str(mesh_expected), str(expected), "-i", str(mesh_patch))
+            lane_expected = Path(directory) / "lane.cpp"
+            capture("patch", "-s", "-o", str(lane_expected), str(mesh_expected), "-i", str(mesh_lane_patch))
+            fence_expected = Path(directory) / "fence.cpp"
+            capture("patch", "-s", "-o", str(fence_expected), str(lane_expected), "-i", str(fragment_fence_patch))
+            masked_expected = Path(directory) / "masked-mesh.cpp"
+            capture("patch", "-s", "-o", str(masked_expected), str(fence_expected), "-i", str(masked_mesh_patch))
+            require(digest(masked_expected) == digest(msl_units[0]),
+                    "compiled SPIRV-Cross MSL differs from the pinned and patched source")
         graphics = {"backend": "native-metal", "native_metal": True,
                     "spirv_cross_msl_pin": MSL_PIN, "spirv_cross_msl_source": str(msl_source),
+                    "spirv_cross_msl_patch_sha256": digest(msl_patch),
+                    "spirv_cross_msl_mesh_patch_sha256": digest(mesh_patch),
+                    "spirv_cross_msl_mesh_lane_patch_sha256": digest(mesh_lane_patch),
+                    "spirv_cross_msl_fragment_fence_patch_sha256": digest(fragment_fence_patch),
+                    "spirv_cross_msl_masked_mesh_patch_sha256": digest(masked_mesh_patch),
+                    "spirv_cross_cfg_patch_sha256": digest(cfg_patch),
+                    "spirv_cross_msl_compiled_sha256": digest(msl_units[0]),
                     "dynamic_imports": imports}
     fex_objects = [output for output in compiled if "FEXCore_object.dir" in str(output)]
     require(fex_objects, "no FEXCore object compilation found")

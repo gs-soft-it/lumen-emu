@@ -280,7 +280,8 @@ void EmitContext::DefineAmdPerVertexAttribs() {
     }
     for (s32 i = 0; i < runtime_info.fs_info.num_inputs; i++) {
         const auto& input = runtime_info.fs_info.inputs[i];
-        if (input.IsDefault() || info.fs_interpolation[i].primary != Qualifier::PerVertex) {
+        if (input.IsDefault() || !info.loads.GetAny(IR::Attribute::Param0 + i) ||
+            info.fs_interpolation[i].primary != Qualifier::PerVertex) {
             continue;
         }
         auto& param = input_params[i];
@@ -313,7 +314,9 @@ void EmitContext::DefineInputs() {
     if (info.uses_lane_id) {
         subgroup_local_invocation_id = DefineVariable(
             U32[1], spv::BuiltIn::SubgroupLocalInvocationId, spv::StorageClass::Input);
-        Decorate(subgroup_local_invocation_id, spv::Decoration::Flat);
+        if (l_stage == LogicalStage::Fragment) {
+            Decorate(subgroup_local_invocation_id, spv::Decoration::Flat);
+        }
     }
     switch (l_stage) {
     case LogicalStage::Vertex: {
@@ -331,6 +334,9 @@ void EmitContext::DefineInputs() {
         }
         for (const auto& attrib : fetch_shader->attributes) {
             ASSERT(attrib.semantic < IR::NumParams);
+            if (!info.loads.GetAny(IR::Attribute::Param0 + attrib.semantic)) {
+                continue;
+            }
             const auto sharp = attrib.GetSharp(info);
             const Id type{GetAttributeType(*this, sharp.GetNumberFmt())[4]};
             Id id{DefineInput(type, attrib.semantic)};
@@ -419,6 +425,9 @@ void EmitContext::DefineInputs() {
                 continue;
             }
             const IR::Attribute param = IR::Attribute::Param0 + i;
+            if (!info.loads.GetAny(param)) {
+                continue;
+            }
             const u32 num_components = info.loads.NumComponents(param);
             const auto [primary, auxiliary] = info.fs_interpolation[i];
             const Id type = F32[num_components];
@@ -775,6 +784,15 @@ void EmitContext::DefinePushDataBlock() {
 
 EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_storage, bool is_written, u32 elem_shift,
                                                  BufferType buffer_type, Id data_type) {
+    // Arithmetic Int8/Int16 support does not imply narrow uniform-buffer
+    // storage. Request only the capability of this emitted buffer class.
+    if (data_type.value == U8.value) {
+        AddCapability(is_storage ? spv::Capability::StorageBuffer8BitAccess
+                                 : spv::Capability::UniformAndStorageBuffer8BitAccess);
+    } else if (data_type.value == U16.value) {
+        AddCapability(is_storage ? spv::Capability::StorageBuffer16BitAccess
+                                 : spv::Capability::UniformAndStorageBuffer16BitAccess);
+    }
     // Define array type.
     const Id max_num_items = ConstU32(u32(profile.max_ubo_size) >> elem_shift);
     const Id record_array_type{is_storage ? TypeRuntimeArray(data_type)
@@ -959,7 +977,20 @@ Id ImageType(EmitContext& ctx, const ImageResource& desc, Id sampled_type) {
     case AmdGpu::ImageType::Color2DArray:
         return ctx.TypeImage(sampled_type, spv::Dim::Dim2D, false, true, false, sampled, format);
     case AmdGpu::ImageType::Color2DMsaa:
+        if (desc.is_written) {
+            ASSERT_MSG(ctx.profile.supports_storage_image_multisample,
+                       "Multisampled storage images are unavailable on this device");
+            ctx.AddCapability(spv::Capability::StorageImageMultisample);
+        }
         return ctx.TypeImage(sampled_type, spv::Dim::Dim2D, false, false, true, sampled, format);
+    case AmdGpu::ImageType::Color2DMsaaArray:
+        if (desc.is_written) {
+            ASSERT_MSG(ctx.profile.supports_storage_image_multisample,
+                       "Multisampled storage images are unavailable on this device");
+            ctx.AddCapability(spv::Capability::StorageImageMultisample);
+            ctx.AddCapability(spv::Capability::ImageMSArray);
+        }
+        return ctx.TypeImage(sampled_type, spv::Dim::Dim2D, false, true, true, sampled, format);
     case AmdGpu::ImageType::Color3D:
         return ctx.TypeImage(sampled_type, spv::Dim::Dim3D, false, false, false, sampled, format);
     default:
@@ -1021,9 +1052,14 @@ void EmitContext::DefineImagesAndSamplers() {
     }
     sampler_type = TypeSampler();
     sampler_pointer_type = TypePointer(spv::StorageClass::UniformConstant, sampler_type);
-    for (const auto& samp_desc : info.samplers) {
+    for (u32 slot = 0; slot < info.samplers.size(); ++slot) {
+        const u32 descriptor_binding = binding.unified++;
+        if (!info.IsSamplerUsed(slot)) {
+            samplers.emplace_back();
+            continue;
+        }
         const Id id{AddGlobalVariable(sampler_pointer_type, spv::StorageClass::UniformConstant)};
-        Decorate(id, spv::Decoration::Binding, binding.unified++);
+        Decorate(id, spv::Decoration::Binding, descriptor_binding);
         Decorate(id, spv::Decoration::DescriptorSet, 0U);
         Name(id, fmt::format("{}_{}{}", stage, "samp", samplers.size()));
         samplers.push_back(id);
@@ -1177,6 +1213,7 @@ Id EmitContext::DefineGetBdaPointer() {
     const auto caching_pagebits{
         Constant(U64, static_cast<u64>(VideoCore::BufferCache::CACHING_PAGEBITS))};
     const auto caching_pagemask{Constant(U64, VideoCore::BufferCache::CACHING_PAGESIZE - 1)};
+    const auto table_pointer_type{TypePointer(spv::StorageClass::PhysicalStorageBuffer, U64)};
 
     const auto func_type{TypeFunction(U64, U64)};
     const auto func{OpFunction(U64, spv::FunctionControlMask::MaskNone, func_type)};
@@ -1184,17 +1221,46 @@ Id EmitContext::DefineGetBdaPointer() {
     Name(func, "get_bda_pointer");
     AddLabel();
 
-    const auto fault_label{OpLabel()};
-    const auto available_label{OpLabel()};
-    const auto merge_label{OpLabel()};
-
-    // Get page BDA
+    // Physical pointers do not inherit descriptor robustness. Reject every
+    // address outside the table's full 40-bit guest window before loading it
+    // or indexing the fault bitmap; never truncate an invalid page to u32.
     const auto page{OpShiftRightLogical(U64, address, caching_pagebits)};
+    const auto in_range{OpULessThan(U1[1], page,
+        Constant(U64, VideoCore::BufferCache::CACHING_NUMPAGES))};
+    const auto safe_page{OpSelect(U64, in_range, page, u64_zero_value)};
+    const auto valid_page_label{OpLabel()};
+    const auto invalid_page_label{OpLabel()};
+    OpSelectionMerge(valid_page_label, spv::SelectionControlMask::MaskNone);
+    OpBranchConditional(in_range, valid_page_label, invalid_page_label);
+    AddLabel(invalid_page_label);
+    OpReturnValue(u64_zero_value);
+    AddLabel(valid_page_label);
+
     const auto page32{OpUConvert(U32[1], page)};
     const auto& bda_buffer{buffers[bda_pagetable_index]};
     const auto [bda_buffer_id, bda_pointer_type] = bda_buffer.Alias(PointerType::U64);
-    const auto bda_ptr{OpAccessChain(bda_pointer_type, bda_buffer_id, u32_zero_value, page32)};
-    const auto bda{OpLoad(U64, bda_ptr)};
+    // Only one address is bound as an SSBO, keeping its descriptor below the
+    // host's storage-buffer range limit without reducing guest coverage.
+    const auto root_ptr{OpAccessChain(bda_pointer_type, bda_buffer_id,
+                                      u32_zero_value, u32_zero_value)};
+    const auto root{OpLoad(U64, root_ptr)};
+    const auto valid_root_label{OpLabel()};
+    const auto invalid_root_label{OpLabel()};
+    const auto has_root{OpINotEqual(U1[1], root, u64_zero_value)};
+    OpSelectionMerge(valid_root_label, spv::SelectionControlMask::MaskNone);
+    OpBranchConditional(has_root, valid_root_label, invalid_root_label);
+    AddLabel(invalid_root_label);
+    OpReturnValue(u64_zero_value);
+    AddLabel(valid_root_label);
+
+    const auto entry_offset{OpShiftLeftLogical(U64, safe_page, Constant(U64, u64{3}))};
+    const auto entry_address{OpIAdd(U64, root, entry_offset)};
+    const auto entry_ptr{OpConvertUToPtr(table_pointer_type, entry_address)};
+    const auto bda{OpLoad(U64, entry_ptr, spv::MemoryAccessMask::Aligned, 8U)};
+
+    const auto fault_label{OpLabel()};
+    const auto available_label{OpLabel()};
+    const auto merge_label{OpLabel()};
 
     // Check if page is GPU cached
     const auto is_fault{OpIEqual(U1[1], bda, u64_zero_value)};

@@ -21,6 +21,7 @@ class VkCtxScope;
 namespace Vulkan {
 
 class Instance;
+struct MobileColorTarget;
 
 struct RenderAttachment {
     vk::ImageView image_view;
@@ -45,6 +46,8 @@ struct RenderState {
     u16 height;
     u16 num_layers;
     u16 num_color_attachments;
+    vk::AttachmentStoreOp depth_store = vk::AttachmentStoreOp::eStore;
+    vk::AttachmentStoreOp stencil_store = vk::AttachmentStoreOp::eStore;
 
     bool operator==(const RenderState& other) const noexcept {
         return std::memcmp(this, &other, sizeof(RenderState)) == 0;
@@ -55,14 +58,16 @@ static_assert(std::has_unique_object_representations_v<RenderState>);
 struct SubmitInfo {
     std::array<vk::Semaphore, 3> wait_semas;
     std::array<u64, 3> wait_ticks;
+    std::array<vk::PipelineStageFlags, 3> wait_stages;
     std::array<vk::Semaphore, 3> signal_semas;
     std::array<u64, 3> signal_ticks;
     vk::Fence fence;
     u32 num_wait_semas;
     u32 num_signal_semas;
 
-    void AddWait(vk::Semaphore semaphore, u64 tick = 1) {
+    void AddWait(vk::Semaphore semaphore, vk::PipelineStageFlags stages, u64 tick = 1) {
         wait_semas[num_wait_semas] = semaphore;
+        wait_stages[num_wait_semas] = stages;
         wait_ticks[num_wait_semas++] = tick;
     }
 
@@ -384,6 +389,8 @@ public:
     /// Starts a new rendering scope with provided state.
     void BeginRendering(const RenderState& new_state);
 
+    bool TryScaleColorPass(RenderState& state, vk::Image target, vk::Format format);
+
     /// Ends current rendering scope.
     void EndRendering();
 
@@ -441,6 +448,7 @@ public:
     static std::mutex submit_mutex;
 
 private:
+    void PublishMobileColorTarget();
     void AllocateWorkerCommandBuffers();
 
     void SubmitExecution(SubmitInfo& info);
@@ -466,6 +474,9 @@ private:
     std::condition_variable_any priority_pending_ops_cv;
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
+    std::shared_ptr<MobileColorTarget> mobile_target;
+    vk::Image mobile_destination{};
+    vk::Extent2D mobile_destination_extent{};
     bool is_rendering = false;
     u32 pending_commands{};
     tracy::VkCtxScope* profiler_scope{};

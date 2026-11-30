@@ -326,3 +326,4 @@ void LumenAndroidVulkanUnloadObject(void* object) {
 }
 
 const char* LumenAndroidVulkanDriverError() { return last_error; }
+bool LumenAndroidVulkanIsSystemDriver() { return configured && !custom_loader; }

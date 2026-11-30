@@ -26,9 +26,7 @@
 #include <vector>
 #include <fmt/format.h>
 #include <magic_enum.hpp>
-#if defined(LUMEN_IOS_FEX_MODULE)
-#include "../../../../frontend/ios/RuntimeDefaults.h"
-#endif
+#include "gen4/gen5/desktop/ManagedLaunch.h"
 
 using namespace Common;
 using namespace Emulator;
@@ -221,7 +219,8 @@ static bool ParseUserId(const std::string& value, int32_t& out) {
 	return true;
 }
 
-static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_help) {
+static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_help,
+                      Lumen::Gen5::Desktop::Launch* managed = nullptr) {
 	show_help = false;
 #if defined(LUMEN_PS5_FEXCORE)
 	bool cpu_translator_seen = false;
@@ -297,6 +296,15 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 			return false;
 		}
 
+#if defined(__APPLE__) && defined(LUMEN_PS5_DIRECT_FEX) && !defined(LUMEN_IOS_FEX_MODULE)
+		if (arg == "--eboot-sha256" || arg == "--param-sha256" || arg == "--event-token") {
+			if (managed == nullptr || !managed->Set(arg, value)) {
+				std::printf("invalid or repeated managed launch option: %s\n", arg.c_str());
+				return false;
+			}
+			continue;
+		}
+#endif
 		if (arg == "--cpu-translator") {
 #if defined(LUMEN_PS5_FEXCORE)
 			if (cpu_translator_seen) {
@@ -511,6 +519,10 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		options.config.vulkan_validation_enabled = true;
 	}
 
+	if (managed != nullptr && managed->Enabled() && !managed->Complete()) {
+		std::printf("managed launch requires both SHA-256 digests and an event token\n");
+		return false;
+	}
 	return show_help || (!options.app0_dir.empty() && !options.elf.empty());
 }
 
@@ -544,6 +556,7 @@ static int Main(int argc, char* argv[]) {
 #endif
 
 	RunOptions options;
+	Lumen::Gen5::Desktop::Launch managed;
 	bool       show_help = false;
 
 	if (argc < 2) {
@@ -551,7 +564,8 @@ static int Main(int argc, char* argv[]) {
 		return 0;
 	}
 
-	if (!ParseArgs(argc, argv, options, show_help)) {
+	if (!ParseArgs(argc, argv, options, show_help, &managed)) {
+		managed.Event("PREFLIGHT_FAILED");
 		PrintUsage();
 		return 1;
 	}
@@ -570,19 +584,24 @@ static int Main(int argc, char* argv[]) {
 		}
 	}
 #endif
-	if (!InitializeCpuHost()) return 1;
+	if (!managed.Validate(options.app0_dir)) return 1;
+	if (!InitializeCpuHost()) {
+		managed.Event("SCRIPT_ERROR");
+		return 1;
+	}
+	managed.Event("STARTING");
 	Run(options);
+	managed.Event("FINISHED");
 
 	return 0;
 }
 
 #if defined(LUMEN_IOS_FEX_MODULE)
 
-int LumenIOSGen5Run(const char* root) {
+int LumenIOSGen5Run(const char* root, uint32_t width, uint32_t height) {
 	std::vector<std::string> args {"LumenPS5Runtime", "--game", root,
 	    "--cpu-translator", "fex", "--upstream-import-fallback", "--present-mode", "Fifo",
-	    "--screen-width", std::to_string(LumenIOSStandardRuntimeWidth),
-	    "--screen-height", std::to_string(LumenIOSStandardRuntimeHeight)};
+	    "--screen-width", std::to_string(width), "--screen-height", std::to_string(height)};
 	std::vector<char*> argv;
 	for (auto& arg: args) argv.push_back(arg.data());
 	return Main(static_cast<int>(argv.size()), argv.data());

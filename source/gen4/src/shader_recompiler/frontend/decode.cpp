@@ -112,7 +112,12 @@ GcnInst GcnDecodeContext::decodeInstruction(GcnCodeSlice& code) {
     const uint32_t token = code.at(0);
 
     InstEncoding encoding = GetInstructionEncoding(token);
-    ASSERT_MSG(encoding != InstEncoding::ILLEGAL, "illegal encoding: {:#x}", token);
+    ASSERT_MSG(encoding != InstEncoding::ILLEGAL,
+               "illegal encoding: {:#x} base={:#x} current={:#x} end={:#x} offset={:#x}",
+               token, reinterpret_cast<uintptr_t>(code.Begin()),
+               reinterpret_cast<uintptr_t>(code.Current()), reinterpret_cast<uintptr_t>(code.End()),
+               reinterpret_cast<uintptr_t>(code.Current()) -
+                   reinterpret_cast<uintptr_t>(code.Begin()));
     uint32_t encodingLen = getEncodingLength(encoding);
 
     // Clear the instruction

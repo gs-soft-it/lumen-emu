@@ -10,6 +10,10 @@ namespace Libs::Graphics {
 
 [[nodiscard]] uint64_t GetPresentedGuestFrameCount() noexcept;
 
+// Optional diagnostics for guest flip requests and pre-overlay video frames.
+[[nodiscard]] const char* GuestFlipTraceDirectory() noexcept;
+[[nodiscard]] bool TraceGuestFlip(uint64_t number) noexcept;
+
 class CommandBuffer;
 class RenderContext;
 struct ImageInfo;

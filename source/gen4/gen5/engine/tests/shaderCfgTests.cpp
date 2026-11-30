@@ -55,6 +55,7 @@
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <cerrno>
+#include <pthread.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -5585,6 +5586,40 @@ void TestNewShaderRecompilerScalarMemoryBindingDomains() {
             ShaderRecompiler::IR::ResourceKind::ScalarBuffer) == 1u,
         "descriptor scalar load did not remain a live typed buffer operation");
   CheckSpirvBinaryValidates(buffer.spirv);
+
+  // A V# read at a dynamic SRT offset is evaluated on the host and leaves no
+  // GPU address load behind.
+  const uint32_t dynamic_shader[] = {
+      EncodeSmem0(0x02, 12, 4),
+      0u, // s_load_dwordx4 s[12:15], s[8:9], s0
+      EncodeSmem0(0x08, 16, 6),
+      125u << 25u, // s_buffer_load_dword s16, s[12:15], 0x0
+      EncodeVop1(0x01, 0, 16),
+      EncodeExp0(0x00, 0x1),
+      EncodeExp1(0, 0, 0, 0),
+      EncodeSopp(0x01),
+  };
+  std::array<uint32_t, 8> table{};
+  table[4] = 0x2000u;
+  table[6] = 4u;
+  const auto table_address = reinterpret_cast<uint64_t>(table.data());
+  std::array<uint32_t, 12> dynamic_user_data{};
+  dynamic_user_data[0] = 16u;
+  dynamic_user_data[8] = static_cast<uint32_t>(table_address);
+  dynamic_user_data[9] = static_cast<uint32_t>(table_address >> 32u);
+
+  auto dynamic_options = MakeCompileOptions(ShaderType::Pixel);
+  dynamic_options.user_data = dynamic_user_data;
+
+  auto dynamic = RecompileForTest(dynamic_shader, dynamic_options);
+  const auto& dynamic_counts = dynamic.program.bindings.descriptor_counts;
+  Check(dynamic.program.info.buffers.size() == 1u &&
+            dynamic.program.info.buffers[0].live &&
+            !dynamic.program.info.uses_dma &&
+            dynamic_counts[static_cast<size_t>(BindingKind::Buffers)] == 1 &&
+            dynamic_counts[static_cast<size_t>(BindingKind::BdaPagetable)] == 0,
+        "host-evaluated dynamic V# read kept the DMA domain");
+  CheckSpirvBinaryValidates(dynamic.spirv);
 }
 
 void TestNewShaderRecompilerImageQueryTranslation() {
@@ -6945,6 +6980,69 @@ void TestPerspectiveSampleInputs() {
   }
 }
 
+void TestSingleSamplePerspectiveInputs() {
+  // Exercise centroid, sample, and their combinations with ordinary center I/J.
+  // An unknown count and 4x must keep the explicit evaluation locations, while
+  // 1x uses the mathematically identical center without Metal pull interpolation.
+  for (const uint32_t inputs : {1u, 3u, 4u, 5u, 6u, 7u}) {
+    const auto last = 2u * (std::popcount(inputs) - 1u);
+    std::vector<uint32_t> shader;
+    if (inputs == 7u) {
+      shader = {EncodeVop2(0x03, 6, 256, 2), EncodeVop2(0x03, 7, 257, 3)};
+    }
+    const auto first = inputs == 7u ? 6u : 0u;
+    shader.insert(shader.end(), {EncodeExp0(0x00, 0xf),
+                                 EncodeExp1(first, first + 1u, last, last + 1u),
+                                 EncodeSopp(0x01)});
+    HW::PixelShaderInfo regs{};
+    regs.ps_regs.data_addr = reinterpret_cast<uint64_t>(shader.data());
+    ShaderMappedData mapped{};
+    mapped.code_size_bytes = shader.size() * sizeof(uint32_t);
+    ShaderMapUserData(regs.ps_regs.data_addr, mapped);
+    HW::ShaderRegisters sh{};
+    sh.ps_input_ena = sh.ps_input_addr = inputs;
+    sh.m_cbShaderMask = 0xf;
+    const std::array<Prospero::ColorComponentMapping, 8> mappings{};
+    ShaderPixelInputInfo pixel{};
+    (void)PrepareProgram(regs, sh, mappings, pixel);
+    auto options = MakeCompileOptions(ShaderType::Pixel);
+    options.input_info.pixel = &pixel;
+    const auto unknown_key = MakeStageStaticKey(pixel);
+    const auto unknown = RecompileForTest(shader, options);
+    Check(SpirvContainsCapability(unknown.spirv, 52u),
+          "unknown sample count unexpectedly specialized perspective interpolation");
+
+    pixel.rasterization_samples = 4;
+    const auto multisample_key = MakeStageStaticKey(pixel);
+    Check(multisample_key != unknown_key,
+          "known multisample count aliases an unknown count in the pixel shader key");
+    const auto multisample = RecompileForTest(shader, options);
+    Check(multisample.spirv == unknown.spirv,
+          "multisample perspective interpolation changed its evaluation location");
+    CheckSpirvBinaryValidates(multisample.spirv);
+
+    pixel.rasterization_samples = 1;
+    const auto single_key = MakeStageStaticKey(pixel);
+    Check(single_key != unknown_key && single_key != multisample_key,
+          "single-sample perspective specialization aliases another shader key");
+    const auto single = RecompileForTest(shader, options);
+    const auto source = DisassembleSpirvBinary(single.spirv);
+    Check(!SpirvContainsCapability(single.spirv, 52u) &&
+              source.find("InterpolateAt") == std::string::npos &&
+              !SpirvHasDecorationValue(single.spirv, 11u, 18u),
+          "single-sample perspective inputs still require pull/sample interpolation");
+    Check(SpirvHasDecorationValue(single.spirv, 11u, 5286u) &&
+              SpirvSourceHasInstructionUsing(source, "OpAccessChain",
+                                            "gl_BaryCoordKHR %uint_1") &&
+              SpirvSourceHasInstructionUsing(source, "OpAccessChain",
+                                            "gl_BaryCoordKHR %uint_2") &&
+              !SpirvSourceHasInstructionUsing(source, "OpAccessChain",
+                                             "gl_BaryCoordKHR %uint_0"),
+          "single-sample perspective I/J did not retain center Y/Z barycentrics");
+    CheckSpirvBinaryValidates(single.spirv);
+  }
+}
+
 void TestPsInputCountRegisterDecode() {
   HW::Context context;
   // NUM_INTERP is 3 while bit 14 is an independent control flag that must be
@@ -6955,6 +7053,91 @@ void TestPsInputCountRegisterDecode() {
         "SPI_PS_IN_CONTROL flags were not preserved");
   Check((ps_in_control & 0x3fu) == 3,
         "SPI_PS_IN_CONTROL NUM_INTERP decoding failed");
+}
+
+void TestSampledViewFloorPartition() {
+  using namespace ShaderRecompiler::IR;
+  const auto check = [](uint32_t second_opcode, bool mixed_filter) {
+    const uint32_t shader[] = {
+        EncodeMimg0(0x20, 1), EncodeMimg1(4, 0, 4, 0),
+        EncodeMimg0(second_opcode, 1), EncodeMimg1(5, 2, 4, 0),
+        EncodeExp0(0, 3), EncodeExp1(4, 5, 0, 0), EncodeSopp(0x01),
+    };
+    std::array<uint32_t, 32> sgpr{};
+    for (const size_t base : {0u, 8u}) {
+      sgpr[base] = 0x10000u + base * 4096u;
+      sgpr[base + 1] = static_cast<uint32_t>(Prospero::BufferFormat::k32Float) << 20u;
+      sgpr[base + 2] = 15u | (63u << 14u);
+      sgpr[base + 3] = DstSel(4, 5, 6, 7) | (3u << 16u) |
+          (static_cast<uint32_t>(Prospero::TileMode::kStandard64KB) << 20u) |
+          (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u);
+      sgpr[base + 5] = 0x00700030u;
+    }
+    sgpr[17] = 0xfffu << 12u;
+    sgpr[18] = (1u << 26u) | (mixed_filter ? 1u << 20u : 0u);
+    auto options = MakeCompileOptions(ShaderType::Pixel);
+    options.user_data = sgpr;
+    auto translated = ShaderRecompiler::TranslateProgram(shader, options);
+    const auto plan = ExtractResourcePlan(translated.program);
+    Check(plan.info.images.size() == 2, "streaming fixture lost a texture descriptor");
+    auto materialize = [&](uint32_t first, uint32_t second) {
+      sgpr[1] = (sgpr[1] & ~(0xfffu << 8u)) | (first << 8u);
+      sgpr[9] = (sgpr[9] & ~(0xfffu << 8u)) | (second << 8u);
+      SrtRuntime runtime{.user_data = sgpr, .shader_image_view_min_lod = true};
+      ResourceSnapshot snapshot;
+      ResourceSpecialization spec;
+      Check(MaterializeResources(plan, runtime, snapshot, spec), "sampled floor materialization failed");
+      return spec;
+    };
+    if (mixed_filter) {
+      const auto mixed = materialize(0, 256);
+      Check(mixed.images[0].min_lod_group == UINT32_MAX && mixed.images[1].min_lod_group == UINT32_MAX,
+            "mixed magnification/minification filters with an undecidable lambda were admitted");
+    } else if (second_opcode == 0x20) {
+      const auto split = materialize(0, 256);
+      Check(split.images[0].min_lod_group == 0 && split.images[1].min_lod_group == 1,
+            "the same guest sampler did not split for two distinct view floors");
+      Check(split == materialize(0, 512), "a new numeric floor changed an unchanged shader binding partition");
+      const auto shared = materialize(256, 256);
+      Check(shared.images[0].min_lod_group == 0 && shared.images[1].min_lod_group == 0 &&
+                shared == materialize(0, 0) && shared != split,
+            "equal floors did not retain one sampler or invalidate a formerly split binding");
+    } else {
+      const auto unavailable = materialize(0, 256);
+      Check(unavailable.images[1].min_lod_group == UINT32_MAX,
+            "an integer-coordinate or gather access incorrectly delegated the view floor to a sampler");
+    }
+  };
+  check(0x20, false);
+  check(0x20, true);
+  check(0x00, false);
+  check(0x47, false);
+}
+
+void TestPixelWaveCounterStartsWithCoveredFragments() {
+  using ShaderRecompiler::IR::StageInputKind;
+  const uint32_t shader[] = {
+      EncodeSMovB32(124, 160),                // m0 = 32-byte GDS region
+      EncodeDs0(0x3e, 20) | (1u << 17u),     // ds_append v0, gds offset:20
+      EncodeDs1(0, 0, 0),
+      EncodeExp0(0, 1), EncodeExp1(0, 0, 0, 0), EncodeSopp(0x01),
+  };
+  auto result = RecompileForTest(shader, MakeCompileOptions(ShaderType::Pixel));
+  CheckSpirvBinaryValidates(result.spirv);
+  Check(ProgramHasInput(result.program, StageInputKind::HelperInvocation),
+        "fragment wave counter used a helper-capable initial EXEC");
+  const auto source = DisassembleSpirvBinary(result.spirv);
+  Check(source.find("BuiltIn HelperInvocation") != std::string::npos &&
+            source.find("OpAtomicIAdd") != std::string::npos &&
+            source.find("OpGroupNonUniformBallot") != std::string::npos,
+        "fragment wave counter did not derive the atomic leader from fragment coverage");
+  std::istringstream lines(source);
+  for (std::string line; std::getline(lines, line);) {
+    if (line.find("OpGroupNonUniformBallot ") != std::string::npos) {
+      Check(line.find("%true") == std::string::npos,
+            "wave counter voted with an unconditional helper-inclusive predicate");
+    }
+  }
 }
 
 void TestPixelAncillaryLayerInput() {
@@ -7051,6 +7234,8 @@ void TestPixelAncillaryLayerInput() {
         "unused ancillary input changed the module requirements");
 
   shader[1] = EncodeVop3Word1(5 + 256, 128 + 8, 128 + 4);
+  // A guest read of the ancillary sample index still needs SampleId at 1x.
+  pixel.rasterization_samples = 1;
   auto sample_result = RecompileForTest(shader, options);
   Check(ProgramHasInput(sample_result.program, StageInputKind::SampleId) &&
             ProgramHasInput(sample_result.program, StageInputKind::Layer) &&
@@ -9366,22 +9551,29 @@ void TestNativeScalarReadDescriptorPlanning() {
     auto options = MakeCompileOptions(ShaderType::Pixel);
     options.user_data = user_data;
     const auto result = RecompileForTest(shader, options, ReadHostTestMemory);
-    const auto expected = mode == 2u ? table : std::array<uint32_t, 4>{};
-    const bool correct_plan = !result.program.dispatcher_fallback &&
-        result.resources.buffers.size() == 1u &&
-        std::ranges::equal(result.resources.flattened_srt, expected);
-    if (!correct_plan) {
-      std::fprintf(stderr, "NativeScalarReadDescriptorPlanning: mode=%u fallback=%u buffers=%zu srt=",
-                   mode, unsigned(result.program.dispatcher_fallback), result.resources.buffers.size());
-      for (uint32_t word : result.resources.flattened_srt) std::fprintf(stderr, " %08x", word);
-      std::fprintf(stderr, " expected=");
-      for (uint32_t word : expected) std::fprintf(stderr, " %08x", word);
-      std::fprintf(stderr, "\n");
+    const bool active = mode == 2;
+    const auto expected = active ? table : std::array<uint32_t, 4>{};
+    Check(!result.program.dispatcher_fallback && result.resources.buffers.size() == 1,
+          "scalar descriptor planning lost the structured buffer read");
+    const auto &buffer = result.resources.buffers.front().dwords;
+    if (result.resources.flattened_srt.empty()) {
+      // A GPU-side descriptor read binds the table itself. The shader follows
+      // its VSharp through BDA only on the branch that actually reads it.
+      using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
+      const auto &counts = result.program.bindings.descriptor_counts;
+      Check(counts[size_t(Kind::FlattenedSrt)] == 0 &&
+                counts[size_t(Kind::Buffers)] == unsigned(active) &&
+                counts[size_t(Kind::BdaPagetable)] == unsigned(active) &&
+                counts[size_t(Kind::FaultBuffer)] == unsigned(active),
+            "GPU scalar descriptor path has unexpected table or BDA bindings");
+      const auto expected_table = active ? std::span{user_data}.first<4>() : std::span{expected};
+      Check(std::ranges::equal(expected_table, std::span{buffer}.first<4>()),
+            "GPU scalar descriptor path bound the wrong source table");
+    } else {
+      Check(std::ranges::equal(result.resources.flattened_srt, expected) &&
+                std::ranges::equal(expected, std::span{buffer}.first<4>()),
+            "host scalar descriptor path materialized the wrong buffer");
     }
-    Check(correct_plan,
-          "scalar descriptor planning retained an unrelated native execution mask");
-    Check(std::equal(expected.begin(), expected.end(), result.resources.buffers[0].dwords.begin()),
-          "scalar descriptor planning selected the wrong native resource");
     CheckSpirvBinaryValidates(result.spirv);
   }
 }
@@ -10252,6 +10444,44 @@ void TestNewShaderRecompilerCfgIrreducibleDispatcher() {
   CheckSpirvBinaryValidates(result.spirv);
 }
 
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+void TestNewShaderRecompilerCfgComponentsOfLongPath() {
+  using namespace ShaderRecompiler;
+  // Each s_branch to the next instruction ends a block, so the loop below spans blocks 1..path.
+  constexpr uint32_t path = 1024;
+  std::vector<uint32_t> shader(path, EncodeSopp(0x02, 0));
+  shader.push_back(EncodeSopp(0x04, 0u - path)); // s_cbranch_scc0 back to block 1
+  shader.push_back(EncodeSopp(0x01));            // s_endpgm
+  struct Build {
+    Decoder::Program decoded;
+    CFG::Graph graph;
+  } build;
+  Decoder::DecodeProgram(std::span{shader}, build.decoded);
+
+  // A 64 KiB stack holds far fewer host frames than the path has blocks.
+  pthread_attr_t attributes;
+  Check(pthread_attr_init(&attributes) == 0 &&
+            pthread_attr_setstacksize(&attributes, 64 * 1024) == 0,
+        "configure a small translation stack");
+  pthread_t thread;
+  Check(pthread_create(&thread, &attributes, [](void *opaque) -> void * {
+    auto &build = *static_cast<Build *>(opaque);
+    build.graph = CFG::BuildGraph(build.decoded);
+    return nullptr;
+  }, &build) == 0 && pthread_join(thread, nullptr) == 0,
+        "build the CFG on a 64 KiB stack");
+  pthread_attr_destroy(&attributes);
+
+  const auto &components = build.graph.components;
+  Check(components.size() == 3u &&
+            components[0].blocks == std::vector<uint32_t>{path + 1u} &&
+            components[1].blocks.size() == path &&
+            components[1].entry_blocks == std::vector<uint32_t>{1u} &&
+            components[2].blocks == std::vector<uint32_t>{0u},
+        "long block path lost its loop component or the completion order");
+}
+#endif
+
 void TestNewShaderRecompilerDispatcherSpillsU32x3() {
   using namespace ShaderRecompiler;
 
@@ -10758,6 +10988,38 @@ void TestNewShaderRecompilerBranchConditionForms() {
   }
 }
 
+void TestStageModuleCacheKeys() {
+  using F = Prospero::BufferFormat;
+  const auto key = [](F format) {
+    ShaderVertexInputInfo vertex{};
+    vertex.resources_num = 1;
+    vertex.resources[0].fields[3] = static_cast<uint32_t>(format) << 12u;
+    return MakeStageStaticKey(vertex);
+  };
+  Check(key(F::k8_8_8_8UInt) == key(F::k16_16_16_16UInt) &&
+            key(F::k8_8_8_8UNorm) == key(F::k32_32_32_32Float) &&
+            key(F::k8_8_8_8UInt) != key(F::k8_8_8_8SInt) &&
+            key(F::k8_8_8_8UInt) != key(F::k8_8UInt),
+        "vertex module key must preserve channel count and signedness across formats");
+
+  ShaderVertexInputInfo layout{};
+  layout.logical_stage = ShaderType::Local;
+  layout.tess = {.input_control_points = 3, .output_control_points = 3,
+                 .ls_stride = 32, .hs_stride = 48, .domain = 1, .partitioning = 2,
+                 .output_topology = 2};
+  const auto local = MakeStageStaticKey(layout);
+  layout.tess.hs_stride += 16;
+  Check(local == MakeStageStaticKey(layout), "local shader depends on hull output stride");
+  layout.tess.ls_stride += 16;
+  Check(local != MakeStageStaticKey(layout), "local shader lost its vertex stride");
+  layout.logical_stage = ShaderType::TessellationEvaluation;
+  const auto evaluation = MakeStageStaticKey(layout);
+  layout.tess.input_control_points++;
+  Check(evaluation == MakeStageStaticKey(layout), "evaluation shader depends on hull input count");
+  layout.tess.partitioning++;
+  Check(evaluation != MakeStageStaticKey(layout), "evaluation shader lost its partitioning");
+}
+
 void TestGraphicsComputeGetreg() {
   using namespace ShaderRecompiler;
   for (const auto [word, expected] : {std::pair{0xb96a1818u, 6u}, std::pair{0xb96a0a18u, 0u}}) {
@@ -10781,7 +11043,7 @@ void TestGraphicsComputeGetreg() {
           wrote_vcc = true;
         }
       }
-      Check(wrote_vcc, "GETREG did not write VCC_LO");
+      Check(wrote_vcc && program.info.reads_queue_id, "GETREG lost its VCC write or queue dependency");
     }
   }
   const uint32_t shader[] = {0xb96a1818u, EncodeSopp(0x01)};
@@ -10796,9 +11058,8 @@ void TestGraphicsComputeGetreg() {
   (void)PrepareProgram(regs, sh, graphics);
   (void)PrepareProgram(regs, sh, async);
   Check(!graphics.async_compute && async.async_compute &&
-            MakeStageStaticKey(graphics) != MakeStageStaticKey(async) &&
-            MakeStageStaticKey(graphics).size() == MakeStageStaticKey(async).size(),
-        "compute input reset or cache identity lost queue provenance");
+            MakeStageStaticKey(graphics) == MakeStageStaticKey(async),
+        "queue-independent compute key must retain the dispatch queue in input state");
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   auto options = MakeCompileOptions(ShaderType::Compute);
   options.input_info.compute = &async;
@@ -13109,6 +13370,81 @@ void TestLateConstantPropagation() {
   ConstantPropagationPass({&cycle});
   Check(phi.GetOpcode() == ValueOpcode::Phi && phi.Arg(0).TryInstruction() == &phi,
         "an ungrounded Phi cycle acquired a constant");
+}
+
+void TestBoundedScaleComparisons() {
+  using namespace ShaderRecompiler::IR;
+  for (const bool equal : {false, true}) {
+    for (const bool reverse : {false, true}) {
+      for (const bool extract : {false, true}) {
+        Block block;
+        IREmitter ir(&block);
+        const auto input = ir.GetUserData(static_cast<ScalarReg>(0));
+        const auto binary = [&](ValueOpcode op, Value value, uint32_t constant) {
+          return reverse ? ir.Emit(op, {Value(constant), value}) : ir.Emit(op, {value, Value(constant)});
+        };
+        const auto selector = extract ? ir.Emit(ValueOpcode::BitFieldUExtract, {input, Value(29u), Value(3u)})
+                                      : binary(ValueOpcode::BitwiseAnd32, input, 7u);
+        const auto product = binary(ValueOpcode::IMul32, selector, 5u);
+        const auto byte = binary(ValueOpcode::BitwiseAnd32, product, 255u);
+        const auto cmp = equal ? ValueOpcode::IEqual32 : ValueOpcode::INotEqual32;
+        std::vector<Value> comparisons;
+        for (uint32_t k = 0; k <= 40; ++k) comparisons.push_back(binary(cmp, byte, k));
+        const auto unmasked = binary(cmp, product, 35);
+        const auto chain = ir.Emit(ValueOpcode::SelectU32, {comparisons[1], input, Value(99u)});
+        ConstantPropagationPass({&block});
+        for (uint32_t k = 0; k < comparisons.size(); ++k) {
+          const auto value = comparisons[k].Resolve();
+          if (k > 35 || k % 5 != 0) {
+            Check(value == Value(!equal), "unreachable scaled index did not fold");
+          } else {
+            const auto *test = value.TryInstruction();
+            Check(test && test->GetOpcode() == cmp && test->Arg(0) == selector &&
+                      test->Arg(1) == Value(k / 5), "reachable index lost its selector");
+          }
+        }
+        Check(unmasked.Resolve().Instruction()->Arg(1) == Value(7u) &&
+                  chain.Resolve() == (equal ? Value(99u) : Value(input)),
+              "unmasked scaled comparison or dependent select did not fold");
+      }
+    }
+  }
+
+  // Each product below can wrap in U32, lose bits to its mask, or has no proven bound.
+  // For example (7 * 5) & 31 is 3, even though 3 is not divisible by 5.
+  Block block;
+  IREmitter ir(&block);
+  const Value raw = ir.GetUserData(static_cast<ScalarReg>(0));
+  const auto bits = [&](uint32_t offset, uint32_t width) {
+    return ir.Emit(ValueOpcode::BitFieldUExtract, {raw, Value(offset), Value(width)});
+  };
+  const auto masked = [&](Value src, uint32_t mask) {
+    return ir.Emit(ValueOpcode::BitwiseAnd32, {src, Value(mask)});
+  };
+  std::vector<std::pair<Value, Value>> unchanged;
+  const auto keep = [&](Value selector, uint32_t stride, uint32_t mask, uint32_t key) {
+    const auto product = ir.Emit(ValueOpcode::IMul32, {selector, Value(stride)});
+    const auto value = mask == UINT32_MAX ? product : masked(product, mask);
+    unchanged.emplace_back(ir.Emit(ValueOpcode::IEqual32, {value, Value(key)}), value);
+  };
+  keep(bits(0, 32), 2, UINT32_MAX, 0); // 0x80000000 * 2 wraps to zero.
+  keep(masked(raw, 3), UINT32_MAX, UINT32_MAX, UINT32_MAX - 1);
+  keep(masked(raw, 7), 5, 31, 3);
+  keep(bits(0, 3), 5, 0x23, 1); // Mask includes every set bit of maximum=35, but removes bit 2.
+  keep(bits(30, 3), 5, UINT32_MAX, 1);
+  keep(ir.Emit(ValueOpcode::BitFieldUExtract, {raw, raw, Value(3u)}), 5, 255, 1);
+  keep(ir.Emit(ValueOpcode::BitFieldSExtract, {raw, Value(0u), Value(3u)}), 5, 255, 1);
+  keep(raw, 5, UINT32_MAX, 1);
+  keep(bits(0, 3), 0, 255, 1);
+  const auto limit = masked(raw, 1);
+  const auto fits = ir.Emit(ValueOpcode::IMul32, {limit, Value(UINT32_MAX)});
+  const auto final = ir.Emit(ValueOpcode::IEqual32, {fits, Value(UINT32_MAX)});
+  ConstantPropagationPass({&block});
+  for (const auto &[cmp, operand] : unchanged)
+    Check(cmp.Resolve().Instruction()->Arg(0).Resolve() == operand.Resolve(),
+          "modular arithmetic, unknown bound or invalid extract was incorrectly simplified");
+  Check(final.Resolve().Instruction()->Arg(0) == limit && final.Resolve().Instruction()->Arg(1) == Value(1u),
+        "maximum representable product should safely simplify");
 }
 
 void TestMaskedShiftConstantPropagation() {
@@ -16792,6 +17128,25 @@ int main(int argc, char **argv) {
   using namespace Libs::Graphics;
 
   EnsureConfigInitialized();
+  if (argc == 2 && std::strcmp(argv[1], "--bounded-scale-only") == 0) {
+    TestBoundedScaleComparisons();
+    std::printf("ShaderCfgTests: bounded scaled comparisons passed\n");
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--sampled-view-floors-only") == 0) {
+    TestSampledViewFloorPartition();
+    std::printf("ShaderCfgTests: sampled view floor partition and stage admission passed\n");
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--perspective-interpolation-only") == 0) {
+    TestPerspectiveCentroidInputs();
+    TestPerspectiveSampleInputs();
+    TestSingleSamplePerspectiveInputs();
+    TestPixelAncillaryLayerInput();
+    TestPixelWaveCounterStartsWithCoveredFragments();
+    std::printf("ShaderCfgTests: perspective interpolation, sample counts and ancillary inputs passed\n");
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--raster-quad-partition-only") == 0) {
     TestRasterQuadPartition();
     return 0;
@@ -16820,7 +17175,15 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--upstream-perf-only") == 0) {
+    TestGraphicsComputeGetreg();
+    TestRayTracingInstructions();
+    TestStageModuleCacheKeys();
+    TestNewShaderRecompilerScalarMemoryBindingDomains();
+    TestDemandDrivenSpirvDeclarations();
     TestShaderProgramHash();
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+    TestNewShaderRecompilerCfgComponentsOfLongPath();
+#endif
     TestTypedEntryStateIsMinimal();
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
     TestFinalSsaRejectsRegisterStatePseudos();
@@ -16904,6 +17267,8 @@ int main(int argc, char **argv) {
   TestFloatComparisonInputModes();
   TestPsInputCountRegisterDecode();
   TestPixelAncillaryLayerInput();
+  TestPixelWaveCounterStartsWithCoveredFragments();
+  TestSampledViewFloorPartition();
   TestNewShaderRecompilerUnbasedFlatUsesBda();
   TestNewShaderRecompilerFlatUserPointerUsesDma();
   TestNewShaderRecompilerFlatAddressDomainsUseDma();
@@ -16958,6 +17323,9 @@ int main(int argc, char **argv) {
   TestNewShaderRecompilerCfgPrunesUnreachableSelectionEntry();
   TestNewShaderRecompilerCfgFailedStructurizationPreservesGraph();
   TestNewShaderRecompilerCfgIrreducibleDispatcher();
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+  TestNewShaderRecompilerCfgComponentsOfLongPath();
+#endif
   TestNewShaderRecompilerDispatcherSpillsU32x3();
   TestNewShaderRecompilerPlanningOnlyLoads();
   TestNewShaderRecompilerNativeU64Translation();
@@ -16990,6 +17358,7 @@ int main(int argc, char **argv) {
   TestValuePhiValidation();
   TestLaneMaskProjection();
   TestLateConstantPropagation();
+  TestBoundedScaleComparisons();
   TestMaskedShiftConstantPropagation();
   TestU64ShiftConstantPropagation();
   TestU64RegisterPairRoundTrip();
@@ -17029,6 +17398,7 @@ int main(int argc, char **argv) {
   TestCustomVintrpMovTranslation();
   TestPerspectiveCentroidInputs();
   TestPerspectiveSampleInputs();
+  TestSingleSamplePerspectiveInputs();
   TestGraphicsCreateInterpolantMapping();
   TestNewShaderRecompilerPixelPipelineEntry();
   TestComputeLdsAllocationIdentity();

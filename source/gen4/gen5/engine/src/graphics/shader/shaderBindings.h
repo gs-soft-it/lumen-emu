@@ -86,6 +86,10 @@ struct ShaderTextureResource {
 	[[nodiscard]] uint32_t           DstSelXYZ() const { return (fields[3] >> 0u) & 0x1FFu; }
 	[[nodiscard]] uint32_t           DstSelXYZW() const { return (fields[3] >> 0u) & 0xFFFu; }
 	[[nodiscard]] uint8_t            BaseLevel() const { return (fields[3] >> 12u) & 0xFu; }
+	[[nodiscard]] uint16_t RelativeMinLod() const {
+		const uint16_t base = static_cast<uint16_t>(BaseLevel()) << 8u;
+		return MinLod() > base ? MinLod() - base : 0;
+	}
 	[[nodiscard]] uint8_t            LastLevel() const { return (fields[3] >> 16u) & 0xFu; }
 	[[nodiscard]] Prospero::TileMode TileMode() const {
 		return static_cast<Prospero::TileMode>((fields[3] >> 20u) & 0x1Fu);
@@ -173,19 +177,20 @@ struct ShaderSamplerResource {
 	}
 };
 
+// Trivial, as is ShaderVertexDestination: a draw zero-initializes its state in one memset.
 struct ShaderVertexInputBuffer {
-	uint64_t addr        = 0;
-	uint32_t stride      = 0;
-	uint32_t num_records = 0;
-	uint32_t fetch_index = 0;
+	uint64_t addr;
+	uint32_t stride;
+	uint32_t num_records;
+	uint32_t fetch_index;
 };
 
 struct ShaderVertexDestination {
-	int      register_start = 0;
-	int      registers_num  = 0;
-	int      attr_id        = -1;
-	uint32_t fetch_index    = 0;
-	int      buffer_index   = 0;
+	int      register_start;
+	int      registers_num;
+	int      attr_id;
+	uint32_t fetch_index;
+	int      buffer_index;
 };
 
 enum class ShaderStorageUsage {

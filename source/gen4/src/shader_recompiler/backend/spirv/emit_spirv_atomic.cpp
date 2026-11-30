@@ -103,10 +103,26 @@ Id BufferAtomicU64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id 
     return (ctx.*atomic_func)(ctx.U64, ptr, scope, semantics, value);
 }
 
+std::pair<Id, Id> ImageAtomicCoords(EmitContext& ctx,
+                                   const EmitContext::TextureDefinition& texture, Id coords) {
+    if (texture.view_type == AmdGpu::ImageType::Color2DMsaaArray) {
+        const Id sample = ctx.OpCompositeExtract(ctx.U32[1], coords, 3);
+        const Id spatial = ctx.OpVectorShuffle(ctx.U32[3], coords, coords, 0, 1, 2);
+        return {spatial, sample};
+    }
+    if (texture.view_type == AmdGpu::ImageType::Color2DMsaa) {
+        const Id sample = ctx.OpCompositeExtract(ctx.U32[1], coords, 2);
+        const Id spatial = ctx.OpVectorShuffle(ctx.U32[2], coords, coords, 0, 1);
+        return {spatial, sample};
+    }
+    return {coords, ctx.ConstU32(0U)};
+}
+
 Id ImageAtomicU32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value,
                   Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id)) {
     const auto& texture = ctx.images[handle & 0xFFFF];
-    const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, texture.id, coords, ctx.ConstU32(0U))};
+    const auto [spatial, sample] = ImageAtomicCoords(ctx, texture, coords);
+    const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, texture.id, spatial, sample)};
     const auto [scope, semantics]{AtomicArgs(ctx)};
     return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, value);
 }
@@ -114,7 +130,8 @@ Id ImageAtomicU32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id va
 Id ImageAtomicF32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value,
                   Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id)) {
     const auto& texture = ctx.images[handle & 0xFFFF];
-    const Id pointer{ctx.OpImageTexelPointer(ctx.image_f32, texture.id, coords, ctx.ConstU32(0U))};
+    const auto [spatial, sample] = ImageAtomicCoords(ctx, texture, coords);
+    const Id pointer{ctx.OpImageTexelPointer(ctx.image_f32, texture.id, spatial, sample)};
     const auto [scope, semantics]{AtomicArgs(ctx)};
     return (ctx.*atomic_func)(ctx.F32[1], pointer, scope, semantics, value);
 }
@@ -123,7 +140,8 @@ Id ImageAtomicU32CmpSwap(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords
                          Id cmp_value,
                          Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id, Id, Id)) {
     const auto& texture = ctx.images[handle & 0xFFFF];
-    const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, texture.id, coords, ctx.ConstU32(0U))};
+    const auto [spatial, sample] = ImageAtomicCoords(ctx, texture, coords);
+    const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, texture.id, spatial, sample)};
     const auto [scope, semantics]{AtomicArgs(ctx)};
     return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, semantics, value, cmp_value);
 }

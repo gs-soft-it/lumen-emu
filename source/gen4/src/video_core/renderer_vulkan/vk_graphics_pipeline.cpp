@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <utility>
 #include <boost/container/small_vector.hpp>
 
@@ -37,6 +39,8 @@ GraphicsPipeline::GraphicsPipeline(
       fetch_shader{std::move(fetch_shader_)} {
     const vk::Device device = instance.GetDevice();
     std::ranges::copy(infos, stages.begin());
+    const auto* vertex_info = stages[u32(Shader::LogicalStage::Vertex)];
+    vertex_input_mask = vertex_info ? vertex_info->active_vertex_input_mask : 0;
     BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();
 
@@ -80,6 +84,17 @@ GraphicsPipeline::GraphicsPipeline(
         .vertexAttributeDescriptionCount = static_cast<u32>(sdata.vertex_attributes.size()),
         .pVertexAttributeDescriptions = sdata.vertex_attributes.data(),
     };
+    static const bool trace_vertex_formats = [] {
+        const char* value = std::getenv("LUMEN_GEN4_TRACE_VERTEX_FORMATS");
+        return value && std::string_view(value) == "1";
+    }();
+    if (trace_vertex_formats && vertex_info) {
+        for (const auto& attribute : sdata.vertex_attributes) {
+            LOG_INFO(Render_Vulkan, "Vertex input vs={:#x} location={} binding={} format={} ({})",
+                     vertex_info->pgm_hash, attribute.location, attribute.binding,
+                     u32(attribute.format), vk::to_string(attribute.format));
+        }
+    }
 
     const auto topology = key.lower_rect_quad ? vk::PrimitiveTopology::eTriangleList
                                              : LiverpoolToVK::PrimitiveType(key.prim_type);
@@ -168,6 +183,9 @@ GraphicsPipeline::GraphicsPipeline(
 
     boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages>
         shader_stages;
+    // Generated modules are needed only until pipeline creation finishes.
+    vk::UniqueShaderModule auxiliary_tcs;
+    vk::UniqueShaderModule auxiliary_tes;
     auto stage = u32(Shader::LogicalStage::Vertex);
     if (infos[stage]) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
@@ -195,11 +213,14 @@ GraphicsPipeline::GraphicsPipeline(
         const auto type = is_quad_list ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS;
         if (!preloading) {
             const auto& fs_info = runtime_infos[u32(Shader::LogicalStage::Fragment)].fs_info;
-            sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(type, fs_info);
+            const auto* fragment = infos[u32(Shader::LogicalStage::Fragment)];
+            const u32 used_inputs = fragment ? fragment->active_fragment_input_mask : 0;
+            sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(type, fs_info, used_inputs);
         }
+        auxiliary_tcs = vk::UniqueShaderModule{CompileSPV(sdata.tcs, device), {device}};
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationControl,
-            .module = CompileSPV(sdata.tcs, instance.GetDevice()),
+            .module = *auxiliary_tcs,
             .pName = "main",
         });
     }
@@ -213,12 +234,15 @@ GraphicsPipeline::GraphicsPipeline(
     } else if ((is_rect_list || is_quad_list) && !key.lower_rect_quad) {
         if (!preloading) {
             const auto& fs_info = runtime_infos[u32(Shader::LogicalStage::Fragment)].fs_info;
+            const auto* fragment = infos[u32(Shader::LogicalStage::Fragment)];
+            const u32 used_inputs = fragment ? fragment->active_fragment_input_mask : 0;
             sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
-                AuxShaderType::PassthroughTES, fs_info);
+                AuxShaderType::PassthroughTES, fs_info, used_inputs);
         }
+        auxiliary_tes = vk::UniqueShaderModule{CompileSPV(sdata.tes, device), {device}};
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationEvaluation,
-            .module = CompileSPV(sdata.tes, instance.GetDevice()),
+            .module = *auxiliary_tes,
             .pName = "main",
         });
     }
@@ -392,16 +416,21 @@ void GraphicsPipeline::GetVertexInputs(
     }
     const auto& vs_info = GetStage(Shader::LogicalStage::Vertex);
     for (const auto& attrib : fetch_shader->attributes) {
+        ASSERT(attrib.semantic < Shader::IR::NumParams);
+        if ((vertex_input_mask & (u32{1} << attrib.semantic)) == 0) {
+            continue;
+        }
+        const auto binding = static_cast<u32>(guest_buffers.size());
         const auto step_rate = attrib.GetStepRate();
         const auto buffer = attrib.GetSharp(vs_info);
         attributes.push_back(Attribute{
             .location = attrib.semantic,
-            .binding = attrib.semantic,
+            .binding = binding,
             .format = LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt()),
             .offset = 0,
         });
         bindings.push_back(Binding{
-            .binding = attrib.semantic,
+            .binding = binding,
             .stride = buffer.GetStride(),
             .inputRate = step_rate == InstanceIdType::None ? vk::VertexInputRate::eVertex
                                                            : vk::VertexInputRate::eInstance,
@@ -418,7 +447,7 @@ void GraphicsPipeline::GetVertexInputs(
                 bindings.back().divisor = divisor;
             } else if (step_rate != InstanceIdType::None) {
                 divisors.push_back(vk::VertexInputBindingDivisorDescriptionEXT{
-                    .binding = attrib.semantic,
+                    .binding = binding,
                     .divisor = divisor,
                 });
             }

@@ -366,6 +366,235 @@ inline constexpr const char *FixedVertexInput = R"SPV(
                OpFunctionEnd
 
 )SPV";
+inline constexpr const char *CullInstanceGrid = R"SPV(
+               OpCapability Shader
+               OpCapability CullDistance
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %4 "main" %gl_InstanceIndex %21 %49 %53 %79 %82
+               OpDecorate %gl_InstanceIndex BuiltIn InstanceIndex
+               OpDecorate %_struct_19 Block
+               OpMemberDecorate %_struct_19 0 Offset 0
+               OpMemberDecorate %_struct_19 1 Offset 16
+               OpDecorate %_struct_47 Block
+               OpMemberDecorate %_struct_47 0 BuiltIn Position
+               OpMemberDecorate %_struct_47 1 BuiltIn CullDistance
+               OpDecorate %53 Location 0
+               OpDecorate %79 Location 0
+               OpDecorate %82 Location 1
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+%_ptr_Function_uint = OpTypePointer Function %uint
+        %int = OpTypeInt 32 1
+%_ptr_Input_int = OpTypePointer Input %int
+%gl_InstanceIndex = OpVariable %_ptr_Input_int Input
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+     %v4uint = OpTypeVector %uint 4
+ %_struct_19 = OpTypeStruct %v4float %v4uint
+%_ptr_PushConstant__struct_19 = OpTypePointer PushConstant %_struct_19
+         %21 = OpVariable %_ptr_PushConstant__struct_19 PushConstant
+      %int_1 = OpConstant %int 1
+     %uint_1 = OpConstant %uint 1
+%_ptr_PushConstant_uint = OpTypePointer PushConstant %uint
+   %uint_256 = OpConstant %uint 256
+    %v2float = OpTypeVector %float 2
+%_ptr_Function_v2float = OpTypePointer Function %v2float
+    %uint_16 = OpConstant %uint 16
+  %float_0_5 = OpConstant %float 0.5
+%_arr_float_uint_1 = OpTypeArray %float %uint_1
+ %_struct_47 = OpTypeStruct %v4float %_arr_float_uint_1
+%_ptr_Output__struct_47 = OpTypePointer Output %_struct_47
+         %49 = OpVariable %_ptr_Output__struct_47 Output
+      %int_0 = OpConstant %int 0
+%_ptr_Input_v4float = OpTypePointer Input %v4float
+         %53 = OpVariable %_ptr_Input_v4float Input
+    %float_8 = OpConstant %float 8
+    %float_1 = OpConstant %float 1
+    %float_0 = OpConstant %float 0
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+     %uint_7 = OpConstant %uint 7
+     %uint_0 = OpConstant %uint 0
+       %bool = OpTypeBool
+   %float_n1 = OpConstant %float -1
+%_ptr_Output_float = OpTypePointer Output %float
+         %79 = OpVariable %_ptr_Output_v4float Output
+         %82 = OpVariable %_ptr_Input_v4float Input
+%_ptr_Input_float = OpTypePointer Input %float
+          %4 = OpFunction %void None %3
+          %5 = OpLabel
+          %8 = OpVariable %_ptr_Function_uint Function
+         %14 = OpVariable %_ptr_Function_uint Function
+         %28 = OpVariable %_ptr_Function_uint Function
+         %34 = OpVariable %_ptr_Function_v2float Function
+         %12 = OpLoad %int %gl_InstanceIndex
+         %13 = OpBitcast %uint %12
+               OpStore %8 %13
+         %15 = OpLoad %uint %8
+         %25 = OpAccessChain %_ptr_PushConstant_uint %21 %int_1 %uint_1
+         %26 = OpLoad %uint %25
+         %27 = OpISub %uint %15 %26
+               OpStore %14 %27
+         %29 = OpLoad %uint %14
+         %31 = OpUMod %uint %29 %uint_256
+               OpStore %28 %31
+         %35 = OpLoad %uint %28
+         %37 = OpUMod %uint %35 %uint_16
+         %38 = OpConvertUToF %float %37
+         %39 = OpLoad %uint %28
+         %40 = OpUDiv %uint %39 %uint_16
+         %41 = OpConvertUToF %float %40
+         %42 = OpCompositeConstruct %v2float %38 %41
+         %44 = OpCompositeConstruct %v2float %float_0_5 %float_0_5
+         %45 = OpFAdd %v2float %42 %44
+               OpStore %34 %45
+         %51 = OpLoad %v2float %34
+         %54 = OpLoad %v4float %53
+         %55 = OpVectorShuffle %v2float %54 %54 0 1
+         %56 = OpFAdd %v2float %51 %55
+         %58 = OpCompositeConstruct %v2float %float_8 %float_8
+         %59 = OpFDiv %v2float %56 %58
+         %61 = OpCompositeConstruct %v2float %float_1 %float_1
+         %62 = OpFSub %v2float %59 %61
+         %64 = OpCompositeExtract %float %62 0
+         %65 = OpCompositeExtract %float %62 1
+         %66 = OpCompositeConstruct %v4float %64 %65 %float_0 %float_1
+         %68 = OpAccessChain %_ptr_Output_v4float %49 %int_0
+               OpStore %68 %66
+         %69 = OpLoad %uint %14
+         %71 = OpUMod %uint %69 %uint_7
+         %74 = OpIEqual %bool %71 %uint_0
+         %76 = OpSelect %float %74 %float_n1 %float_1
+         %78 = OpAccessChain %_ptr_Output_float %49 %int_1 %int_0
+               OpStore %78 %76
+         %80 = OpLoad %uint %14
+         %81 = OpConvertUToF %float %80
+         %84 = OpAccessChain %_ptr_Input_float %82 %uint_0
+         %85 = OpLoad %float %84
+         %86 = OpLoad %uint %28
+         %87 = OpConvertUToF %float %86
+         %88 = OpCompositeConstruct %v4float %81 %85 %87 %float_1
+               OpStore %79 %88
+               OpReturn
+               OpFunctionEnd
+
+)SPV";
+inline constexpr const char *CullBaseInstanceGrid = R"SPV(
+               OpCapability Shader
+               OpCapability CullDistance
+               OpCapability DrawParameters
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %4 "main" %gl_BaseInstance %21 %49 %53 %79 %82
+               OpDecorate %gl_BaseInstance BuiltIn BaseInstance
+               OpDecorate %_struct_19 Block
+               OpMemberDecorate %_struct_19 0 Offset 0
+               OpMemberDecorate %_struct_19 1 Offset 16
+               OpDecorate %_struct_47 Block
+               OpMemberDecorate %_struct_47 0 BuiltIn Position
+               OpMemberDecorate %_struct_47 1 BuiltIn CullDistance
+               OpDecorate %53 Location 0
+               OpDecorate %79 Location 0
+               OpDecorate %82 Location 1
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+%_ptr_Function_uint = OpTypePointer Function %uint
+        %int = OpTypeInt 32 1
+%_ptr_Input_int = OpTypePointer Input %int
+%gl_BaseInstance = OpVariable %_ptr_Input_int Input
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+     %v4uint = OpTypeVector %uint 4
+ %_struct_19 = OpTypeStruct %v4float %v4uint
+%_ptr_PushConstant__struct_19 = OpTypePointer PushConstant %_struct_19
+         %21 = OpVariable %_ptr_PushConstant__struct_19 PushConstant
+      %int_1 = OpConstant %int 1
+     %uint_1 = OpConstant %uint 1
+%_ptr_PushConstant_uint = OpTypePointer PushConstant %uint
+   %uint_256 = OpConstant %uint 256
+    %v2float = OpTypeVector %float 2
+%_ptr_Function_v2float = OpTypePointer Function %v2float
+    %uint_16 = OpConstant %uint 16
+  %float_0_5 = OpConstant %float 0.5
+%_arr_float_uint_1 = OpTypeArray %float %uint_1
+ %_struct_47 = OpTypeStruct %v4float %_arr_float_uint_1
+%_ptr_Output__struct_47 = OpTypePointer Output %_struct_47
+         %49 = OpVariable %_ptr_Output__struct_47 Output
+      %int_0 = OpConstant %int 0
+%_ptr_Input_v4float = OpTypePointer Input %v4float
+         %53 = OpVariable %_ptr_Input_v4float Input
+    %float_8 = OpConstant %float 8
+    %float_1 = OpConstant %float 1
+    %float_0 = OpConstant %float 0
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+     %uint_7 = OpConstant %uint 7
+     %uint_0 = OpConstant %uint 0
+       %bool = OpTypeBool
+   %float_n1 = OpConstant %float -1
+%_ptr_Output_float = OpTypePointer Output %float
+         %79 = OpVariable %_ptr_Output_v4float Output
+         %82 = OpVariable %_ptr_Input_v4float Input
+%_ptr_Input_float = OpTypePointer Input %float
+          %4 = OpFunction %void None %3
+          %5 = OpLabel
+          %8 = OpVariable %_ptr_Function_uint Function
+         %14 = OpVariable %_ptr_Function_uint Function
+         %28 = OpVariable %_ptr_Function_uint Function
+         %34 = OpVariable %_ptr_Function_v2float Function
+         %12 = OpLoad %int %gl_BaseInstance
+         %13 = OpBitcast %uint %12
+               OpStore %8 %13
+         %15 = OpLoad %uint %8
+         %25 = OpAccessChain %_ptr_PushConstant_uint %21 %int_1 %uint_1
+         %26 = OpLoad %uint %25
+         %27 = OpISub %uint %15 %26
+               OpStore %14 %27
+         %29 = OpLoad %uint %14
+         %31 = OpUMod %uint %29 %uint_256
+               OpStore %28 %31
+         %35 = OpLoad %uint %28
+         %37 = OpUMod %uint %35 %uint_16
+         %38 = OpConvertUToF %float %37
+         %39 = OpLoad %uint %28
+         %40 = OpUDiv %uint %39 %uint_16
+         %41 = OpConvertUToF %float %40
+         %42 = OpCompositeConstruct %v2float %38 %41
+         %44 = OpCompositeConstruct %v2float %float_0_5 %float_0_5
+         %45 = OpFAdd %v2float %42 %44
+               OpStore %34 %45
+         %51 = OpLoad %v2float %34
+         %54 = OpLoad %v4float %53
+         %55 = OpVectorShuffle %v2float %54 %54 0 1
+         %56 = OpFAdd %v2float %51 %55
+         %58 = OpCompositeConstruct %v2float %float_8 %float_8
+         %59 = OpFDiv %v2float %56 %58
+         %61 = OpCompositeConstruct %v2float %float_1 %float_1
+         %62 = OpFSub %v2float %59 %61
+         %64 = OpCompositeExtract %float %62 0
+         %65 = OpCompositeExtract %float %62 1
+         %66 = OpCompositeConstruct %v4float %64 %65 %float_0 %float_1
+         %68 = OpAccessChain %_ptr_Output_v4float %49 %int_0
+               OpStore %68 %66
+         %69 = OpLoad %uint %14
+         %71 = OpUMod %uint %69 %uint_7
+         %74 = OpIEqual %bool %71 %uint_0
+         %76 = OpSelect %float %74 %float_n1 %float_1
+         %78 = OpAccessChain %_ptr_Output_float %49 %int_1 %int_0
+               OpStore %78 %76
+         %80 = OpLoad %uint %14
+         %81 = OpConvertUToF %float %80
+         %84 = OpAccessChain %_ptr_Input_float %82 %uint_0
+         %85 = OpLoad %float %84
+         %86 = OpLoad %uint %28
+         %87 = OpConvertUToF %float %86
+         %88 = OpCompositeConstruct %v4float %81 %85 %87 %float_1
+               OpStore %79 %88
+               OpReturn
+               OpFunctionEnd
+
+)SPV";
 inline constexpr const char *Control3 = R"SPV(
                OpCapability Tessellation
           %1 = OpExtInstImport "GLSL.std.450"

@@ -155,6 +155,7 @@ bool IsRuntimeUniformOp(ValueOpcode op) {
 		case ValueOpcode::IMul32:
 		case ValueOpcode::IMul64:
 		case ValueOpcode::UMulHi:
+		case ValueOpcode::SMin32:
 		case ValueOpcode::UMin32:
 		case ValueOpcode::UMax32:
 		case ValueOpcode::ShiftLeftLogical32:
@@ -931,6 +932,10 @@ bool SrtWalker::EvaluateInst(const Inst& inst, uint64_t& result) {
 				return true;
 			}
 			return false;
+		case ValueOpcode::SMin32:
+			if (!binary()) return false;
+			result = static_cast<uint32_t>(std::min(static_cast<int32_t>(a), static_cast<int32_t>(b)));
+			return true;
 		case ValueOpcode::UMin32:
 		case ValueOpcode::UMax32:
 			if (binary()) {

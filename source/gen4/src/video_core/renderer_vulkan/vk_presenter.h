@@ -102,7 +102,7 @@ public:
     Frame* PrepareLastFrame();
 
 private:
-    Frame* GetRenderFrame();
+    Frame* GetRenderFrame(u32 source_width = 16, u32 source_height = 9);
 
     void RecreateFrame(Frame* frame, u32 width, u32 height);
 
@@ -113,6 +113,7 @@ private:
     u32 expected_frame_width{1920};
     u32 expected_frame_height{1080};
 
+    const bool mobile_720p;
     Frontend::WindowSDL& window;
     Instance instance;
     HostPasses::FsrPass fsr_pass;
@@ -122,15 +123,18 @@ private:
     AmdGpu::Liverpool* liverpool;
     Scheduler draw_scheduler;
     Scheduler present_scheduler;
-    Scheduler flip_scheduler;
     Swapchain swapchain;
+    // The post-process pipeline and its offscreen frames keep the same
+    // attachment format even if Android replaces the presentation surface.
+    const vk::Format frame_format;
     std::unique_ptr<Rasterizer> rasterizer;
     VideoCore::TextureCache& texture_cache;
     std::shared_ptr<FrameLedgerReadbackPool> frame_ledger_readbacks;
     vk::UniqueCommandPool command_pool;
     std::vector<Frame> present_frames;
     std::queue<Frame*> free_queue;
-    Frame* last_submit_frame;
+    // Cached separately from free_queue so a redraw and a producer cannot own the same frame.
+    Frame* last_submit_frame{};
     std::mutex free_mutex;
     std::condition_variable free_cv;
     std::condition_variable_any frame_cv;

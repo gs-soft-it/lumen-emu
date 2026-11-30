@@ -412,7 +412,7 @@ OPCODE(ConvertS32S16,                                       U32,            U16,
 
 // Image operations
 OPCODE(SetImageTableIndex,                                  Void,           U32,            U32,                                                            )
-OPCODE(ImageHandle,                                         Opaque,         U32x4,          U32x4,                                                          )
+OPCODE(ImageHandle,                                         Opaque,         U32x4,          U32x4,          U32x4,                                          )
 OPCODE(ImageSampleRaw,                                      F32x4,          Opaque,         Opaque,         F32x4,          F32x4,          F32x4,          F32,           )
 OPCODE(ImageSampleImplicitLod,                              F32x4,          Opaque,         F32x4,          F32,            Opaque,                         )
 OPCODE(ImageSampleExplicitLod,                              F32x4,          Opaque,         Opaque,         F32,            Opaque,                         )

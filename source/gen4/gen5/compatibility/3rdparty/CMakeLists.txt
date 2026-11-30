@@ -152,9 +152,35 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
 	set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
 	set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
 	set(SPIRV-Headers_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/SPIRV-Headers" CACHE PATH "" FORCE)
-	add_subdirectory(SPIRV-Tools)
-	add_library(kyty_spirv_tools ALIAS SPIRV-Tools-static)
-	add_library(kyty_spirv_tools_opt ALIAS SPIRV-Tools-opt)
+	if(LUMEN_ANDROID_SPIRV_PROGRAMS)
+		# Android extracts .so-named native files to its executable install directory.
+		# These are standalone upstream PIE command-line programs, not loadable plugins.
+		add_subdirectory(SPIRV-Tools EXCLUDE_FROM_ALL)
+		set(spirv_program_directory "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
+		if(LUMEN_GEN4_ANDROID_STAGE_DIR)
+			set(spirv_program_directory "${LUMEN_GEN4_ANDROID_STAGE_DIR}/arm64-v8a")
+		endif()
+		# Upstream disables executable targets unconditionally on Android. Compile the
+		# same CLI sources as its tools/CMakeLists.txt and only its static validator library.
+		set(spirv_source "${CMAKE_CURRENT_SOURCE_DIR}/SPIRV-Tools")
+		foreach(tool IN ITEMS val dis)
+			add_executable(spirv-${tool} "${spirv_source}/tools/${tool}/${tool}.cpp"
+				"${spirv_source}/tools/io.cpp" "${spirv_source}/tools/util/flags.cpp")
+			target_include_directories(spirv-${tool} PRIVATE "${spirv_source}"
+				"${CMAKE_CURRENT_BINARY_DIR}/SPIRV-Tools" "${CMAKE_CURRENT_SOURCE_DIR}/SPIRV-Headers/include")
+			target_link_libraries(spirv-${tool} PRIVATE SPIRV-Tools-static)
+			set_target_properties(spirv-${tool} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
+				OUTPUT_NAME "liblumen_spirv_${tool}.so"
+				RUNTIME_OUTPUT_DIRECTORY "${spirv_program_directory}")
+		endforeach()
+		target_sources(spirv-val PRIVATE "${spirv_source}/tools/util/cli_consumer.cpp")
+		if(SPIRV_COLOR_TERMINAL)
+			target_compile_definitions(spirv-dis PRIVATE SPIRV_COLOR_TERMINAL)
+		endif()
+	else()
+		add_subdirectory(SPIRV-Tools EXCLUDE_FROM_ALL)
+		add_library(kyty_spirv_tools ALIAS SPIRV-Tools-static)
+	endif()
 endif()
 
 if(NOT TARGET xxhash)

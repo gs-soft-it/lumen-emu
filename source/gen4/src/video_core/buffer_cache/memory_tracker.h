@@ -118,27 +118,31 @@ public:
                             });
     }
 
-    /// Removes all protection from a page and ensures GPU data has been flushed if requested
-    void InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush) noexcept {
+    /// Transfer a page to a CPU writer before removing its existing write watch.
+    /// This ownership boundary is required even when automatic CPU readbacks are disabled.
+    bool InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush) {
+        bool success = true;
         IteratePages<false>(
-            cpu_addr, size, [&on_flush](RegionManager* manager, u64 offset, size_t size) {
+            cpu_addr, size, [&on_flush, &success](RegionManager* manager, u64 offset, size_t size) {
                 const bool should_flush = [&] {
                     // Perform both the GPU modification check and CPU state change with the lock
                     // in case we are racing with GPU thread trying to mark the page as GPU
                     // modified. If we need to flush the flush function is going to perform CPU
                     // state change.
                     std::scoped_lock lk{manager->lock};
-                    if (EmulatorSettings.GetReadbacksMode() != GpuReadbacksMode::Disabled &&
-                        manager->template IsRegionModified<Type::GPU>(offset, size)) {
+                    if (manager->template IsRegionModified<Type::GPU>(offset, size)) {
                         return true;
                     }
                     manager->MarkCpuWriteFault(manager->GetCpuAddr() + offset, size);
                     return false;
                 }();
                 if (should_flush) {
-                    on_flush();
+                    // No manager lock may survive the synchronous owner callback.
+                    success = on_flush(manager->GetCpuAddr() + offset, size);
                 }
+                return !success;
             });
+        return success;
     }
 
     /// Call 'func' for each CPU modified range and unmark those pages as CPU modified

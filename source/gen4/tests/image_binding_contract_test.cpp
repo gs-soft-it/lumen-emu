@@ -10,6 +10,7 @@
 #include <vector>
 #include "core/emulator_settings.h"
 #include "video_core/renderer_vulkan/image_binding.h"
+#include "video_core/renderer_vulkan/sampler_binding.h"
 
 namespace {
 
@@ -88,6 +89,62 @@ void CheckBindingValidation() {
     Require(!Vulkan::IsImageBindingValid(image, is_mapped), "reserved number format accepted");
     image.num_format = 14;
     Require(!Vulkan::IsImageBindingValid(image, is_mapped), "out of range number format accepted");
+}
+
+void CheckSamplerBindings() {
+    Shader::Info vertex{};
+    vertex.stage = Shader::Stage::Vertex;
+    auto& unused = vertex.samplers.emplace_back();
+    // Unused declarations retain their binding even when their descriptor is invalid.
+    unused.sharp_fetch.immediates[2] = 3u << 26;
+    vertex.samplers.emplace_back().sharp_fetch.immediates[2] = 1u << 26;
+    vertex.sampler_usage = {0, 1};
+
+    Shader::Info fragment{};
+    fragment.stage = Shader::Stage::Fragment;
+    auto& live = fragment.samplers.emplace_back();
+    live.is_compare = true;
+    live.sharp_fetch.load_mask = 1u << 2;
+    live.sharp_fetch.offsets[2] = 0;
+    fragment.flattened_ud_buf = {0};
+    const std::array<const Shader::Info*, 3> stages{&vertex, nullptr, &fragment};
+    Vulkan::ResolvedSamplers handles;
+    const auto point = vk::Sampler{reinterpret_cast<VkSampler>(uintptr_t{1})};
+    const auto compare = vk::Sampler{reinterpret_cast<VkSampler>(uintptr_t{2})};
+    unsigned lookups{};
+    bool reject_color{};
+    const auto lookup = [&](const AmdGpu::Sampler& sharp, bool is_compare, vk::SamplerMipmapMode mode) {
+        ++lookups;
+        const auto raw = u32(sharp.mip_filter.Value());
+        Require(raw < 3, "reserved mode reached the sampler cache");
+        Require(mode == (raw == 2 ? vk::SamplerMipmapMode::eLinear : vk::SamplerMipmapMode::eNearest),
+                "defined mip mode changed");
+        if (is_compare && reject_color) {
+            return vk::Sampler{};
+        }
+        return is_compare ? compare : point;
+    };
+
+    for (u32 raw : {0u, 1u, 2u, 3u, 1u}) {
+        fragment.flattened_ud_buf[0] = raw << 26;
+        lookups = 0;
+        const bool resolved = Vulkan::ResolveSamplerBindings(stages, handles, lookup);
+        if (raw == 3) {
+            Require(!resolved && handles.empty() && lookups == 1,
+                    "reserved live sampler did not reject the command before lookup");
+        } else {
+            Require(resolved && lookups == 2 && handles.size() == 3 &&
+                        !handles[0] && handles[1] == point && handles[2] == compare,
+                    "valid command lost its slot order or compare state");
+        }
+    }
+
+    reject_color = true;
+    Require(!Vulkan::ResolveSamplerBindings(stages, handles, lookup) && handles.empty(),
+            "failed border-color lookup was submitted as an unused sampler");
+    reject_color = false;
+    Require(Vulkan::ResolveSamplerBindings(stages, handles, lookup),
+            "a previous sampler failure poisoned the next command");
 }
 
 AmdGpu::Image MakeLinearGeneralImage(u32 width, u32 height, u32 pitch) {
@@ -283,6 +340,7 @@ int main(int argc, char** argv) {
     try {
         CheckFormats();
         CheckBindingValidation();
+        CheckSamplerBindings();
         CheckLinearGeneralLayouts();
         CheckNullBindings();
         std::puts("Image binding format, mapping, null and storage/mip contracts PASS");

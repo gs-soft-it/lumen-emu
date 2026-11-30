@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <deque>
-#include <mutex>
+#include <atomic>
 
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
@@ -20,15 +19,7 @@
 
 namespace Libraries::Np::NpMatching2 {
 
-static bool g_initialized = false;
-static OrbisNpMatching2ContextId contextId = 1;
-
-struct NpMatching2ContextEvent {
-    OrbisNpMatching2ContextId contextId;
-    OrbisNpMatching2Event event;
-    OrbisNpMatching2EventCause cause;
-    int errorCode;
-};
+static Detail::MatchingLifecycle lifecycle;
 
 struct NpMatching2LobbyEvent {
     OrbisNpMatching2ContextId contextId;
@@ -36,7 +27,6 @@ struct NpMatching2LobbyEvent {
     OrbisNpMatching2Event event;
     void* data;
 };
-
 struct NpMatching2RoomEvent {
     OrbisNpMatching2ContextId contextId;
     OrbisNpMatching2RoomId roomId;
@@ -44,79 +34,19 @@ struct NpMatching2RoomEvent {
     void* data;
 };
 
-static std::mutex g_events_mutex;
-static std::deque<NpMatching2ContextEvent> g_ctx_events;
-static std::deque<NpMatching2LobbyEvent> g_lobby_events;
-static std::deque<NpMatching2RoomEvent> g_room_events;
-static std::mutex g_responses_mutex;
-static std::deque<std::function<void()>> g_responses;
-
-struct OrbisNpMatching2CreateContextParameter {
-    Libraries::Np::OrbisNpId* npId;
-    void* npCommunicationId;
-    void* npPassphrase;
-    Libraries::Np::OrbisNpServiceLabel serviceLabel;
-    u64 size;
-};
-
-static_assert(sizeof(OrbisNpMatching2CreateContextParameter) == 0x28);
-
 int PS4_SYSV_ABI sceNpMatching2CreateContext(const OrbisNpMatching2CreateContextParameter* param,
                                              OrbisNpMatching2ContextId* ctxId) {
-    LOG_DEBUG(Lib_NpMatching2, "called, npId = {}, serviceLabel = {}, size = {}",
-              param->npId->handle.data, param->serviceLabel, param->size);
-
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
-    if (!param || param->size != 0x28 || !ctxId) {
-        return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
-    }
-
-    *ctxId = contextId++;
-
-    return ORBIS_OK;
+    return lifecycle.Create(param && param->size == sizeof(*param) && param->npId &&
+        param->npCommunicationId && param->npPassphrase, ctxId);
 }
-
-struct OrbisNpMatching2CreateContextParameterA {
-    Libraries::UserService::OrbisUserServiceUserId userId;
-    Libraries::Np::OrbisNpServiceLabel serviceLabel;
-    u64 size;
-};
-
-static_assert(sizeof(OrbisNpMatching2CreateContextParameterA) == 16);
 
 int PS4_SYSV_ABI sceNpMatching2CreateContextA(const OrbisNpMatching2CreateContextParameterA* param,
                                               OrbisNpMatching2ContextId* ctxId) {
-    LOG_DEBUG(Lib_NpMatching2, "called, userId = {}, serviceLabel = {}, size = {}", param->userId,
-              param->serviceLabel, param->size);
-
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
-    if (!param || param->size != 0x10 || !ctxId) {
-        return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
-    }
-
-    *ctxId = contextId++;
-
-    return ORBIS_OK;
+    return lifecycle.Create(param && param->size == sizeof(*param), ctxId);
 }
 
-struct OrbisNpMatching2RequestOptParam {
-    OrbisNpMatching2RequestCallback callback;
-    void* arg;
-    u32 timeout;
-    u16 appId;
-    u8 dummy[2];
-};
-
-static std::optional<OrbisNpMatching2RequestOptParam> defaultRequestOptParam = std::nullopt;
-
-auto GetOptParam(OrbisNpMatching2RequestOptParam* requestOpt) {
-    return requestOpt ? *requestOpt
-                      : (defaultRequestOptParam ? defaultRequestOptParam
-                                                : std::optional<OrbisNpMatching2RequestOptParam>{});
+int PS4_SYSV_ABI sceNpMatching2DestroyContext(OrbisNpMatching2ContextId ctxId) {
+    return lifecycle.Destroy(ctxId);
 }
 
 struct OrbisNpMatching2CreateJoinRoomRequestA {
@@ -203,9 +133,7 @@ int PS4_SYSV_ABI sceNpMatching2CreateJoinRoomA(OrbisNpMatching2ContextId ctxId,
                                                OrbisNpMatching2RequestId* requestId) {
     LOG_DEBUG(Lib_NpMatching2, "called, ctxId = {}, requestOpt = {}", ctxId, fmt::ptr(requestOpt));
 
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
+    if (const int error = lifecycle.Validate(ctxId)) return error;
     if (!request || !requestId) {
         return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
     }
@@ -216,16 +144,18 @@ int PS4_SYSV_ABI sceNpMatching2CreateJoinRoomA(OrbisNpMatching2ContextId ctxId,
               request->maxSlot, request->teamId, request->worldId, request->lobbyId,
               request->groupConfig, request->joinGroupLabel);
 
-    static OrbisNpMatching2RequestId id = 10;
-    *requestId = id++;
+    static std::atomic<OrbisNpMatching2RequestId> id = 10;
+    const auto admitted = lifecycle.AdmitRequest(ctxId, requestOpt);
+    if (const auto* error = std::get_if<int>(&admitted)) return *error;
+    const auto& admission = std::get<Detail::MatchingLifecycle::RequestAdmission>(admitted);
+    const auto reqIdCopy = id.fetch_add(1, std::memory_order_relaxed);
+    int queue_error = 0;
 
-    if (auto optParam = GetOptParam(requestOpt); optParam) {
+    if (auto optParam = admission.options; optParam) {
         LOG_DEBUG(Lib_NpMatching2, "optParam.timeout = {}, optParam.appId = {}", optParam->timeout,
                   optParam->appId);
-        std::scoped_lock lk{g_responses_mutex};
-        auto reqIdCopy = *requestId;
         auto requestCopy = *request;
-        g_responses.emplace_back([=]() {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, [=]() {
             Libraries::Np::OrbisNpOnlineId onlineId{};
             if (NpManager::sceNpGetOnlineId(1, &onlineId) != ORBIS_OK) {
                 return;
@@ -282,55 +212,38 @@ int PS4_SYSV_ABI sceNpMatching2CreateJoinRoomA(OrbisNpMatching2ContextId ctxId,
                              ORBIS_NP_MATCHING2_REQUEST_EVENT_CREATE_JOIN_ROOM_A, 0, &resp,
                              optParam->arg);
         });
+    } else {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, {});
     }
+    if (queue_error) return queue_error;
+    *requestId = reqIdCopy;
     return ORBIS_OK;
 }
 
-using OrbisNpMatching2ContextCallback = PS4_SYSV_ABI void (*)(OrbisNpMatching2ContextId contextId,
-                                                              OrbisNpMatching2Event event,
-                                                              OrbisNpMatching2EventCause cause,
-                                                              int errorCode, void* userdata);
-
-std::function<void(const NpMatching2ContextEvent*)> npMatching2ContextCallback = nullptr;
-
 int PS4_SYSV_ABI sceNpMatching2RegisterContextCallback(OrbisNpMatching2ContextCallback callback,
                                                        void* userdata) {
-    LOG_DEBUG(Lib_NpMatching2, "called, userdata = {}", userdata);
-
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
-
-    std::scoped_lock lock{g_events_mutex};
-    npMatching2ContextCallback = [callback, userdata](auto arg) {
-        InvokeNpCallback(callback, "NP matching context", arg->contextId, arg->event, arg->cause,
-                         arg->errorCode, userdata);
-    };
-
-    return ORBIS_OK;
+    if (!callback) return lifecycle.RegisterContextHandler({});
+    return lifecycle.RegisterContextHandler([callback, userdata](const Detail::ContextEvent& event) {
+        InvokeNpCallback(callback, "NP matching context", event.contextId, event.event,
+                         event.cause, event.errorCode, userdata);
+    });
 }
 
 using OrbisNpMatching2LobbyEventCallback =
     PS4_SYSV_ABI void (*)(OrbisNpMatching2ContextId contextId, OrbisNpMatching2LobbyId lobbyId,
                           OrbisNpMatching2Event event, void* data, void* userdata);
 
-std::function<void(const NpMatching2LobbyEvent*)> npMatching2LobbyCallback = nullptr;
-
 int PS4_SYSV_ABI sceNpMatching2RegisterLobbyEventCallback(
     OrbisNpMatching2ContextId ctxId, OrbisNpMatching2LobbyEventCallback callback, void* userdata) {
-    LOG_DEBUG(Lib_NpMatching2, "called, ctxId = {}, userdata = {}", ctxId, userdata);
-
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
-
-    std::scoped_lock lock{g_events_mutex};
-    npMatching2LobbyCallback = [callback, userdata](auto arg) {
+    if (!callback) return lifecycle.RegisterScopedHandler(ctxId,
+        Detail::MatchingLifecycle::CallbackSlot::Lobby, {});
+    return lifecycle.RegisterScopedHandler(ctxId,
+        Detail::MatchingLifecycle::CallbackSlot::Lobby,
+        [callback, userdata](const void* value) {
+            const auto* arg = static_cast<const NpMatching2LobbyEvent*>(value);
         InvokeNpCallback(callback, "NP matching lobby", arg->contextId, arg->lobbyId, arg->event,
                          arg->data, userdata);
-    };
-
-    return ORBIS_OK;
+        });
 }
 
 using OrbisNpMatching2RoomEventCallback = PS4_SYSV_ABI void (*)(OrbisNpMatching2ContextId contextId,
@@ -338,24 +251,18 @@ using OrbisNpMatching2RoomEventCallback = PS4_SYSV_ABI void (*)(OrbisNpMatching2
                                                                 OrbisNpMatching2Event event,
                                                                 void* data, void* userdata);
 
-std::function<void(const NpMatching2RoomEvent*)> npMatching2RoomCallback = nullptr;
-
 int PS4_SYSV_ABI sceNpMatching2RegisterRoomEventCallback(OrbisNpMatching2ContextId ctxId,
                                                          OrbisNpMatching2RoomEventCallback callback,
                                                          void* userdata) {
-    LOG_DEBUG(Lib_NpMatching2, "called, ctxId = {}, userdata = {}", ctxId, userdata);
-
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
-
-    std::scoped_lock lock{g_events_mutex};
-    npMatching2RoomCallback = [callback, userdata](auto arg) {
+    if (!callback) return lifecycle.RegisterScopedHandler(ctxId,
+        Detail::MatchingLifecycle::CallbackSlot::Room, {});
+    return lifecycle.RegisterScopedHandler(ctxId,
+        Detail::MatchingLifecycle::CallbackSlot::Room,
+        [callback, userdata](const void* value) {
+            const auto* arg = static_cast<const NpMatching2RoomEvent*>(value);
         InvokeNpCallback(callback, "NP matching room", arg->contextId, arg->roomId, arg->event,
                          arg->data, userdata);
-    };
-
-    return ORBIS_OK;
+        });
 }
 
 struct OrbisNpMatching2SignalingEvent {
@@ -371,132 +278,54 @@ using OrbisNpMatching2SignalingCallback =
                           OrbisNpMatching2RoomMemberId roomMemberId, OrbisNpMatching2Event event,
                           int errorCode, void* userdata);
 
-std::function<void(const OrbisNpMatching2SignalingEvent*)> npMatching2SignalingCallback = nullptr;
-
 int PS4_SYSV_ABI sceNpMatching2RegisterSignalingCallback(OrbisNpMatching2ContextId ctxId,
                                                          OrbisNpMatching2SignalingCallback callback,
                                                          void* userdata) {
-    LOG_DEBUG(Lib_NpMatching2, "called, ctxId = {}, userdata = {}", ctxId, userdata);
-
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
-
-    std::scoped_lock lock{g_events_mutex};
-    npMatching2SignalingCallback = [callback, userdata](auto arg) {
+    if (!callback) return lifecycle.RegisterScopedHandler(ctxId,
+        Detail::MatchingLifecycle::CallbackSlot::Signaling, {});
+    return lifecycle.RegisterScopedHandler(ctxId,
+        Detail::MatchingLifecycle::CallbackSlot::Signaling,
+        [callback, userdata](const void* value) {
+            const auto* arg = static_cast<const OrbisNpMatching2SignalingEvent*>(value);
         InvokeNpCallback(callback, "NP matching signaling", arg->contextId, arg->roomId,
                          arg->roomMemberId, arg->event, arg->errorCode, userdata);
-    };
-
-    return ORBIS_OK;
+        });
 }
 
 int PS4_SYSV_ABI sceNpMatching2ContextStart(OrbisNpMatching2ContextId ctxId, u64 timeout) {
     LOG_DEBUG(Lib_NpMatching2, "called, ctxId = {}, timeout = {}", ctxId, timeout);
-
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
-
-    std::scoped_lock lk{g_events_mutex};
-    if (EmulatorSettings.IsConnectedToNetwork() && EmulatorSettings.IsShadNetEnabled()) {
-        g_ctx_events.emplace_back(ctxId, ORBIS_NP_MATCHING2_CONTEXT_EVENT_STARTED,
-                                  ORBIS_NP_MATCHING2_EVENT_CAUSE_CONTEXT_ACTION, 0);
-    } else {
-        // error confirmed with a real console disconnected from the internet
-        constexpr int ORBIS_NET_ERROR_RESOLVER_ETIMEDOUT = 0x804101e2;
-        g_ctx_events.emplace_back(ctxId, ORBIS_NP_MATCHING2_CONTEXT_EVENT_START_OVER,
-                                  ORBIS_NP_MATCHING2_EVENT_CAUSE_CONTEXT_ERROR,
-                                  ORBIS_NET_ERROR_RESOLVER_ETIMEDOUT);
-    }
-
-    return ORBIS_OK;
+    return lifecycle.Start(ctxId,
+        EmulatorSettings.IsConnectedToNetwork() && EmulatorSettings.IsShadNetEnabled());
 }
 
-void ProcessEvents() {
-    decltype(npMatching2ContextCallback) context_callback;
-    decltype(npMatching2LobbyCallback) lobby_callback;
-    decltype(npMatching2RoomCallback) room_callback;
-    decltype(g_ctx_events) context_events;
-    decltype(g_lobby_events) lobby_events;
-    decltype(g_room_events) room_events;
-    {
-        std::scoped_lock lk{g_events_mutex};
-        context_callback = npMatching2ContextCallback;
-        lobby_callback = npMatching2LobbyCallback;
-        room_callback = npMatching2RoomCallback;
-        if (context_callback) context_events.swap(g_ctx_events);
-        if (lobby_callback) lobby_events.swap(g_lobby_events);
-        if (room_callback) room_events.swap(g_room_events);
-    }
-    // A guest callback may register another handler or enqueue a request.
-    // Keep its event storage alive without holding either dispatcher mutex.
-    for (const auto& event : context_events) context_callback(&event);
-    for (const auto& event : lobby_events) lobby_callback(&event);
-    for (const auto& event : room_events) room_callback(&event);
-
-    decltype(g_responses) responses;
-    {
-        std::scoped_lock lk{g_responses_mutex};
-        responses.swap(g_responses);
-    }
-    for (const auto& response : responses) response();
+int PS4_SYSV_ABI sceNpMatching2ContextStop(OrbisNpMatching2ContextId ctxId) {
+    return lifecycle.Stop(ctxId);
 }
 
-struct OrbisNpMatching2InitializeParameter {
-    u64 poolSize;
-    //
-};
+void ProcessEvents() { lifecycle.ProcessEvents(); }
 
 int PS4_SYSV_ABI sceNpMatching2Initialize(OrbisNpMatching2InitializeParameter* param) {
-    LOG_DEBUG(Lib_NpMatching2, "called");
-
-    if (g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_ALREADY_INITIALIZED;
-    }
-
-    g_initialized = true;
-    Libraries::Np::NpManager::RegisterNpCallback("NpMatching2", ProcessEvents);
-
-    return ORBIS_OK;
+    return lifecycle.Initialize([] {
+        Libraries::Np::NpManager::RegisterNpCallback("NpMatching2", ProcessEvents);
+    });
 }
 
 int PS4_SYSV_ABI sceNpMatching2Terminate() {
-    LOG_DEBUG(Lib_NpMatching2, "called");
-
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
-
-    g_initialized = false;
-    Libraries::Np::NpManager::DeregisterNpCallback("NpMatching2");
-
-    return ORBIS_OK;
+    return lifecycle.Terminate([] {
+        Libraries::Np::NpManager::DeregisterNpCallback("NpMatching2");
+    });
 }
 
 int PS4_SYSV_ABI sceNpMatching2SetDefaultRequestOptParam(
     OrbisNpMatching2ContextId ctxId, OrbisNpMatching2RequestOptParam* requestOpt) {
-    LOG_DEBUG(Lib_NpMatching2, "called, ctxId = {}", ctxId);
-
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
-    if (!requestOpt) {
-        return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
-    }
-
-    defaultRequestOptParam = *requestOpt;
-
-    return ORBIS_OK;
+    return lifecycle.SetDefaultOptions(ctxId, requestOpt);
 }
 
 int PS4_SYSV_ABI sceNpMatching2GetServerId(OrbisNpMatching2ContextId ctxId,
                                            OrbisNpMatching2ServerId* serverId) {
     LOG_DEBUG(Lib_NpMatching2, "called, ctxId = {}", ctxId);
 
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
+    if (const int error = lifecycle.Validate(ctxId)) return error;
     if (!serverId) {
         return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
     }
@@ -529,22 +358,22 @@ int PS4_SYSV_ABI sceNpMatching2GetWorldInfoList(OrbisNpMatching2ContextId ctxId,
     LOG_DEBUG(Lib_NpMatching2, "called, ctxId = {}, request.serverId = {}, requestOpt = {}", ctxId,
               request ? request->serverId : 0xFFFF, fmt::ptr(requestOpt));
 
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
+    if (const int error = lifecycle.Validate(ctxId)) return error;
     if (!request || !requestId) {
         return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
     }
 
-    static OrbisNpMatching2RequestId id = 1;
-    *requestId = id++;
+    static std::atomic<OrbisNpMatching2RequestId> id = 1;
+    const auto admitted = lifecycle.AdmitRequest(ctxId, requestOpt);
+    if (const auto* error = std::get_if<int>(&admitted)) return *error;
+    const auto& admission = std::get<Detail::MatchingLifecycle::RequestAdmission>(admitted);
+    const auto reqIdCopy = id.fetch_add(1, std::memory_order_relaxed);
+    int queue_error = 0;
 
-    if (auto optParam = GetOptParam(requestOpt); optParam) {
+    if (auto optParam = admission.options; optParam) {
         LOG_DEBUG(Lib_NpMatching2, "optParam.timeout = {}, optParam.appId = {}", optParam->timeout,
                   optParam->appId);
-        auto reqIdCopy = *requestId;
-        std::scoped_lock lk{g_responses_mutex};
-        g_responses.emplace_back([=]() {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, [=]() {
             OrbisNpMatching2World w{nullptr, 1, 10, 0, 10, 0, {}};
             OrbisNpMatching2GetWorldInfoListResponse resp{&w, 1};
 #ifdef LUMEN_GEN4_ENABLE_FEX_GUEST_CPU
@@ -564,8 +393,11 @@ int PS4_SYSV_ABI sceNpMatching2GetWorldInfoList(OrbisNpMatching2ContextId ctxId,
                              ORBIS_NP_MATCHING2_REQUEST_EVENT_GET_WORLD_INFO_LIST, 0, &resp,
                              optParam->arg);
         });
+    } else {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, {});
     }
-
+    if (queue_error) return queue_error;
+    *requestId = reqIdCopy;
     return ORBIS_OK;
 }
 
@@ -585,27 +417,30 @@ int PS4_SYSV_ABI sceNpMatching2LeaveRoom(OrbisNpMatching2ContextId ctxId,
                                          OrbisNpMatching2RequestId* requestId) {
     LOG_DEBUG(Lib_NpMatching2, "called, ctxId = {}, requestOpt = {}", ctxId, fmt::ptr(requestOpt));
 
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
+    if (const int error = lifecycle.Validate(ctxId)) return error;
     if (!request || !requestId) {
         return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
     }
 
-    static OrbisNpMatching2RequestId id = 500;
-    *requestId = id++;
+    static std::atomic<OrbisNpMatching2RequestId> id = 500;
+    const auto admitted = lifecycle.AdmitRequest(ctxId, requestOpt);
+    if (const auto* error = std::get_if<int>(&admitted)) return *error;
+    const auto& admission = std::get<Detail::MatchingLifecycle::RequestAdmission>(admitted);
+    const auto reqIdCopy = id.fetch_add(1, std::memory_order_relaxed);
+    int queue_error = 0;
 
-    if (auto optParam = GetOptParam(requestOpt); optParam) {
+    if (auto optParam = admission.options; optParam) {
         LOG_DEBUG(Lib_NpMatching2, "optParam.timeout = {}, optParam.appId = {}", optParam->timeout,
                   optParam->appId);
-        std::scoped_lock lk{g_responses_mutex};
-        auto reqIdCopy = *requestId;
-        g_responses.emplace_back([=]() {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, [=]() {
             InvokeNpCallback(optParam->callback, "NP matching request", ctxId, reqIdCopy,
                              ORBIS_NP_MATCHING2_REQUEST_EVENT_LEAVE_ROOM, 0, nullptr, optParam->arg);
         });
+    } else {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, {});
     }
-
+    if (queue_error) return queue_error;
+    *requestId = reqIdCopy;
     return ORBIS_OK;
 }
 
@@ -647,23 +482,23 @@ int PS4_SYSV_ABI sceNpMatching2SearchRoom(OrbisNpMatching2ContextId ctxId,
                                           OrbisNpMatching2RequestId* requestId) {
     LOG_DEBUG(Lib_NpMatching2, "called, ctxId = {}, requestOpt = {}", ctxId, fmt::ptr(requestOpt));
 
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
+    if (const int error = lifecycle.Validate(ctxId)) return error;
     if (!request || !requestId) {
         return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
     }
 
-    static OrbisNpMatching2RequestId id = 1;
-    *requestId = id++;
+    static std::atomic<OrbisNpMatching2RequestId> id = 1;
+    const auto admitted = lifecycle.AdmitRequest(ctxId, requestOpt);
+    if (const auto* error = std::get_if<int>(&admitted)) return *error;
+    const auto& admission = std::get<Detail::MatchingLifecycle::RequestAdmission>(admitted);
+    const auto reqIdCopy = id.fetch_add(1, std::memory_order_relaxed);
+    int queue_error = 0;
 
-    if (auto optParam = GetOptParam(requestOpt); optParam) {
+    if (auto optParam = admission.options; optParam) {
         LOG_DEBUG(Lib_NpMatching2, "optParam.timeout = {}, optParam.appId = {}", optParam->timeout,
                   optParam->appId);
-        std::scoped_lock lk{g_responses_mutex};
-        auto reqIdCopy = *requestId;
         auto requestCopy = *request;
-        g_responses.emplace_back([=]() {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, [=]() {
             OrbisNpMatching2SearchRoomResponseA resp{{0, 0, 0, {}}, nullptr};
 #ifdef LUMEN_GEN4_ENABLE_FEX_GUEST_CPU
             if (optParam->callback != nullptr) {
@@ -678,8 +513,11 @@ int PS4_SYSV_ABI sceNpMatching2SearchRoom(OrbisNpMatching2ContextId ctxId,
             InvokeNpCallback(optParam->callback, "NP matching request", ctxId, reqIdCopy,
                              ORBIS_NP_MATCHING2_REQUEST_EVENT_SEARCH_ROOM_A, 0, &resp, optParam->arg);
         });
+    } else {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, {});
     }
-
+    if (queue_error) return queue_error;
+    *requestId = reqIdCopy;
     return ORBIS_OK;
 }
 
@@ -696,28 +534,31 @@ int PS4_SYSV_ABI sceNpMatching2SetUserInfo(OrbisNpMatching2ContextId ctxId,
                                            OrbisNpMatching2RequestId* requestId) {
     LOG_DEBUG(Lib_NpMatching2, "called, ctxId = {}, requestOpt = {}", ctxId, fmt::ptr(requestOpt));
 
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
+    if (const int error = lifecycle.Validate(ctxId)) return error;
     if (!request || !requestId) {
         return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
     }
 
-    static OrbisNpMatching2RequestId id = 100;
-    *requestId = id++;
+    static std::atomic<OrbisNpMatching2RequestId> id = 100;
+    const auto admitted = lifecycle.AdmitRequest(ctxId, requestOpt);
+    if (const auto* error = std::get_if<int>(&admitted)) return *error;
+    const auto& admission = std::get<Detail::MatchingLifecycle::RequestAdmission>(admitted);
+    const auto reqIdCopy = id.fetch_add(1, std::memory_order_relaxed);
+    int queue_error = 0;
 
-    if (auto optParam = GetOptParam(requestOpt); optParam) {
+    if (auto optParam = admission.options; optParam) {
         LOG_DEBUG(Lib_NpMatching2, "optParam.timeout = {}, optParam.appId = {}", optParam->timeout,
                   optParam->appId);
-        std::scoped_lock lk{g_responses_mutex};
-        auto reqIdCopy = *requestId;
-        g_responses.emplace_back([=]() {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, [=]() {
             InvokeNpCallback(optParam->callback, "NP matching request", ctxId, reqIdCopy,
                              ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_USER_INFO, 0, nullptr,
                              optParam->arg);
         });
+    } else {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, {});
     }
-
+    if (queue_error) return queue_error;
+    *requestId = reqIdCopy;
     return ORBIS_OK;
 }
 
@@ -726,28 +567,31 @@ int PS4_SYSV_ABI sceNpMatching2SendRoomMessage(OrbisNpMatching2ContextId ctxId, 
                                                OrbisNpMatching2RequestId* requestId) {
     LOG_DEBUG(Lib_NpMatching2, "called, ctxId = {}, requestOpt = {}", ctxId, fmt::ptr(requestOpt));
 
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
+    if (const int error = lifecycle.Validate(ctxId)) return error;
     if (!request || !requestId) {
         return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
     }
 
-    static OrbisNpMatching2RequestId id = 1000;
-    *requestId = id++;
+    static std::atomic<OrbisNpMatching2RequestId> id = 1000;
+    const auto admitted = lifecycle.AdmitRequest(ctxId, requestOpt);
+    if (const auto* error = std::get_if<int>(&admitted)) return *error;
+    const auto& admission = std::get<Detail::MatchingLifecycle::RequestAdmission>(admitted);
+    const auto reqIdCopy = id.fetch_add(1, std::memory_order_relaxed);
+    int queue_error = 0;
 
-    if (auto optParam = GetOptParam(requestOpt); optParam) {
+    if (auto optParam = admission.options; optParam) {
         LOG_DEBUG(Lib_NpMatching2, "optParam.timeout = {}, optParam.appId = {}", optParam->timeout,
                   optParam->appId);
-        std::scoped_lock lk{g_responses_mutex};
-        auto reqIdCopy = *requestId;
-        g_responses.emplace_back([=]() {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, [=]() {
             InvokeNpCallback(optParam->callback, "NP matching request", ctxId, reqIdCopy,
                              ORBIS_NP_MATCHING2_REQUEST_EVENT_SEND_ROOM_MESSAGE, 0, nullptr,
                              optParam->arg);
         });
+    } else {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, {});
     }
-
+    if (queue_error) return queue_error;
+    *requestId = reqIdCopy;
     return ORBIS_OK;
 }
 
@@ -756,28 +600,31 @@ int PS4_SYSV_ABI sceNpMatching2SetRoomDataExternal(OrbisNpMatching2ContextId ctx
                                                    OrbisNpMatching2RequestId* requestId) {
     LOG_DEBUG(Lib_NpMatching2, "called, ctxId = {}, requestOpt = {}", ctxId, fmt::ptr(requestOpt));
 
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
+    if (const int error = lifecycle.Validate(ctxId)) return error;
     if (!request || !requestId) {
         return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
     }
 
-    static OrbisNpMatching2RequestId id = 800;
-    *requestId = id++;
+    static std::atomic<OrbisNpMatching2RequestId> id = 800;
+    const auto admitted = lifecycle.AdmitRequest(ctxId, requestOpt);
+    if (const auto* error = std::get_if<int>(&admitted)) return *error;
+    const auto& admission = std::get<Detail::MatchingLifecycle::RequestAdmission>(admitted);
+    const auto reqIdCopy = id.fetch_add(1, std::memory_order_relaxed);
+    int queue_error = 0;
 
-    if (auto optParam = GetOptParam(requestOpt); optParam) {
+    if (auto optParam = admission.options; optParam) {
         LOG_DEBUG(Lib_NpMatching2, "optParam.timeout = {}, optParam.appId = {}", optParam->timeout,
                   optParam->appId);
-        std::scoped_lock lk{g_responses_mutex};
-        auto reqIdCopy = *requestId;
-        g_responses.emplace_back([=]() {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, [=]() {
             InvokeNpCallback(optParam->callback, "NP matching request", ctxId, reqIdCopy,
                              ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_ROOM_DATA_EXTERNAL, 0, nullptr,
                              optParam->arg);
         });
+    } else {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, {});
     }
-
+    if (queue_error) return queue_error;
+    *requestId = reqIdCopy;
     return ORBIS_OK;
 }
 
@@ -786,28 +633,31 @@ int PS4_SYSV_ABI sceNpMatching2SetRoomDataInternal(OrbisNpMatching2ContextId ctx
                                                    OrbisNpMatching2RequestId* requestId) {
     LOG_DEBUG(Lib_NpMatching2, "called, ctxId = {}, requestOpt = {}", ctxId, fmt::ptr(requestOpt));
 
-    if (!g_initialized) {
-        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    }
+    if (const int error = lifecycle.Validate(ctxId)) return error;
     if (!request || !requestId) {
         return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
     }
 
-    static OrbisNpMatching2RequestId id = 200;
-    *requestId = id++;
+    static std::atomic<OrbisNpMatching2RequestId> id = 200;
+    const auto admitted = lifecycle.AdmitRequest(ctxId, requestOpt);
+    if (const auto* error = std::get_if<int>(&admitted)) return *error;
+    const auto& admission = std::get<Detail::MatchingLifecycle::RequestAdmission>(admitted);
+    const auto reqIdCopy = id.fetch_add(1, std::memory_order_relaxed);
+    int queue_error = 0;
 
-    if (auto optParam = GetOptParam(requestOpt); optParam) {
+    if (auto optParam = admission.options; optParam) {
         LOG_DEBUG(Lib_NpMatching2, "optParam.timeout = {}, optParam.appId = {}", optParam->timeout,
                   optParam->appId);
-        std::scoped_lock lk{g_responses_mutex};
-        auto reqIdCopy = *requestId;
-        g_responses.emplace_back([=]() {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, [=]() {
             InvokeNpCallback(optParam->callback, "NP matching request", ctxId, reqIdCopy,
                              ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_ROOM_DATA_INTERNAL, 0, nullptr,
                              optParam->arg);
         });
+    } else {
+        queue_error = lifecycle.QueueResponse(ctxId, admission, {});
     }
-
+    if (queue_error) return queue_error;
+    *requestId = reqIdCopy;
     return ORBIS_OK;
 }
 
@@ -839,6 +689,10 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
                  sceNpMatching2RegisterRoomEventCallback);
     LIB_FUNCTION("0UMeWRGnZKA", "libSceNpMatching2", 1, "libSceNpMatching2",
                  sceNpMatching2RegisterSignalingCallback);
+    LIB_FUNCTION("Nz-ZE7ur32I", "libSceNpMatching2", 1, "libSceNpMatching2",
+                 sceNpMatching2DestroyContext);
+    LIB_FUNCTION("-f6M4caNe8k", "libSceNpMatching2", 1, "libSceNpMatching2",
+                 sceNpMatching2ContextStop);
     LIB_FUNCTION("7vjNQ6Z1op0", "libSceNpMatching2", 1, "libSceNpMatching2",
                  sceNpMatching2ContextStart);
     LIB_FUNCTION("LhCPctIICxQ", "libSceNpMatching2", 1, "libSceNpMatching2",

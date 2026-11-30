@@ -22,6 +22,12 @@
 #include <memory>
 #include <vector>
 #include <unistd.h>
+#if defined(__ANDROID__)
+#include <sys/mman.h>
+#elif defined(__APPLE__)
+#include <TargetConditionals.h>
+#include "core/darwin_vm.h"
+#endif
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line=%d: %s\n", __LINE__, #x); std::abort(); } } while (0)
 
@@ -40,17 +46,20 @@ public:
         info.initialized = true;
     }
 
-    static VAddr Map(MemoryManager& memory, VAddr hint, PAddr physical, u64 size) {
+    static VAddr Map(MemoryManager& memory, VAddr hint, PAddr physical, u64 size,
+                     VMAType type = VMAType::Direct, MemoryProt prot = MemoryProt::CpuReadWrite) {
         Fex::MemoryMutationScope publication;
         CHECK(publication.Valid());
         std::scoped_lock lock{memory.mutex, memory.unmap_mutex};
         const auto generation = memory.mapping_generation.BeginMutation();
         const auto address = memory.SearchFree(hint, size, Granule);
         CHECK(address != static_cast<VAddr>(-1));
-        auto area = memory.CreateArea(address, size, MemoryProt::CpuReadWrite,
-            MemoryMapFlags::NoCoalesce, VMAType::Direct, "backing alias contract", Granule);
-        area->second.phys_areas.emplace(0, PhysicalMemoryArea{
-            physical, size, 3, PhysicalMemoryType::Mapped});
+        auto area = memory.CreateArea(address, size, prot,
+            MemoryMapFlags::NoCoalesce, type, "backing alias contract", Granule);
+        if (physical != static_cast<PAddr>(-1)) {
+            area->second.phys_areas.emplace(0, PhysicalMemoryArea{
+                physical, size, 3, PhysicalMemoryType::Mapped});
+        }
         CHECK(memory.impl.Map(address, size, physical) == reinterpret_cast<void*>(address));
         publication.Publish(address, size, true);
         return address;
@@ -69,15 +78,15 @@ public:
         return memory.SearchFree(hint, size, alignment);
     }
 
-    static VAddr Reserve(MemoryManager& memory, VAddr hint, u64 size) {
+    static VAddr Reserve(MemoryManager& memory, VAddr hint, u64 size, u32 alignment = Granule) {
         Fex::MemoryMutationScope publication;
         CHECK(publication.Valid());
         std::scoped_lock lock{memory.mutex, memory.unmap_mutex};
         const auto generation = memory.mapping_generation.BeginMutation();
-        const auto address = memory.SearchFree(hint, size, Granule);
+        const auto address = memory.SearchFree(hint, size, alignment);
         CHECK(address != static_cast<VAddr>(-1));
         memory.CreateArea(address, size, MemoryProt::NoAccess, MemoryMapFlags::NoFlags,
-                          VMAType::Reserved, "module reservation contract", Granule);
+                          VMAType::Reserved, "module reservation contract", alignment);
         return address;
     }
 };
@@ -102,19 +111,48 @@ void CheckDarwinModulePlacement(Core::MemoryManager& memory) {
     constexpr auto G = Fixture::Granule;
     constexpr VAddr ModuleHint = 0x800000000ULL;
     constexpr VAddr UserBegin = 0x7000000000ULL;
-    constexpr VAddr UserEnd = 0x8000000000ULL;
+    const VAddr UserEnd = UserBegin + memory.GetAddressSpace().UserVirtualSize();
     constexpr u64 Size = 32ULL * 1024 * 1024;
     CHECK(memory.GetAddressSpace().UserVirtualBase() == UserBegin);
-    CHECK(memory.GetAddressSpace().UserVirtualSize() == UserEnd - UserBegin);
+    CHECK(UserEnd <= (1ULL << 40));
     CHECK(!memory.IsValidMapping(0x1000000000ULL)); // Native GPU carveout.
     CHECK(!memory.IsValidMapping(UserBegin - G, G));
     CHECK(!memory.IsValidMapping(UserEnd));
     CHECK(Fixture::Search(memory, UserEnd, G, G) == static_cast<VAddr>(-1));
+#if !TARGET_OS_IPHONE
+    Lumen::DarwinVM::AddressBounds host_bounds;
+    CHECK(Lumen::DarwinVM::QueryAddressBounds(host_bounds) == KERN_SUCCESS);
+    CHECK(UserEnd == std::min<VAddr>(1ULL << 40, host_bounds.end - (32ULL << 30)));
+    // A non-fixed 64-GiB reservation must find one contiguous guest-owned
+    // span even with the loader, shared cache and native allocations present.
+    constexpr u64 reservation_size = 64ULL << 30;
+    constexpr u64 alignment = 1ULL << 30;
+    const auto large = Fixture::Reserve(memory, 0x1000000000ULL, reservation_size, alignment);
+    CHECK(large >= UserBegin && large <= UserEnd - reservation_size && large % alignment == 0);
+    CHECK(memory.IsValidMapping(large, reservation_size));
+    CHECK(memory.IsValidGpuMapping(large, reservation_size));
+#if defined(ARCH_ARM64)
+    constexpr u64 streaming_size = 472ULL << 30;
+    const auto streaming = Fixture::Reserve(memory, 0x1000000000ULL, streaming_size);
+    CHECK(memory.IsValidMapping(streaming, streaming_size));
+    CHECK(large + reservation_size <= streaming || streaming + streaming_size <= large);
+    Fixture::Unmap(memory, streaming, streaming_size);
+#endif
+    CHECK(memory.IsValidGpuMapping((1ULL << 40) - G, G));
+    CHECK(!memory.IsValidGpuMapping((1ULL << 40) - G, G + 1));
+    CHECK(!memory.IsValidGpuMapping(UINT64_MAX - G + 1, G));
+    Fixture::Unmap(memory, large, reservation_size);
+#else
+    CHECK(UserEnd == 0x8000000000ULL);
+#endif
 
     // Exercise the loader's search/reservation sequence at its usual hint.
     // Native host holes must be skipped without losing the high user window.
+    const auto first_fit = Fixture::Search(memory, ModuleHint, Size, G);
     const auto reserved = Fixture::Reserve(memory, ModuleHint, Size);
-    CHECK(reserved >= UserBegin && reserved <= UserEnd - Size);
+    CHECK(reserved == first_fit && reserved >= ModuleHint && reserved <= UserEnd - Size);
+    CHECK(memory.NameVirtualRange(0x1000000000ULL, G, "host hole") == 0);
+    CHECK(memory.NameVirtualRange(UINT64_MAX - G + 1, G, "overflow") == ORBIS_KERNEL_ERROR_EINVAL);
     Libraries::Kernel::OrbisVirtualQueryInfo info{};
     CHECK(memory.VirtualQuery(reserved, 0, &info) == 0 && !info.is_committed &&
           info.start == reserved && info.end == reserved + Size && info.protection == 0);
@@ -127,9 +165,30 @@ void CheckDarwinModulePlacement(Core::MemoryManager& memory) {
     // space and usable by the same FEX publication path as the low aliases.
     const auto physical = memory.Allocate(G, memory.GetTotalDirectSize(), Size, G, 3);
     CHECK(physical != static_cast<PAddr>(-1));
+    const auto page_stats = [&] {
+        std::array<s32, 4> values{};
+        CHECK(memory.GetPageTableStats(&values[0], &values[1], &values[2], &values[3]) == 0);
+        return values;
+    };
+    CHECK(memory.GetPageTableStats(nullptr, nullptr, nullptr, nullptr) == ORBIS_KERNEL_ERROR_EFAULT);
+    const auto before_mapping = page_stats();
     const auto a = Fixture::Map(memory, ModuleHint, physical, Size);
-    const auto b = Fixture::Map(memory, a + Size, physical, Size);
+    VAddr second_hint = a + Size;
+#if !TARGET_OS_IPHONE
+    if (UserEnd > (1ULL << 39) + Size) second_hint = std::max<VAddr>(second_hint, 1ULL << 39);
+#endif
+    const auto b = Fixture::Map(memory, second_hint, physical, Size, Core::VMAType::Direct,
+                                Core::MemoryProt::CpuReadWrite | Core::MemoryProt::GpuReadWrite);
+    const auto mapped_stats = page_stats();
+    const auto entries = [](VAddr address) {
+        constexpr u64 span = 2ULL << 20;
+        return static_cast<s32>((address + Size - 1) / span - address / span + 1);
+    };
+    CHECK(mapped_stats[0] == before_mapping[0] && mapped_stats[2] == before_mapping[2]);
+    CHECK(mapped_stats[1] == before_mapping[1] - entries(a) - entries(b));
+    CHECK(mapped_stats[3] == before_mapping[3] - entries(b));
     CHECK(a == reserved && b >= a + Size && b <= UserEnd - Size);
+    CHECK(b >= second_hint);
     const u8 first = 0x6D, last = 0xB7;
     CHECK(memory.TryWriteBacking(reinterpret_cast<void*>(a), &first, 1));
     CHECK(memory.TryWriteBacking(reinterpret_cast<void*>(a + Size - 1), &last, 1));
@@ -137,8 +196,104 @@ void CheckDarwinModulePlacement(Core::MemoryManager& memory) {
     CHECK(*reinterpret_cast<const u8*>(b + Size - 1) == last);
     Fixture::Unmap(memory, b, Size);
     Fixture::Unmap(memory, a, Size);
+    CHECK(page_stats() == before_mapping);
     CHECK(memory.Free(physical, Size, false) == 0);
     std::puts("Darwin module hint fallback and high user-window alias contracts PASS");
+#endif
+}
+
+void CheckAndroidHighUserWindow(Core::MemoryManager& memory) {
+#if defined(__ANDROID__) && defined(LUMEN_GEN4_HOST_RUNTIME)
+    using Fixture = Core::MemoryBackingAliasTest;
+    constexpr auto G = Fixture::Granule;
+    constexpr VAddr UserBegin = 64ULL << 30;
+    constexpr VAddr HighBegin = 256ULL << 30;
+    constexpr VAddr UserEnd = (1ULL << 39) - (128ULL << 30);
+    constexpr u64 Size = 128ULL << 20;
+    CHECK(memory.GetAddressSpace().UserVirtualBase() == UserBegin);
+    CHECK(memory.GetAddressSpace().UserVirtualSize() == UserEnd - UserBegin);
+    CHECK(memory.IsValidMapping(HighBegin, Size));
+    CHECK(Fixture::Search(memory, HighBegin, Size, G) == HighBegin);
+    CHECK(!memory.IsValidMapping(UserEnd));
+    CHECK(!memory.IsValidMapping(UserEnd - G, 2 * G));
+    CHECK(Fixture::Search(memory, UserEnd, G, G) == static_cast<VAddr>(-1));
+    CHECK(Fixture::Search(memory, UserEnd - G, 2 * G, G) == static_cast<VAddr>(-1));
+    const VAddr nativeCode = Common::AlignDown(
+        reinterpret_cast<VAddr>(&CheckAndroidHighUserWindow), G);
+    CHECK(!memory.IsValidMapping(nativeCode, G));
+
+    // A native allocator must still be able to reserve a complete aligned-span
+    // request above the guest window without entering the guest ledger.
+    constexpr u64 NativeSpanRequest = 512ULL << 20;
+    void* nativeSpan = MAP_FAILED;
+    constexpr VAddr NativeProbeEnd = UserEnd + (64ULL << 30);
+    for (VAddr hint = UserEnd; hint <= NativeProbeEnd - NativeSpanRequest;
+         hint += NativeSpanRequest) {
+        nativeSpan = mmap(reinterpret_cast<void*>(hint), NativeSpanRequest,
+                          PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
+                          -1, 0);
+        if (nativeSpan != MAP_FAILED) {
+            CHECK(nativeSpan == reinterpret_cast<void*>(hint));
+            break;
+        }
+    }
+    CHECK(nativeSpan != MAP_FAILED);
+    const auto nativeAddress = reinterpret_cast<VAddr>(nativeSpan);
+    CHECK(nativeAddress >= UserEnd);
+    CHECK(nativeAddress + NativeSpanRequest <= NativeProbeEnd);
+    CHECK(!memory.IsValidMapping(nativeAddress, NativeSpanRequest));
+    static_cast<u8*>(nativeSpan)[0] = 0x42;
+    static_cast<u8*>(nativeSpan)[NativeSpanRequest - 1] = 0x24;
+
+    // Exercise a complete heap-sized mapping at the former upper boundary,
+    // using the production reservation ledger and real physical backing.
+    const auto physical = memory.Allocate(G, memory.GetTotalDirectSize(), Size, G, 3);
+    CHECK(physical != static_cast<PAddr>(-1));
+    const auto high = Fixture::Map(memory, HighBegin, physical, Size);
+    const auto low = Fixture::Map(memory, UserBegin, physical, Size);
+    CHECK(high == HighBegin && low >= UserBegin && low <= HighBegin - Size);
+    const u8 first = 0x6D, last = 0xB7;
+    std::vector<Alias> aliases;
+    CHECK(memory.TryWriteBacking(reinterpret_cast<void*>(high), &first, 1, &aliases));
+    CheckAliases(aliases, {{high, 1}, {low, 1}});
+    CHECK(*reinterpret_cast<const u8*>(low) == first);
+    CHECK(memory.TryWriteBacking(reinterpret_cast<void*>(low + Size - 1), &last, 1, &aliases));
+    CheckAliases(aliases, {{low + Size - 1, 1}, {high + Size - 1, 1}});
+    CHECK(*reinterpret_cast<const u8*>(high + Size - 1) == last);
+
+    Libraries::Kernel::OrbisVirtualQueryInfo info{};
+    CHECK(memory.VirtualQuery(high, 0, &info) == 0 && info.is_committed &&
+          info.start == high && info.end == high + Size);
+    const auto generation = memory.MappingGeneration();
+    for (const auto flags : {Core::MemoryMapFlags::Fixed,
+                            Core::MemoryMapFlags::Fixed | Core::MemoryMapFlags::NoOverwrite}) {
+        for (const auto [address, size] : std::array<Alias, 3>{{
+                 {UserEnd, G}, {UserEnd - G, 2 * G}, {nativeCode, G}}}) {
+            void* output = reinterpret_cast<void*>(0x1234);
+            // Rejection must precede every map/unmap effect, including GPU
+            // callbacks. No rasterizer is installed in this production fixture.
+            CHECK(memory.MapMemory(&output, address, size, Core::MemoryProt::CpuReadWrite,
+                flags, Core::VMAType::Reserved) == ORBIS_KERNEL_ERROR_ENOMEM);
+            CHECK(output == reinterpret_cast<void*>(0x1234));
+        }
+    }
+    CHECK(memory.MappingGeneration() == generation);
+    CHECK(static_cast<u8*>(nativeSpan)[0] == 0x42 &&
+          static_cast<u8*>(nativeSpan)[NativeSpanRequest - 1] == 0x24);
+    CHECK(memory.VirtualQuery(high, 0, &info) == 0 && info.is_committed &&
+          info.start == high && info.end == high + Size);
+    CHECK(*reinterpret_cast<const u8*>(high) == first &&
+          *reinterpret_cast<const u8*>(low) == first);
+    CHECK(*reinterpret_cast<const u8*>(high + Size - 1) == last &&
+          *reinterpret_cast<const u8*>(low + Size - 1) == last);
+    Fixture::Unmap(memory, low, Size);
+    Fixture::Unmap(memory, high, Size);
+    CHECK(memory.Free(physical, Size, false) == 0);
+    CHECK(Fixture::Search(memory, HighBegin, Size, G) == HighBegin);
+    CHECK(munmap(nativeSpan, NativeSpanRequest) == 0);
+    std::printf("Android high user-window contracts PASS: 256 GiB mapping, shared physical aliases, side-effect-free 384 GiB boundary and native-code rejection (host=0x%llx)\n",
+                static_cast<unsigned long long>(nativeCode));
 #endif
 }
 
@@ -342,11 +497,43 @@ void CheckSparseCompare(Core::MemoryManager& memory) {
     CHECK(!memory.CompareSparseMemoryFromBacking(0, bytes.data(), 0));
     CHECK(!memory.CompareSparseMemoryFromBacking(std::numeric_limits<VAddr>::max(),
                                                 bytes.data(), 1));
+    std::array<u8, 16> entry{};
+    const auto address = a + G - entry.size();
+    CHECK(memory.TryReadGpuBacking(address, entry.data(), entry.size()));
+    CHECK(std::ranges::all_of(entry, [](u8 b) { return b == 0x5a; }));
+    const u8 changed = 0x87;
+    CHECK(memory.TryWriteBacking(reinterpret_cast<void*>(address), &changed, 1));
+    CHECK(memory.TryReadGpuBacking(address, entry.data(), entry.size()));
+    CHECK(entry.front() == changed && entry.back() == 0x5a);
+    CHECK(memory.TryWriteBacking(reinterpret_cast<void*>(address), bytes.data(), 1));
+    CHECK(!memory.TryReadGpuBacking(a + G - 8, entry.data(), entry.size()));
+    CHECK(!memory.TryReadGpuBacking(UINTPTR_MAX - 7, entry.data(), entry.size()));
+    CHECK(!memory.TryReadGpuBacking(a, nullptr, entry.size()));
+    CHECK(!memory.TryReadGpuBacking(a, entry.data(), 0));
     memory.GetAddressSpace().Protect(a, 3 * G, Core::MemoryPermission::ReadWrite);
+    CHECK(memory.Protect(a, G, Core::MemoryProt::NoAccess) == 0);
+    CHECK(!memory.TryReadGpuBacking(a, entry.data(), entry.size()));
+    CHECK(memory.Protect(a, G, Core::MemoryProt::GpuWrite) == 0);
+    CHECK(!memory.TryReadGpuBacking(a, entry.data(), entry.size()));
+    CHECK(memory.Protect(a, G, Core::MemoryProt::GpuRead) == 0);
+    CHECK(memory.TryReadGpuBacking(address, entry.data(), entry.size()));
+    CHECK(memory.Protect(a, G, Core::MemoryProt::CpuReadWrite) == 0);
+
 
     // A warmed mapped-range entry must be invalid after unmapping. Sparse
     // comparison reads zeroes for the hole and must not dereference that page.
     Fixture::Unmap(memory, b, G);
+    CHECK(!memory.TryReadGpuBacking(b, entry.data(), entry.size()));
+    const auto stack = Fixture::Map(memory, b, static_cast<PAddr>(-1), G, Core::VMAType::Stack);
+    CHECK(stack == b);
+    entry.fill(0x49);
+    std::memcpy(reinterpret_cast<void*>(stack), entry.data(), entry.size());
+    entry.fill(0);
+    CHECK(memory.TryReadGpuBacking(stack, entry.data(), entry.size()));
+    CHECK(std::ranges::all_of(entry, [](u8 b) { return b == 0x49; }));
+    CHECK(memory.Protect(stack, G, Core::MemoryProt::NoAccess) == 0);
+    CHECK(!memory.TryReadGpuBacking(stack, entry.data(), entry.size()));
+    Fixture::Unmap(memory, stack, G);
     CHECK(!memory.CompareSparseMemory(a, bytes.data(), bytes.size()));
     std::fill(bytes.begin() + G, bytes.begin() + 2 * G, 0);
     CHECK(memory.CompareSparseMemory(a, bytes.data(), bytes.size()));
@@ -476,6 +663,7 @@ int main() {
         CHECK(std::holds_alternative<std::unique_ptr<Core::Fex::GuestEngine>>(result));
         auto engine = std::move(std::get<std::unique_ptr<Core::Fex::GuestEngine>>(result));
         CheckDarwinModulePlacement(memory);
+        CheckAndroidHighUserWindow(memory);
         CheckDisjointRegions(memory, path);
         CheckBacking(memory);
         CheckMappedRanges(memory);

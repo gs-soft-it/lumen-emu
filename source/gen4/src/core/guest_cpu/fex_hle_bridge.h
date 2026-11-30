@@ -25,9 +25,7 @@ public:
 
     Fex::EngineResult<bool> Invoke(HleCallFrame& frame) override;
     std::optional<GuestExecutionRange> QueryExecutableRange(std::uintptr_t address) override;
-#ifndef LUMEN_GEN4_DIRECT_FEX
     bool QueryMemoryAccess(std::uintptr_t address, std::size_t size, bool writable) override;
-#endif
 
 private:
     struct HostRange final {

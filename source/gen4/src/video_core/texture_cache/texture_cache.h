@@ -6,6 +6,8 @@
 #include <array>
 #include <condition_variable>
 #include <mutex>
+#include <ranges>
+#include <span>
 #include <thread>
 #include <unordered_set>
 #include <boost/container/small_vector.hpp>
@@ -32,6 +34,8 @@ class BufferCache;
 class PageManager;
 
 class TextureCache {
+    friend class TextureGarbageCollectionContractTest;
+    friend class TextureLookupContractTest;
     // Default values for garbage collection
     static constexpr s64 DEFAULT_PRESSURE_GC_MEMORY = 1_GB + 512_MB;
     static constexpr s64 DEFAULT_CRITICAL_GC_MEMORY = 3_GB;
@@ -86,10 +90,14 @@ public:
     }
 
     /// Invalidates any image in the logical page range.
-    bool InvalidateMemory(VAddr addr, size_t size, bool only_unwatched_buffers = false);
+    bool InvalidateMemory(VAddr addr, size_t size, bool only_unwatched_buffers = false,
+                          bool exact_cpu_write = true);
 
     /// Marks an image as dirty if it exists at the provided address.
     void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
+    void MarkStencilWritten(Image& image);
+    enum class StencilBufferAccess { Read, Write, Overwrite };
+    void PrepareStencilBuffer(VAddr address, size_t size, StencilBufferAccess access);
 
     /// Evicts any images that overlap the unmapped range.
     void UnmapMemory(VAddr cpu_addr, size_t size);
@@ -131,11 +139,12 @@ public:
     [[nodiscard]] std::tuple<ImageId, int, int> ResolveOverlap(const ImageInfo& info,
                                                                BindingType binding,
                                                                ImageId cache_img_id,
-                                                               ImageId merged_image_id);
+                                                               ImageId merged_image_id,
+                                                               std::unique_lock<std::mutex>& lock);
 
     /// Resolves depth overlap and either re-creates the image or returns existing one
     [[nodiscard]] ImageId ResolveDepthOverlap(const ImageInfo& requested_info, BindingType binding,
-                                              ImageId cache_img_id);
+                                              ImageId cache_img_id, std::unique_lock<std::mutex>& lock);
 
     /// Recreates a backing whose dimension cannot support the requested view.
     [[nodiscard]] ImageId ResolveDimensionOverlap(const ImageInfo& requested_info,
@@ -146,11 +155,16 @@ public:
 
     /// Reuploads image contents.
     void RefreshImage(Image& image);
+    void PreserveStencil(Image& image);
+    void RestoreStencil(Image& image);
+    void PrepareStencilUnmap(VAddr address, size_t size);
+    static bool HasGuestStencil(const Image& image);
+    void RecordStencilCpuWrite(Image& proxy, VAddr addr, size_t size, bool exact);
 
     /// Retrieves the sampler that matches the provided S# descriptor.
     [[nodiscard]] vk::Sampler GetSampler(const AmdGpu::Sampler& sampler,
                                          AmdGpu::BorderColorBuffer border_color_base,
-                                         bool is_compare);
+                                         bool is_compare, vk::SamplerMipmapMode mip_mode);
 
     /// Retrieves the image with the specified id.
     [[nodiscard]] Image& GetImage(ImageId id) {
@@ -264,6 +278,19 @@ public:
     }
 
 private:
+    // Images with this start address are all registered in its first page.
+    // Choose the traversal order before filtering so either end can stop early.
+    auto ImagesStartingAt(VAddr address, size_t size, auto order) {
+        const auto* page = page_table.find(address >> Traits::PageBits);
+        const std::span<const ImageId> ids = page ? std::span<const ImageId>{page->data(), page->size()}
+                                                  : std::span<const ImageId>{};
+        return order(ids) | std::views::filter([this, address, size](ImageId id) {
+            const auto& image = slot_images[id];
+            return image.info.guest_address == address && !(image.flags & ImageFlagBits::Picked) &&
+                   image.Overlaps(address, size);
+        });
+    }
+
     /// Iterate over all page indices in a range
     template <typename Func>
     static void ForEachPage(PAddr addr, size_t size, Func&& func) {
@@ -336,7 +363,7 @@ private:
     Common::SlotVector<Image> slot_images;
     Common::SlotVector<ImageView> slot_image_views;
     // One guest S# can serve both ordinary and comparison instructions.
-    std::array<tsl::robin_map<u64, Sampler>, 2> samplers;
+    std::array<tsl::robin_map<SamplerKey, Sampler, SamplerKeyHash>, 2> samplers;
     tsl::robin_map<vk::Format, ImageId> null_images;
     std::unordered_set<ImageId> download_images;
     u64 total_used_memory = 0;

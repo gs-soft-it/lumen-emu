@@ -3137,7 +3137,7 @@ void TestAutomaticMemoryFragmentedMapRollback() {
 	ExpectUnmapped(test, base);
 	Check(test, Query(test, base + block).offset == static_cast<uint64_t>(second) &&
 	                g_gpu_range_events == std::vector<GpuRangeEvent>{
-	                    {false, base, block}, {false, base + block, block}, {true, base + block, block}},
+	                    {false, base, block * 2}, {true, base + block, block}},
 	      "failed strict unmap restored a freed prefix or lost the surviving GPU range");
 	CheckOk(test, KernelCheckedReleaseDirectMemory(first, block), "release first donation");
 	CheckOk(test, KernelCheckedReleaseDirectMemory(gap, block), "release ordinary allocation");

@@ -11,6 +11,7 @@
 #include "libs/libs.h"
 #include "loader/guestExecution.h"
 #include "loader/runtimeLinker.h"
+#include "loader/systemContent.h"
 #include "loader/timer.h"
 
 #include <array>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <string>
 #include <unistd.h>
@@ -64,6 +66,37 @@ void CheckLibc(uint64_t memory) {
           "strcpy no longer occupies the incompatible strcpy_s NID");
 }
 
+void CheckPlayGo(uint64_t memory, const std::filesystem::path& directory) {
+    auto* handle = reinterpret_cast<int*>(memory);
+    auto* ids = reinterpret_cast<uint16_t*>(memory + 16);
+    auto* loci = reinterpret_cast<int8_t*>(memory + 32);
+    *handle = -1;
+    ids[0] = 0;
+    Check(static_cast<int32_t>(Invoke("M1Gma1ocrGE", {memory, 0})) == Libs::PlayGo::PLAYGO_ERROR_NOT_SUPPORT_PLAYGO &&
+              *handle == -1 && static_cast<int32_t>(Invoke("uWIYLFkkwqk", {1, memory + 16, 1, memory + 32})) ==
+                                  Libs::PlayGo::PLAYGO_ERROR_BAD_CHUNK_ID,
+          "missing PlayGo metadata leaves the package without reported chunks");
+
+    const auto param = directory / "param.json";
+    const std::array<uint8_t, 12> chunk_header {'p', 'l', 'g', 'o', 0, 0, 0, 0, 0, 0, 3, 0};
+    Check(std::ofstream(param) << "{}" &&
+              std::ofstream(directory / "playgo-chunk.dat", std::ios::binary)
+                  .write(reinterpret_cast<const char*>(chunk_header.data()), chunk_header.size()),
+          "write synthetic PlayGo metadata with three chunks");
+    Loader::SystemContentLoadParamSfo(param);
+    Check(Invoke("M1Gma1ocrGE", {memory, 0}) == 0 && *handle == 1,
+          "PlayGo retries the lookup after installing package metadata");
+    ids[0] = 2; ids[1] = 0; ids[2] = 1;
+    Check(Invoke("uWIYLFkkwqk", {1, memory + 16, 3, memory + 32}) == 0 &&
+              loci[0] == 3 && loci[1] == 3 && loci[2] == 3,
+          "one PlayGo count validates a list in guest order");
+    ids[1] = 3;
+    loci[0] = loci[1] = loci[2] = -1;
+    Check(static_cast<int32_t>(Invoke("uWIYLFkkwqk", {1, memory + 16, 3, memory + 32})) ==
+              Libs::PlayGo::PLAYGO_ERROR_BAD_CHUNK_ID && loci[0] == 3 && loci[1] == -1 && loci[2] == -1,
+          "invalid PlayGo chunk preserves the exact completed output prefix");
+}
+
 void CheckFilesystem(uint64_t memory, const std::filesystem::path& directory) {
     auto* bytes = reinterpret_cast<char*>(memory);
     std::memcpy(bytes, "guest\n", 6);
@@ -80,6 +113,24 @@ void CheckFilesystem(uint64_t memory, const std::filesystem::path& directory) {
           Invoke("juWbTNM+8hw", {uint64_t(fd)}) == 0 &&
           FileSystem::KernelLseek(fd, 0, 1) == 6,
           "translated write and fsync preserve the file offset");
+    Check(FileSystem::KernelMkdir("/savedata0/fsync.dat", 0700) == Kernel::KERNEL_ERROR_EEXIST &&
+          FileSystem::KernelMkdir("/savedata0/sub", 0700) == 0 &&
+          FileSystem::KernelUnlink("/savedata0/sub") == Kernel::KERNEL_ERROR_EPERM &&
+          FileSystem::KernelCheckReachability("/savedata0/fsync.dat") == 0 &&
+          FileSystem::KernelCheckReachability("/savedata0/sub") == 0 &&
+          FileSystem::KernelCheckReachability("/savedata0/missing") == Kernel::KERNEL_ERROR_ENOENT,
+          "shared metadata query distinguishes files, directories and missing paths");
+    for (const auto& [path, flags] : {std::pair{"/savedata0/sub", 0x20000},
+                                      std::pair{"/dev/urandom", 2},
+                                      std::pair{"/savedata0/fsync.dat", 0}}) {
+        const int sync_fd = FileSystem::KernelOpen(path, flags, 0);
+        const auto result = sync_fd < 0 ? -1 : static_cast<int32_t>(Invoke("juWbTNM+8hw", {uint64_t(sync_fd)}));
+        const auto guest_errno = *Libs::Posix::GetErrorAddr();
+        const int closed = sync_fd < 0 ? -1 : FileSystem::KernelClose(sync_fd);
+        std::printf("DIRECT_FILESYSTEM_TEST fsync %s fd=%d result=%d guest_errno=%d close=%d\n",
+                    path, sync_fd, result, guest_errno, closed);
+        Check(sync_fd >= 3 && result == 0 && closed == 0, "sync descriptor by kind");
+    }
     FILE* persisted = std::fopen((directory / "fsync.dat").c_str(), "rb");
     std::array<char, 7> content {};
     Check(persisted != nullptr && std::fread(content.data(), 1, 6, persisted) == 6 &&
@@ -138,6 +189,7 @@ int main(int argc, char** argv) {
     const std::filesystem::path parent = argc > 1 ? argv[1] : ".";
     std::string pattern = (parent / "lumen-filesystem-XXXXXX").string();
     Check(mkdtemp(pattern.data()) != nullptr, "create isolated filesystem fixture");
+    CheckPlayGo(memory, pattern);
     CheckFilesystem(memory, pattern);
     std::error_code error;
     std::filesystem::remove_all(pattern, error);

@@ -35,7 +35,9 @@ GuestExecutionStage ToGuestStage(Fex::EngineStage stage) {
 
 GuestExecutionFailure ToGuestFailure(const Fex::EngineFailure& failure) {
     return {ToGuestStage(failure.Stage), failure.Error == 0 ? EIO : failure.Error
-#ifndef LUMEN_GEN4_DIRECT_FEX
+#if defined(__ANDROID__) && defined(LUMEN_GEN4_DIRECT_FEX)
+        , failure.FailedHleOperation
+#elif !defined(LUMEN_GEN4_DIRECT_FEX)
         , failure.RuntimeCode, failure.Rip, failure.Rsp, failure.FaultAddress, failure.FaultSignal
 #endif
     };

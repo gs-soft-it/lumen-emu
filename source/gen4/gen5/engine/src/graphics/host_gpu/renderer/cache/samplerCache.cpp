@@ -5,6 +5,8 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include <algorithm>
+
 namespace Libs::Graphics {
 
 SamplerCache::~SamplerCache() {
@@ -14,10 +16,10 @@ SamplerCache::~SamplerCache() {
 	}
 }
 
-vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool integer_border) {
+vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool integer_border, uint16_t image_min_lod) {
 	Common::LockGuard lock(m_mutex);
 
-	const SamplerKey key {r.fields[0], r.fields[1], r.fields[2], r.fields[3], integer_border};
+	const SamplerKey key {r.fields[0], r.fields[1], r.fields[2], r.fields[3], integer_border, image_min_lod};
 	if (auto iter = m_samplers.find(key); iter != m_samplers.end()) {
 		return iter->second;
 	}
@@ -115,7 +117,9 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	}
 
 	sampler_info.magFilter = to_vk_filter(mag_filter);
-	sampler_info.minFilter = to_vk_filter(min_filter);
+	// A zero guest maximum always uses magnification within the selected mip,
+	// even when the texture's streaming floor chooses a coarser mip.
+	sampler_info.minFilter = image_min_lod && max_lod == 0.0f ? sampler_info.magFilter : to_vk_filter(min_filter);
 	sampler_info.mipmapMode =
 	    (static_cast<Prospero::SamplerMipFilter>(mip_filter) == Prospero::SamplerMipFilter::kLinear
 	         ? vk::SamplerMipmapMode::eLinear
@@ -132,12 +136,16 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	sampler_info.maxAnisotropy           = aniso_ratio;
 	sampler_info.compareEnable           = (r.DepthCompareFunc() != 0 ? VK_TRUE : VK_FALSE);
 	sampler_info.compareOp               = static_cast<vk::CompareOp>(r.DepthCompareFunc());
-	sampler_info.minLod                  = min_lod;
-	sampler_info.maxLod                  = max_lod;
+	// T# clamps the result of S#'s interval. Raise both ends when this
+	// sampler is specialized for a filtered image with a streaming floor.
+	const float image_floor = static_cast<float>(image_min_lod) / 256.0f;
+	sampler_info.minLod                  = std::max(image_floor, min_lod);
+	sampler_info.maxLod                  = std::max(image_floor, max_lod);
 	sampler_info.borderColor             = border;
 	sampler_info.unnormalizedCoordinates = (r.ForceUnormCoords() ? VK_TRUE : VK_FALSE);
 
 	if (r.ForceUnormCoords()) {
+		EXIT_IF(image_min_lod != 0);
 		sampler_info.addressModeU     = vk::SamplerAddressMode::eClampToEdge;
 		sampler_info.addressModeV     = vk::SamplerAddressMode::eClampToEdge;
 		sampler_info.addressModeW     = vk::SamplerAddressMode::eClampToEdge;

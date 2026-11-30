@@ -1,16 +1,20 @@
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/file.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "gen4/mobileVideoMode.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/renderTiming.h"
 #include "common/threads.h"
+#include "common/uniqueFunction.h"
 #include "gen4/gen5/desktopWindowInfo.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -21,6 +25,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fmt/format.h>
 #include <atomic>
 #include <limits>
 #include <memory>
@@ -33,6 +41,15 @@ namespace Libs::Graphics {
 
 namespace {
 std::atomic<uint64_t> presented_guest_frames {0};
+}
+
+const char* GuestFlipTraceDirectory() noexcept {
+	static const char* const directory = std::getenv("LUMEN_GEN5_FLIP_TRACE_DIR");
+	return directory != nullptr && directory[0] != '\0' ? directory : nullptr;
+}
+
+bool TraceGuestFlip(uint64_t number) noexcept {
+	return GuestFlipTraceDirectory() != nullptr && (number <= 2 || number % 128 == 0);
 }
 
 uint64_t GetPresentedGuestFrameCount() noexcept {
@@ -52,6 +69,75 @@ struct Presenter::Frame {
 	void CopyFrom(CommandBuffer& command, Image& source);
 	void Clear(CommandBuffer& command, const vk::ClearColorValue& color);
 };
+
+// Sample scanlines of the guest's main display surface before host/overlay composition.
+static Common::UniqueFunction<void> CaptureGuestFrame(GraphicContext& graphics, CommandScheduler& scheduler,
+                                                      CommandBuffer& command, Presenter::Frame& frame,
+                                                      uint64_t number) {
+	const auto& image = frame.image;
+	uint32_t texel = 4;
+	switch (image.format) {
+		case vk::Format::eR16G16B16A16Sfloat: texel = 8; break;
+		case vk::Format::eR8G8B8A8Unorm:
+		case vk::Format::eB8G8R8A8Unorm:
+		case vk::Format::eA2B10G10R10UnormPack32:
+		case vk::Format::eA2R10G10B10UnormPack32: break;
+		default:
+			std::fprintf(stderr, "[GEN5_FLIP] readback skipped format=%d\n", static_cast<int>(image.format));
+			return {};
+	}
+	const uint32_t width = image.extent.width, height = image.extent.height;
+	if (width == 0 || height == 0 || width > 16384) return {};
+	const uint32_t columns = std::min(width, 128u), rows = std::min(height, 72u);
+	const uint64_t row_bytes = static_cast<uint64_t>(width) * texel;
+	const uint64_t bytes = row_bytes * rows;
+	auto download = std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::Download, 0,
+	                                         vk::BufferUsageFlagBits::eTransferDst, bytes);
+	if (download->Mapped().size() < bytes) return {};
+	std::array<vk::BufferImageCopy, 72> regions {};
+	for (uint32_t y = 0; y < rows; ++y) {
+		auto& region = regions[y];
+		region.bufferOffset = y * row_bytes;
+		region.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		region.imageOffset.y = static_cast<int32_t>(uint64_t(2 * y + 1) * height / (2 * rows));
+		region.imageExtent = {width, 1, 1};
+	}
+	const auto native = command.Handle();
+	frame.Transit(native, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
+	native.copyImageToBuffer(image.image, vk::ImageLayout::eTransferSrcOptimal, download->Handle(),
+	                         rows, regions.data());
+	vk::BufferMemoryBarrier2 barrier {};
+	barrier.srcStageMask = vk::PipelineStageFlagBits2::eCopy;
+	barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	barrier.dstStageMask = vk::PipelineStageFlagBits2::eHost;
+	barrier.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+	barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.buffer = download->Handle();
+	barrier.size = bytes;
+	vk::DependencyInfo dependency {};
+	dependency.bufferMemoryBarrierCount = 1;
+	dependency.pBufferMemoryBarriers = &barrier;
+	native.pipelineBarrier2(dependency);
+	const auto path = std::filesystem::path(GuestFlipTraceDirectory()) /
+	                  fmt::format("guest-{:08}-{}x{}-vk{}.raw", number, columns, rows, static_cast<int>(image.format));
+	return [download = std::move(download), bytes, path, columns, rows, width, texel, row_bytes] {
+		download->Invalidate(0, bytes);
+		const auto source = download->Mapped();
+		std::vector<uint8_t> pixels(size_t(columns) * rows * texel);
+		for (uint32_t y = 0; y < rows; ++y) {
+			for (uint32_t x = 0; x < columns; ++x) {
+				const auto column = uint64_t(2 * x + 1) * width / (2 * columns);
+				std::memcpy(pixels.data() + (size_t(y) * columns + x) * texel,
+				            source.data() + row_bytes * y + column * texel, texel);
+			}
+		}
+		Common::File file(path);
+		uint32_t written = 0;
+		if (!file.IsInvalid()) file.Write(pixels.data(), static_cast<uint32_t>(pixels.size()), &written);
+		std::fprintf(stderr, "[GEN5_FLIP] readback file=%s bytes=%u/%zu\n",
+		             Common::PathToString(path).c_str(), written, pixels.size());
+	};
+}
 
 class FramePool final {
 public:
@@ -250,11 +336,11 @@ void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source) {
 	               command);
 	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
 	vk::ImageCopy copy {};
-	copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, source.backing.layers};
-	copy.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, image.layers};
+	// A flip selects the first layer even when the texture cache holds an array.
+	copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	copy.dstSubresource = copy.srcSubresource;
 	copy.extent         = {std::min(source.backing.extent.width, image.extent.width),
 	                       std::min(source.backing.extent.height, image.extent.height), 1};
-	EXIT_IF(copy.srcSubresource.layerCount != copy.dstSubresource.layerCount);
 	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, image.image,
 	                  vk::ImageLayout::eTransferDstOptimal, copy);
 }
@@ -432,8 +518,9 @@ bool Swapchain::Create() {
 		Common::LockGuard lock(m_window.mutex);
 		m_window_extent = {graphics.screen_width, graphics.screen_height};
 	}
-	EXIT_IF(m_window_extent.width == 0);
-	EXIT_IF(m_window_extent.height == 0);
+	if (m_window_extent.width == 0 || m_window_extent.height == 0) {
+		return false;
+	}
 	if (!m_window.RefreshSurfaceCapabilities()) {
 		m_surface_lost = true;
 		return false;
@@ -449,6 +536,20 @@ bool Swapchain::Create() {
 		m_extent.height =
 		    std::clamp(m_window_extent.height, surface.capabilities.minImageExtent.height,
 		               surface.capabilities.maxImageExtent.height);
+	}
+	if (m_extent.width == 0 || m_extent.height == 0) {
+		return false;
+	}
+	// Android's compositor scales a swapchain to the window. The iOS Metal
+	// backend applies imageExtent to CAMetalLayer.drawableSize.
+	if (MobileVideoMode::Is720p(Config::GetScreenWidth(), Config::GetScreenHeight())) {
+		const auto& caps = surface.capabilities;
+		if (caps.minImageExtent.width <= MobileVideoMode::Width720p &&
+		    caps.maxImageExtent.width >= MobileVideoMode::Width720p &&
+		    caps.minImageExtent.height <= MobileVideoMode::Height720p &&
+		    caps.maxImageExtent.height >= MobileVideoMode::Height720p) {
+			m_extent = {MobileVideoMode::Width720p, MobileVideoMode::Height720p};
+		}
 	}
 	uint32_t image_count = surface.capabilities.minImageCount + 1;
 	if (surface.capabilities.maxImageCount != 0) {
@@ -635,7 +736,7 @@ bool Swapchain::Recreate(bool surface_lost) {
 
 bool Swapchain::NeedsResize() const {
 	Common::LockGuard lock(m_window.mutex);
-	return m_window_extent.width != m_window.graphic_ctx.screen_width ||
+	return m_handle == nullptr || m_window_extent.width != m_window.graphic_ctx.screen_width ||
 	       m_window_extent.height != m_window.graphic_ctx.screen_height;
 }
 
@@ -1111,6 +1212,14 @@ void Presenter::Impl::Present(bool guest_submission) {
 		// present_mutex owns the prepared frames and this scheduler. Only queue submission
 		// is shared with rendering, and it has its own queue_mutex.
 		auto&      command = present_scheduler.BeginCommand();
+		Common::UniqueFunction<void> finish_capture;
+		if (guest_submission && GuestFlipTraceDirectory() != nullptr && main_frame != nullptr && !main_frame->blank) {
+			const auto next_present = GetPresentedGuestFrameCount() + 1;
+			if (TraceGuestFlip(next_present)) {
+				finish_capture = CaptureGuestFrame(window.graphic_ctx, present_scheduler, command,
+				                                 *layers[0].frame, next_present);
+			}
+		}
 		const bool draw_system_overlay =
 		    (overlay_visual.active || PerformanceOverlayEnabled() ||
 		     (guest_submission && DesktopWindowInfo::FpsEnabled())) && swapchain.PrepareSystemOverlay();
@@ -1123,6 +1232,12 @@ void Presenter::Impl::Present(bool guest_submission) {
 			}
 		}
 		status = swapchain.Present();
+		if (finish_capture) {
+			// Present commands have no guest register context. Retain the download until
+			// their submitted tick completes, including when WSI requires recovery.
+			present_scheduler.Wait(tick);
+			finish_capture();
+		}
 		if (status != Swapchain::Status::Success) {
 			(void)RecoverSwapchain(status);
 			return;
@@ -1130,7 +1245,13 @@ void Presenter::Impl::Present(bool guest_submission) {
 
 		presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
 		if (guest_submission) {
-			presented_guest_frames.fetch_add(1, std::memory_order_relaxed);
+			const auto number = presented_guest_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (TraceGuestFlip(number)) {
+				std::fprintf(stderr, "[GEN5_FLIP] presented guest=%llu main=%s splash=%s\n",
+				             static_cast<unsigned long long>(number),
+				             main_frame == nullptr ? "missing" : main_frame->blank ? "blank" : "surface",
+				             GetSplashTraceState());
+			}
 			using Counter = Common::RenderTiming::Counter;
 			Common::RenderTiming::Add(main_frame == nullptr ? Counter::GuestMainMissingPresents
 			    : main_frame->blank ? Counter::GuestMainBlankPresents : Counter::GuestMainSurfacePresents);

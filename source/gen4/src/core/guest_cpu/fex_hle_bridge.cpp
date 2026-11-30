@@ -108,11 +108,17 @@ HleGuestBridge::HleGuestBridge(HleCallRegistry& registry_, RangeValidator valida
       executable_query{executable_query_}, executable_query_context{executable_query_context_} {}
 
 Fex::EngineResult<bool> HleGuestBridge::Invoke(HleCallFrame& frame) {
+    const auto fail = [&](const HleCallFailure& error) {
+        Report(error);
+        Fex::EngineFailure failure{Fex::EngineStage::Bridge, error.error};
+#if defined(__ANDROID__) && defined(LUMEN_GEN4_DIRECT_FEX)
+        failure.FailedHleOperation = frame.operation;
+#endif
+        return failure;
+    };
     const auto* adapter = registry.FindRaw(frame.operation);
     if (adapter == nullptr) {
-        const HleCallFailure failure{ENOSYS, "unregistered HLE operation"};
-        Report(failure);
-        return Fex::EngineFailure{Fex::EngineStage::Bridge, failure.error};
+        return fail({ENOSYS, "unregistered HLE operation"});
     }
     // Tracing is opt-in and bounded.
 #ifdef LUMEN_GEN4_DIRECT_FEX
@@ -181,8 +187,7 @@ Fex::EngineResult<bool> HleGuestBridge::Invoke(HleCallFrame& frame) {
                          failure->error);
 #endif
         }
-        Report(*failure);
-        return Fex::EngineFailure{Fex::EngineStage::Bridge, failure->error};
+        return fail(*failure);
     }
     if (trace) {
 #ifdef LUMEN_GEN4_DIRECT_FEX
@@ -210,12 +215,14 @@ std::optional<GuestExecutionRange> HleGuestBridge::QueryExecutableRange(
     return executable_query(executable_query_context, address);
 }
 
-#ifndef LUMEN_GEN4_DIRECT_FEX
 bool HleGuestBridge::QueryMemoryAccess(std::uintptr_t address, std::size_t size,
                                      bool writable) {
+#ifdef LUMEN_GEN4_DIRECT_FEX
+    return validator && validator(validator_context, address, size, writable);
+#else
     return ValidateRange(this, address, size, writable);
-}
 #endif
+}
 
 bool HleGuestBridge::ValidateRange(void* context, std::uintptr_t address, std::size_t size,
                                    bool writable) {

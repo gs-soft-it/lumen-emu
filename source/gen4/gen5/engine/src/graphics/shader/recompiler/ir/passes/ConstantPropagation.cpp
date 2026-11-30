@@ -33,20 +33,17 @@ class FoldWorklist {
 public:
 	struct Location {
 		Block::iterator instruction;
-		uint64_t visited = 0;
 		bool queued = false;
 	};
 
 	void Register(Block::iterator instruction) {
-		locations.emplace(&*instruction, Location {instruction});
-		Queue(&*instruction);
+		Queue(locations.emplace(&*instruction, Location {instruction}).first->second);
 	}
 
-	void Queue(Inst* inst) {
-		const auto found = locations.find(inst);
-		if (found != locations.end() && !found->second.queued) {
-			found->second.queued = true;
-			pending.push_back(inst);
+	void Queue(Location& location) {
+		if (!location.queued) {
+			location.queued = true;
+			pending.push_back(&location);
 		}
 	}
 
@@ -55,15 +52,14 @@ public:
 	}
 
 	void FlushUsers() {
-		++generation;
 		// Pattern folds inspect nested operands even when intermediate operations
-		// stay dynamic. Visit their union once per drain, including cyclic Phi edges.
+		// stay dynamic. Visit their union once per drain, including cyclic Phi edges;
+		// the drain left nothing queued, so a queued instruction was visited here.
 		for (size_t i = 0; i < affected.size(); ++i) {
 			auto* inst = affected[i];
 			const auto found = locations.find(inst);
-			if (found == locations.end() || found->second.visited == generation) continue;
-			found->second.visited = generation;
-			Queue(inst);
+			if (found == locations.end() || found->second.queued) continue;
+			Queue(found->second);
 			for (const auto& use: inst->Uses()) affected.push_back(use.user);
 		}
 		affected.clear();
@@ -77,12 +73,11 @@ public:
 	}
 
 	std::unordered_map<Inst*, Location> locations;
-	std::vector<Inst*> pending;
+	std::vector<Location*>              pending; // Map nodes keep their addresses across rehashes.
 	std::unordered_set<Inst*> lowered_ancillary;
 
 private:
 	std::vector<Inst*> affected;
-	uint64_t generation = 0;
 };
 
 template <typename Function>
@@ -256,6 +251,65 @@ bool FoldCompositeExtract(Inst& inst, ValueOpcode construct, size_t components) 
 		}
 	}
 	return false;
+}
+
+bool SplitImmediate32(const Inst& inst, Value& variable, uint32_t& immediate) {
+	for (uint32_t i = 0; i < 2; ++i) {
+		const auto value = Arg(inst, i);
+		if (IsImmediate(value, Type::U32)) {
+			variable = Arg(inst, i ^ 1u);
+			immediate = value.U32();
+			return true;
+		}
+	}
+	return false;
+}
+
+bool FoldBoundedScaleComparison(Inst& inst) {
+	Value expression;
+	uint32_t target;
+	if (!SplitImmediate32(inst, expression, target)) return false;
+	auto* product = expression.TryInstruction();
+	uint32_t mask = UINT32_MAX;
+	if (product && product->GetOpcode() == ValueOpcode::BitwiseAnd32) {
+		if (!SplitImmediate32(*product, expression, mask)) return false;
+		product = expression.TryInstruction();
+	}
+	Value selector;
+	uint32_t stride;
+	if (!product || product->GetOpcode() != ValueOpcode::IMul32 ||
+	    !SplitImmediate32(*product, selector, stride) || stride == 0) return false;
+
+	const auto* bounded = selector.TryInstruction();
+	if (!bounded) return false;
+	uint32_t upper;
+	if (bounded->GetOpcode() == ValueOpcode::BitFieldUExtract) {
+		const auto offset = Arg(*bounded, 1);
+		const auto count = Arg(*bounded, 2);
+		if (!IsImmediate(offset, Type::U32) || !IsImmediate(count, Type::U32) ||
+		    offset.U32() >= 32 || count.U32() > 32 - offset.U32()) return false;
+		upper = static_cast<uint32_t>((uint64_t{1} << count.U32()) - 1);
+	} else if (bounded->GetOpcode() == ValueOpcode::BitwiseAnd32) {
+		Value input;
+		if (!SplitImmediate32(*bounded, input, upper)) return false;
+	} else {
+		return false;
+	}
+
+	// The full product must fit in the uninterrupted low bits preserved by the
+	// mask. Comparing just (maximum & mask) would miss holes below its top bit.
+	const uint64_t maximum = uint64_t{upper} * stride;
+	if (maximum > UINT32_MAX || (maximum >> std::countr_one(mask)) != 0) return false;
+	const bool equal = inst.GetOpcode() == ValueOpcode::IEqual32;
+	if (target > maximum || target % stride != 0) {
+		Replace(inst, Value(!equal));
+	} else if (maximum == 0) {
+		Replace(inst, Value(equal));
+	} else {
+		inst.SetArg(0, selector);
+		inst.SetArg(1, Value(target / stride));
+	}
+	return true;
 }
 
 void FoldZeroComparison(Block& block, Block::iterator instruction, FoldWorklist& worklist) {
@@ -696,13 +750,13 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			FoldU32(inst, [](uint32_t a, uint32_t b) { return std::max(a, b); });
 			return;
 		case ValueOpcode::IEqual32:
-			if (!FoldU32Compare(inst, [](uint32_t a, uint32_t b) { return a == b; }))
+		case ValueOpcode::INotEqual32: {
+			const bool equal = inst.GetOpcode() == ValueOpcode::IEqual32;
+			if (!FoldU32Compare(inst, [equal](uint32_t a, uint32_t b) { return (a == b) == equal; }) &&
+			    !FoldBoundedScaleComparison(inst))
 				FoldZeroComparison(block, instruction, worklist);
 			return;
-		case ValueOpcode::INotEqual32:
-			if (!FoldU32Compare(inst, [](uint32_t a, uint32_t b) { return a != b; }))
-				FoldZeroComparison(block, instruction, worklist);
-			return;
+		}
 		case ValueOpcode::ULessThan32:
 			FoldU32Compare(inst, [](uint32_t a, uint32_t b) { return a < b; });
 			return;
@@ -982,23 +1036,22 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 	const auto drain = [&] {
 		do {
 			for (size_t i = 0; i < worklist.pending.size(); ++i) {
-				auto* inst = worklist.pending[i];
-				auto& location = worklist.locations.at(inst);
+				auto& location    = *worklist.pending[i];
 				location.queued = false;
+				auto* inst = &*location.instruction;
 				const auto opcode = inst->GetOpcode();
 				if (opcode == ValueOpcode::Identity || opcode == ValueOpcode::Void) continue;
-				const auto where = location.instruction;
 				users.assign(inst->Uses().begin(), inst->Uses().end());
 				operands.clear();
 				for (size_t arg = 0; arg < inst->NumArgs(); ++arg) operands.push_back(inst->Arg(arg));
 				mask_projection.Fold(*inst, wave_size);
-				FoldInstruction(*inst->Parent(), where, worklist);
+				FoldInstruction(*inst->Parent(), location.instruction, worklist);
 				bool changed = opcode != inst->GetOpcode() || operands.size() != inst->NumArgs();
 				for (size_t arg = 0; !changed && arg < operands.size(); ++arg)
 					changed = operands[arg] != inst->Arg(arg);
 				if (changed) {
 					worklist.QueueUsers(users);
-					worklist.Queue(inst);
+					worklist.Queue(location);
 				}
 			}
 			worklist.pending.clear();

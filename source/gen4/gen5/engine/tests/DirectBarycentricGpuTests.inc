@@ -14,15 +14,16 @@ std::vector<u32> AssembleBarycentricGpuFixture(const std::string& source) {
   return words;
 }
 
-std::vector<u32> BarycentricGpuVertex() {
-  return AssembleBarycentricGpuFixture(R"(
+std::vector<u32> BarycentricGpuVertex(u32 location = 3, bool flat = true) {
+  std::string source = R"(
 OpCapability Shader
 OpMemoryModel Logical GLSL450
 OpEntryPoint Vertex %main "main" %xy %color %position %parameter
 OpDecorate %xy Location 0
 OpDecorate %color Location 1
-OpDecorate %parameter Location 3
-OpDecorate %parameter Flat
+OpDecorate %parameter Location )" + std::to_string(location) + "\n";
+  if (flat) source += "OpDecorate %parameter Flat\n";
+  source += R"(
 OpDecorate %perVertex Block
 OpMemberDecorate %perVertex 0 BuiltIn Position
 %void = OpTypeVoid
@@ -55,10 +56,12 @@ OpStore %positionPointer %clip
 OpStore %parameter %c
 OpReturn
 OpFunctionEnd
-)");
+)";
+  return AssembleBarycentricGpuFixture(source);
 }
 
-std::vector<u32> BarycentricGpuFragment(bool no_perspective, bool per_vertex = false) {
+std::vector<u32> BarycentricGpuFragment(bool no_perspective, bool per_vertex = false,
+                                        u32 component = 0, u32 location = 3) {
   std::string source = R"(
 OpCapability Shader
 OpCapability FragmentBarycentricKHR
@@ -66,7 +69,7 @@ OpExtension "SPV_KHR_fragment_shader_barycentric"
 OpMemoryModel Logical GLSL450
 OpEntryPoint Fragment %main "main" %bary %ordinary %color
 OpExecutionMode %main OriginUpperLeft
-OpDecorate %ordinary Location 3
+OpDecorate %ordinary Location )" + std::to_string(location) + R"(
 OpDecorate %color Location 0
 )";
   source += per_vertex ? "OpDecorate %ordinary PerVertexKHR\n"
@@ -109,9 +112,9 @@ OpDecorate %color Location 0
 %corner0 = OpLoad %vec4 %pointer0
 %corner1 = OpLoad %vec4 %pointer1
 %corner2 = OpLoad %vec4 %pointer2
-%x = OpCompositeExtract %float %corner0 0
-%y = OpCompositeExtract %float %corner1 0
-%z = OpCompositeExtract %float %corner2 0
+%x = OpCompositeExtract %float %corner0 )" + std::to_string(component) + R"(
+%y = OpCompositeExtract %float %corner1 )" + std::to_string(component) + R"(
+%z = OpCompositeExtract %float %corner2 )" + std::to_string(component) + R"(
 %raw = OpCompositeConstruct %vec3 %x %y %z
 %canary = OpDot %float %raw %coordinates
 )";

@@ -160,9 +160,14 @@ int UnmapAmmMemory(uint64_t vaddr, size_t size);
 // These functions never acquire the outer VM operation mutex or wait for GPU work.
 bool QueryUniqueBackingGeneration(uint64_t vaddr, uint64_t size, uint64_t* generation);
 uint64_t BackingMutationGeneration() noexcept;
+bool                   TryCheckBackingByte(uint64_t vaddr, uint64_t size, uint8_t value, bool& matches);
+bool                   TryFillBacking(uint64_t vaddr, uint64_t size, uint8_t value);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
+// A direct view only translates potential entries; callers read the selected descriptors.
+const uint32_t*        DirectVertexTable(uint64_t vaddr, uint64_t capacity);
+void                   ReadVertexDescriptor(uint64_t vaddr, void* data, uint64_t size);
 // Ordinary GPU shader-table reads: exact dirty-byte synchronization on the GPU
 // lane, followed by a complete readable-backing copy. Private/unavailable spans
 // return false without changing the destination; retain the watched-read fallback.

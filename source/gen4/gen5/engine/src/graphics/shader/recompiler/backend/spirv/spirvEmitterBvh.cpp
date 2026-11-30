@@ -17,11 +17,14 @@ uint32_t Vector(EmitterState& s, uint32_t type, std::span<const uint32_t> compon
 	return result;
 }
 
+uint32_t BvhNode(EmitterState& s, uint32_t address) {
+	return Unary(s, spv::OpConvertUToPtr, TypePhysicalU32BufferPointer(s), address);
+}
+
 uint32_t NodeWord(EmitterState& s, uint32_t block, uint32_t word) {
-	const auto offset = Binary(s, spv::OpShiftLeftLogical, TypeU32(s), word, ConstantU32(s, 2));
-	const auto address =
-	    Binary(s, spv::OpIAdd, TypeU64(s), block, Unary(s, spv::OpUConvert, TypeU64(s), offset));
-	const auto pointer = Unary(s, spv::OpConvertUToPtr, TypePhysicalU32Pointer(s), address);
+	const auto pointer = s.builder.AllocateId();
+	s.builder.AddFunction(spv::OpAccessChain, TypePhysicalU32Pointer(s), pointer, block,
+	                      ConstantU32(s, 0), word);
 	const auto result = s.builder.AllocateId();
 	s.builder.AddFunction(spv::OpLoad, TypeU32(s), result, pointer, spv::MemoryAccessAlignedMask, 4u);
 	return result;
@@ -302,16 +305,17 @@ void DefineBvhIntersect(EmitterState& s) {
 		    Binary(s, spv::OpLogicalOr, b, Unary(s, spv::OpLogicalNot, b, full),
 		           Binary(s, spv::OpINotEqual, b, second, ConstantU64(s, 0))));
 		return EmitValueOrDefaultIfCondition(s, present, vec4, invalid, [&] {
+			const auto block = BvhNode(s, first);
 			const auto tri_label = s.builder.AllocateId(), box_label = s.builder.AllocateId();
 			const auto merge = s.builder.AllocateId();
 			s.builder.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
 			s.builder.AddFunction(spv::OpBranchConditional, triangle, tri_label, box_label);
 			EmitLabel(s, tri_label);
-			const auto tri_value = Triangle(s, first, kind, bary, origin, direction);
+			const auto tri_value = Triangle(s, block, kind, bary, origin, direction);
 			const auto tri_exit = s.current_label;
 			s.builder.AddFunction(spv::OpBranch, merge);
 			EmitLabel(s, box_label);
-			const auto box_value = Boxes(s, first, second, half, grow, sort, extent, origin, inverse);
+			const auto box_value = Boxes(s, block, BvhNode(s, second), half, grow, sort, extent, origin, inverse);
 			const auto box_exit = s.current_label;
 			s.builder.AddFunction(spv::OpBranch, merge);
 			EmitLabel(s, merge);

@@ -88,8 +88,10 @@ public:
     using reverse_iterator = std::reverse_iterator<iterator>;
     using const_reverse_iterator = std::reverse_iterator<const_iterator>;
 
-    SlotVector() {
-        Reserve(InitialCapacity);
+    SlotVector() : SlotVector(InitialCapacity) {}
+
+    explicit SlotVector(std::size_t initial_capacity) {
+        Reserve(initial_capacity);
     }
 
     ~SlotVector() noexcept {

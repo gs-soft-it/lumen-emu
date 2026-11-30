@@ -13,6 +13,7 @@
 #include "common/error.h"
 #include "common/scope_exit.h"
 #include "core/address_space.h"
+#include "core/backing_memory.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/memory.h"
 #include "core/memory.h"
@@ -54,16 +55,20 @@ constexpr VAddr USER_MIN = 0x7000000000ULL;
 constexpr VAddr SYSTEM_RESERVED_MAX = 0xFFFFFFFFFULL;
 constexpr VAddr USER_MIN = 0x1000000000ULL;
 #endif
-#if defined(__APPLE__) && defined(LUMEN_GEN4_HOST_RUNTIME)
-// Darwin's shared cache, commpage and GPU carveout occupy the ordinary guest
-// hints, including the module hint at 32 GiB. Keep a bounded 64 GiB user window
-// above that carveout, still within 39-bit addresses and the GPU's 40-bit range.
-// Mach inventory below continues to exclude native mappings inside this window;
-// neither an occupied hint nor a host reservation is overwritten.
+#if defined(__APPLE__) && defined(LUMEN_GEN4_HOST_RUNTIME) && !TARGET_OS_IPHONE
+// Mac guests can place non-fixed ranges above the GPU carveout. Keep all
+// graphics addresses representable by the PS4's 40-bit resource descriptors.
+constexpr VAddr USER_MAX = (1ULL << 40) - 1;
+#elif defined(__APPLE__) && defined(LUMEN_GEN4_HOST_RUNTIME)
 constexpr VAddr USER_MAX = 0x7FFFFFFFFFULL;
+#elif defined(__ANDROID__) && defined(LUMEN_GEN4_HOST_RUNTIME)
+// Android provides at least 39 user address bits. Keep the upper 128 GiB for
+// native allocations: FEX needs large per-thread lookup and allocator spans,
+// in addition to the physical-backing alias and Android/driver mappings.
+// Guest mappings above 256 GiB remain available, and the reservation ledger
+// excludes existing host maps throughout the guest window.
+constexpr VAddr USER_MAX = (1ULL << 39) - (128ULL << 30) - 1;
 #elif defined(LUMEN_GEN4_HOST_RUNTIME)
-// Android devices commonly expose a 39-bit userspace. Keep the managed guest range below
-// native mappings near the top of that space; compact titles use addresses inside this range.
 constexpr VAddr USER_MAX = 0x3FFFFFFFFFULL;
 #elif defined(__linux__)
 // Linux maps the runtime executable around here, so limit the user maximum
@@ -676,13 +681,21 @@ struct AddressSpace::Impl {
         user_base = reinterpret_cast<u8*>(USER_MIN);
         VAddr reservation_begin = SYSTEM_MANAGED_MIN;
         VAddr reservation_end = USER_MAX + 1;
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(__APPLE__)
         Lumen::DarwinVM::AddressBounds host_bounds;
         const auto bounds_result = Lumen::DarwinVM::QueryAddressBounds(host_bounds);
         if (bounds_result != KERN_SUCCESS) {
             LOG_CRITICAL(Kernel_Vmm, "Unable to query host VM bounds: Mach error {}", bounds_result);
             throw std::bad_alloc{};
         }
+#if !TARGET_OS_IPHONE
+        // Native allocations (including FEX lookup caches and the shared
+        // physical backing) need address space outside the guest reservation.
+        constexpr u64 native_headroom = 32ULL << 30;
+        if (host_bounds.end <= USER_MIN + native_headroom) throw std::bad_alloc{};
+        reservation_end = std::min<VAddr>(reservation_end, host_bounds.end - native_headroom);
+        user_size = reservation_end - USER_MIN;
+#else
         const auto clamp_region = [&](u8*& base, u64& size) {
             const VAddr begin = reinterpret_cast<VAddr>(base);
             const VAddr clipped_begin = std::max<VAddr>(begin, host_bounds.begin);
@@ -710,6 +723,7 @@ struct AddressSpace::Impl {
         }
         LOG_INFO(Kernel_Vmm, "iOS host VM bounds: {:#x}-{:#x}", host_bounds.begin, host_bounds.end);
 #endif
+#endif
         std::vector<std::pair<VAddr, VAddr>> occupied_ranges;
 #if defined(__APPLE__)
         // The executable's PAGEZERO guard is not reported by mach_vm_region,
@@ -722,6 +736,11 @@ struct AddressSpace::Impl {
         }
         auto* command_bytes = reinterpret_cast<const u8*>(main_header) + sizeof(mach_header_64);
         std::size_t remaining_commands = main_header->sizeofcmds;
+#if defined(ARCH_ARM64) && !TARGET_OS_IPHONE
+        VAddr image_arena_begin{};
+        u64 image_arena_size{};
+        bool image_arena_owned{};
+#endif
         for (u32 i = 0; i < main_header->ncmds; ++i) {
             if (remaining_commands < sizeof(load_command)) throw std::bad_alloc{};
             const auto* command = reinterpret_cast<const load_command*>(command_bytes);
@@ -730,6 +749,20 @@ struct AddressSpace::Impl {
             if (command->cmd == LC_SEGMENT_64) {
                 if (command->cmdsize < sizeof(segment_command_64)) throw std::bad_alloc{};
                 const auto* segment = reinterpret_cast<const segment_command_64*>(command);
+#if defined(ARCH_ARM64) && !TARGET_OS_IPHONE
+                if (std::strncmp(segment->segname, "__LUMEN_GUEST", sizeof(segment->segname)) == 0) {
+                    const auto slide = _dyld_get_image_vmaddr_slide(0);
+                    if (image_arena_size || slide < 0 || segment->filesize != 0 ||
+                        segment->initprot != VM_PROT_NONE || segment->maxprot != VM_PROT_NONE ||
+                        segment->vmaddr < USER_MIN || segment->vmaddr > UINT64_MAX - u64(slide))
+                        throw std::bad_alloc{};
+                    image_arena_begin = segment->vmaddr + u64(slide);
+                    image_arena_size = segment->vmsize;
+                    if (!Lumen::DarwinVM::IsPageSpan(image_arena_begin, image_arena_size) ||
+                        image_arena_begin + image_arena_size > reservation_end)
+                        throw std::bad_alloc{};
+                }
+#endif
                 if (std::strncmp(segment->segname, SEG_PAGEZERO, sizeof(segment->segname)) == 0) {
                     if (segment->vmaddr > UINT64_MAX - segment->vmsize) throw std::bad_alloc{};
                     const auto slide = _dyld_get_image_vmaddr_slide(0);
@@ -756,6 +789,12 @@ struct AddressSpace::Impl {
             if (result == KERN_INVALID_ADDRESS) break;
             if (result != KERN_SUCCESS || length == 0 || query > UINT64_MAX - length)
                 throw std::bad_alloc{};
+#if defined(ARCH_ARM64) && !TARGET_OS_IPHONE
+            if (image_arena_size && query <= image_arena_begin &&
+                image_arena_begin + image_arena_size <= query + length &&
+                info.protection == VM_PROT_NONE && info.max_protection == VM_PROT_NONE)
+                image_arena_owned = true;
+#endif
             occupied_ranges.emplace_back(query, query + length);
             query += length;
         }
@@ -772,7 +811,18 @@ struct AddressSpace::Impl {
 #endif
         // Allocate the ledger before reserving any address. A vector growth
         // failure must not leave a successful mapping without an owner.
-        reserved_regions.reserve(occupied_ranges.size() + 1);
+        reserved_regions.reserve(occupied_ranges.size() + 2);
+#if defined(__APPLE__) && defined(ARCH_ARM64) && !TARGET_OS_IPHONE
+        if (image_arena_owned) {
+            // dyld has kept native allocations out of this segment since exec.
+            // Replace only its zero-fill guard so later guest mappings can grant access.
+            auto* target = reinterpret_cast<void*>(image_arena_begin);
+            if (mmap(target, image_arena_size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED,
+                     -1, 0) != target)
+                throw std::bad_alloc{};
+            reserved_regions.emplace_back(image_arena_begin, image_arena_size);
+        }
+#endif
         const auto reserve = [&](VAddr begin, VAddr end) {
             if (begin >= end) return;
 #if defined(__APPLE__)
@@ -1096,6 +1146,18 @@ void* AddressSpace::MapFile(VAddr virtual_addr, u64 size, u64 offset, u32 prot, 
 
 void AddressSpace::Unmap(VAddr virtual_addr, u64 size) {
     impl->Unmap(virtual_addr, size);
+}
+
+void AddressSpace::ZeroBacking(PAddr phys_addr, u64 size) {
+#ifdef _WIN32
+    const auto capacity = BackingSize;
+    constexpr int fd = -1;
+#else
+    const auto capacity = impl->backing_size;
+    const int fd = impl->backing_fd;
+#endif
+    ASSERT_MSG(ZeroSharedBackingMemory(backing_base, capacity, phys_addr, size, fd),
+               "Invalid backing zero range offset={:#x}, size={:#x}", phys_addr, size);
 }
 
 void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms) {

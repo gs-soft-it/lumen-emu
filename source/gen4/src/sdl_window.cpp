@@ -28,6 +28,7 @@
 #include "input/input_mouse.h"
 #include "sdl_window.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/vk_startup_error.h"
 
 #ifdef __APPLE__
 #include <SDL3/SDL_metal.h>
@@ -111,11 +112,11 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
                      std::string_view window_title, std::string_view input_profile_)
     : width{width_}, height{height_}, controllers{*controllers_} {
     if (!SDL_SetHint(SDL_HINT_APP_NAME, "Lumen")) {
-        UNREACHABLE_MSG("Failed to set SDL window hint: {}", SDL_GetError());
+        LOG_WARNING(Frontend, "SDL kept the existing application name: {}", SDL_GetError());
     }
     LOG_INFO(Input, "Initializing SDL video subsystem");
     if (!SDL_Init(SDL_INIT_VIDEO)) {
-        UNREACHABLE_MSG("Failed to initialize SDL video subsystem: {}", SDL_GetError());
+        throw Vulkan::StartupError(fmt::format("SDL could not initialize the display. {}", SDL_GetError()));
     }
     LOG_INFO(Input, "SDL video subsystem initialized");
     if (!SDL_Init(SDL_INIT_CAMERA)) {
@@ -153,7 +154,7 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     LOG_INFO(Input, "SDL Vulkan window creation returned");
     SDL_DestroyProperties(props);
     if (window == nullptr) {
-        UNREACHABLE_MSG("Failed to create window handle: {}", SDL_GetError());
+        throw Vulkan::StartupError(fmt::format("SDL could not create the game window. {}", SDL_GetError()));
     }
 
     SDL_SetWindowMinimumSize(window, 640, 360);
@@ -198,12 +199,9 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     window_info.render_surface = SDL_GetPointerProperty(SDL_GetWindowProperties(window),
                                                         SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
 #elif defined(SDL_PLATFORM_ANDROID)
+    // The Vulkan surface acquires the current window from the Activity when
+    // needed. A SurfaceHolder can be temporarily absent during recreation.
     window_info.type = WindowSystemType::Android;
-    window_info.render_surface = SDL_GetPointerProperty(
-        SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
-    if (window_info.render_surface == nullptr) {
-        UNREACHABLE_MSG("SDL did not provide an Android native window: {}", SDL_GetError());
-    }
 #elif defined(SDL_PLATFORM_LINUX) || defined(__FreeBSD__)
     // SDL doesn't have a platform define for FreeBSD AAAAAAAAAA
     if (SDL_strcmp(SDL_GetCurrentVideoDriver(), "x11") == 0) {

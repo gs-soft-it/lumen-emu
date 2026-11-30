@@ -1,0 +1,14 @@
+--- a/spirv_msl.cpp
++++ b/spirv_msl.cpp
+@@ -10617,7 +10617,10 @@
+ {
+ 	auto model = get_execution_model();
+ 
+-	if (model != ExecutionModelGLCompute && model != ExecutionModelTaskEXT &&
++	// Fragment invocations can order their own image and buffer atomics with a
++	// standalone fence in MSL 3.2. Execution barriers remain compute-only.
++	const bool fragment_fence = model == ExecutionModelFragment && !id_exe_scope && msl_options.supports_msl_version(3, 2);
++	if (!fragment_fence && model != ExecutionModelGLCompute && model != ExecutionModelTaskEXT &&
+ 	    model != ExecutionModelMeshEXT && !is_tesc_shader())
+ 	{
+ 		return;

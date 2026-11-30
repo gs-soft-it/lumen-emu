@@ -128,8 +128,8 @@ struct ShaderVertexInputInfo {
 	static constexpr int RES_MAX = 32;
 
 	ShaderBufferResource    resources[RES_MAX];
-	ShaderVertexDestination resources_dst[RES_MAX];
-	ShaderVertexInputBuffer buffers[RES_MAX];
+	ShaderVertexDestination resources_dst[RES_MAX] {};
+	ShaderVertexInputBuffer buffers[RES_MAX] {};
 	ShaderStageRuntime      stage;
 	ShaderType                  logical_stage        = ShaderType::Vertex;
 	int                     resources_num       = 0;

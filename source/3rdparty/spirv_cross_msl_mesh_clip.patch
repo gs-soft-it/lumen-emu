@@ -1,0 +1,18 @@
+--- a/spirv_msl.cpp
++++ b/spirv_msl.cpp
+@@ -20043,7 +20043,15 @@
+ 				}
+ 			}
+ 
++			if (orig_type.basetype != SPIRType::Struct && has_decoration(orig.self, DecorationBuiltIn))
++				builtin = BuiltIn(get_decoration(orig.self, DecorationBuiltIn));
++
+ 			statement("spvV.", to_member_name(type_vert, index), " = ", to_name(orig_var), "[spvVI]", access, ";");
++			if (options.vertex.fixup_clipspace && builtin == BuiltInPosition)
++			{
++				const auto position = join("spvV.", to_member_name(type_vert, index));
++				statement(position, ".z = (", position, ".z + ", position, ".w) * 0.5;");
++			}
+ 			if (options.vertex.flip_vert_y && builtin == BuiltInPosition)
+ 			{
+ 				statement("spvV.", to_member_name(type_vert, index), ".y = -(", "spvV.",

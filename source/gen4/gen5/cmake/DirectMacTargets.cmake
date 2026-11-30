@@ -3,6 +3,11 @@
 if(LUMEN_PS5_NATIVE_METAL)
   include("${CMAKE_CURRENT_LIST_DIR}/NativeMetal.cmake")
   list(APPEND kyty_emulator_link_libraries lumen_ps5_native_metal)
+  add_executable(lumen_ps5_direct_spirv_cfg_test EXCLUDE_FROM_ALL
+    "${CMAKE_CURRENT_LIST_DIR}/../../../tests/SpirvCrossDeepCfgTest.cpp")
+  target_compile_options(lumen_ps5_direct_spirv_cfg_test PRIVATE -fno-rtti)
+  target_compile_definitions(lumen_ps5_direct_spirv_cfg_test PRIVATE SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS)
+  target_link_libraries(lumen_ps5_direct_spirv_cfg_test PRIVATE spirv-cross-core Threads::Threads)
 endif()
 list(REMOVE_ITEM kyty_emulator_src
   "${KYTY_SOURCE_DIR}/loader/x64InstructionEmulator.cpp"
@@ -26,6 +31,18 @@ target_compile_options(lumen_ps5_direct_cli_forwarding_test PRIVATE -fexceptions
 target_link_libraries(lumen_ps5_direct_cli_forwarding_test PRIVATE lumen_ps5_direct_engine)
 set(LUMEN_PS5_DIRECT_ENGINE_TARGET lumen_ps5_direct_engine)
 include("${CMAKE_CURRENT_SOURCE_DIR}/../engine/Tests.cmake")
+if(CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" OR
+   (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$"))
+  enable_language(ASM)
+  include("${CMAKE_CURRENT_LIST_DIR}/MacGuestAddressSpace.cmake")
+  lumen_reserve_mac_guest_address_space(kyty_emulator)
+  lumen_reserve_mac_guest_address_space(lumen_ps5_direct_guest_address_space_test)
+  add_executable(lumen_ps5_direct_memory_hint_test EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/DirectMemoryHintTests.cpp")
+  target_compile_options(lumen_ps5_direct_memory_hint_test PRIVATE -fexceptions)
+  target_link_libraries(lumen_ps5_direct_memory_hint_test PRIVATE lumen_ps5_direct_engine)
+  lumen_reserve_mac_guest_address_space(lumen_ps5_direct_memory_hint_test)
+endif()
 add_executable(lumen_ps5_direct_guest_io_test EXCLUDE_FROM_ALL
   "${KYTY_TESTS_DIR}/DirectGuestIoTests.cpp")
 target_compile_options(lumen_ps5_direct_guest_io_test PRIVATE -fexceptions)
@@ -55,7 +72,8 @@ if(LUMEN_PS5_NATIVE_METAL)
     OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
   target_compile_options(lumen_ps5_direct_metal_cull_test PRIVATE -fobjc-arc)
   target_include_directories(lumen_ps5_direct_metal_cull_test PRIVATE
-    "${KYTY_THIRD_PARTY_DIR}/Vulkan-Headers/include")
+    "${KYTY_THIRD_PARTY_DIR}/Vulkan-Headers/include"
+    "${KYTY_THIRD_PARTY_DIR}/SPIRV-Headers/include")
   target_link_libraries(lumen_ps5_direct_metal_cull_test PRIVATE lumen_ps5_native_metal)
 endif()
 
@@ -97,9 +115,9 @@ if(NOT LUMEN_PS5_NATIVE_METAL)
   find_library(LUMEN_PS5_TEST_VULKAN_LIBRARY NAMES MoltenVK HINTS /opt/homebrew/lib
     DOC "Native Vulkan implementation for the direct renderer correctness tests")
 endif()
-set(direct_renderer_modes bda-page-table buffer-cache-range)
+set(direct_renderer_modes direct-registers bda-page-table buffer-cache-range)
 if(LUMEN_PS5_NATIVE_METAL)
-  list(APPEND direct_renderer_modes native-metal-contract native-metal-vertex-subgroup null-descriptor-fallback
+  list(APPEND direct_renderer_modes native-metal-contract native-metal-mesh native-metal-vertex-subgroup null-descriptor-fallback
     texture-head-cpu-write texture-tail-cpu-write native-metal-tessellation
     native-metal-cull-distance tessellation agc-address-admission)
 endif()

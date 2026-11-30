@@ -22,6 +22,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <span>
 #include <vector>
 
 #define KYTY_HW_CTX_PARSER_ARGS                                                                    \
@@ -1946,8 +1947,9 @@ KYTY_CP_OP_PARSER(CpOpIndirectBuffer) {
 		     control_flags);
 	}
 
-	auto* indirect_buffer =
-	    reinterpret_cast<const uint32_t*>(buffer[0] | (static_cast<uint64_t>(buffer[1]) << 32u));
+	// The low two bits of the packet target are not part of the DWORD address.
+	auto* indirect_buffer = reinterpret_cast<const uint32_t*>(
+	    (buffer[0] & ~3u) | (static_cast<uint64_t>(buffer[1]) << 32u));
 	uint32_t                     indirect_num_dw = control & 0xfffffu;
 	static std::atomic<uint32_t> indirect_log_count {0};
 	if (indirect_log_count.fetch_add(1) < 128) {
@@ -2408,6 +2410,18 @@ KYTY_CP_OP_PARSER(CpOpReleaseMem) {
 	return 7;
 }
 
+// A malformed packet must not partially update the register file.
+static bool ApplyRegisterRange(CommandProcessor& cp, std::span<const hw_ctx_indirect_func_t> table,
+                               uint32_t first, const uint32_t* values, uint32_t count) {
+	if (first >= table.size() || count > table.size() - first) return false;
+	const auto handlers = table.subspan(first, count);
+	if (std::ranges::find(handlers, nullptr) != handlers.end()) return false;
+	for (uint32_t i = 0; i < count; ++i) {
+		handlers[i](cp, first + i, values[i]);
+	}
+	return true;
+}
+
 KYTY_CP_OP_PARSER(CpOpSetContextReg) {
 	KYTY_PROFILER_FUNCTION();
 
@@ -2426,20 +2440,8 @@ KYTY_CP_OP_PARSER(CpOpSetContextReg) {
 	auto pfunc = g_hw_ctx_func[cmd_offset & (Pm4::CX_NUM - 1)];
 
 	if (pfunc == nullptr) {
-		auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
-		bool handled    = true;
-		for (uint32_t i = 0; i < num_values; i++) {
-			if (cmd_offset + i >= Pm4::CX_NUM ||
-			    g_hw_ctx_indirect_func[(cmd_offset + i) & (Pm4::CX_NUM - 1)] == nullptr) {
-				handled = false;
-				break;
-			}
-		}
-		if (handled) {
-			for (uint32_t i = 0; i < num_values; i++) {
-				g_hw_ctx_indirect_func[(cmd_offset + i) & (Pm4::CX_NUM - 1)](cp, cmd_offset + i,
-				                                                             buffer[1 + i]);
-			}
+		const auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
+		if (ApplyRegisterRange(cp, g_hw_ctx_indirect_func, cmd_offset, buffer + 1, num_values)) {
 			return num_values + 1u;
 		}
 		EXIT("unknown context register\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32
@@ -2467,18 +2469,8 @@ KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 	auto pfunc = g_hw_sh_func[cmd_offset];
 
 	if (pfunc == nullptr) {
-		auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
-		bool handled    = num_values != 0;
-		for (uint32_t i = 0; i < num_values; i++) {
-			if (cmd_offset + i >= Pm4::SH_NUM || g_hw_sh_indirect_func[cmd_offset + i] == nullptr) {
-				handled = false;
-				break;
-			}
-		}
-		if (handled) {
-			for (uint32_t i = 0; i < num_values; i++) {
-				g_hw_sh_indirect_func[cmd_offset + i](cp, cmd_offset + i, buffer[1 + i]);
-			}
+		const auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
+		if (num_values != 0 && ApplyRegisterRange(cp, g_hw_sh_indirect_func, cmd_offset, buffer + 1, num_values)) {
 			return num_values + 1u;
 		}
 		EXIT("unknown shader register\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32
@@ -2523,20 +2515,8 @@ KYTY_CP_OP_PARSER(CpOpSetUconfigReg) {
 	auto pfunc = g_hw_uc_func[cmd_offset & (Pm4::UC_NUM - 1)];
 
 	if (pfunc == nullptr) {
-		auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
-		bool handled    = true;
-		for (uint32_t i = 0; i < num_values; i++) {
-			if (cmd_offset + i >= Pm4::UC_NUM ||
-			    g_hw_uc_indirect_func[(cmd_offset + i) & (Pm4::UC_NUM - 1)] == nullptr) {
-				handled = false;
-				break;
-			}
-		}
-		if (handled) {
-			for (uint32_t i = 0; i < num_values; i++) {
-				g_hw_uc_indirect_func[(cmd_offset + i) & (Pm4::UC_NUM - 1)](cp, cmd_offset + i,
-				                                                            buffer[1 + i]);
-			}
+		const auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
+		if (ApplyRegisterRange(cp, g_hw_uc_indirect_func, cmd_offset, buffer + 1, num_values)) {
 			return num_values + 1u;
 		}
 		EXIT("unknown user config register\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32
@@ -2678,10 +2658,8 @@ KYTY_CP_OP_PARSER(CpOpWriteData) {
 	return 1 + dw_num;
 }
 
-void GraphicsInitJmpTablesCxIndirect() {
-	for (auto& func: g_hw_ctx_indirect_func) {
-		func = nullptr;
-	}
+static constexpr auto MakeCxIndirectTable() {
+	std::array<hw_ctx_indirect_func_t, Pm4::CX_NUM> g_hw_ctx_indirect_func {};
 
 	for (auto cmd_offset = Pm4::SPI_PS_INPUT_CNTL_0; cmd_offset <= Pm4::SPI_PS_INPUT_CNTL_31;
 	     cmd_offset++) {
@@ -3567,12 +3545,14 @@ void GraphicsInitJmpTablesCxIndirect() {
 	g_hw_ctx_indirect_func[Pm4::DB_EQAA] = [](KYTY_HW_CTX_INDIRECT_ARGS) {
 		cp.GetCtx().SetEqaaControl(ParseEqaaControl(value));
 	};
+	return g_hw_ctx_indirect_func;
 }
 
-void GraphicsInitJmpTablesShIndirect() {
-	for (auto& func: g_hw_sh_indirect_func) {
-		func = nullptr;
-	}
+constinit const std::array<hw_ctx_indirect_func_t, Pm4::CX_NUM> g_hw_ctx_indirect_func =
+    MakeCxIndirectTable();
+
+static constexpr auto MakeShIndirectTable() {
+	std::array<hw_sh_indirect_func_t, Pm4::SH_NUM> g_hw_sh_indirect_func {};
 
 	g_hw_sh_indirect_func[Pm4::COMPUTE_PGM_LO] = [](KYTY_HW_SH_INDIRECT_ARGS) {
 		HwShSetCsRegister(cp, cmd_offset, value);
@@ -3870,12 +3850,14 @@ void GraphicsInitJmpTablesShIndirect() {
 		r2.shared_vgprs = KYTY_PM4_GET(value, SPI_SHADER_PGM_RSRC2_PS, SHARED_VGPR_CNT);
 		cp.GetShCtx().SetPsShaderResource2(r2);
 	};
+	return g_hw_sh_indirect_func;
 }
 
-void GraphicsInitJmpTablesUcIndirect() {
-	for (auto& func: g_hw_uc_indirect_func) {
-		func = nullptr;
-	}
+constinit const std::array<hw_sh_indirect_func_t, Pm4::SH_NUM> g_hw_sh_indirect_func =
+    MakeShIndirectTable();
+
+static constexpr auto MakeUcIndirectTable() {
+	std::array<hw_uc_indirect_func_t, Pm4::UC_NUM> g_hw_uc_indirect_func {};
 	for (uint32_t i = 0; i < 4; ++i) {
 		g_hw_uc_indirect_func[Pm4::FSR_CONTROL_POINTS_LEFT_X + i] = [](KYTY_HW_UC_INDIRECT_ARGS) {
 			cp.GetUcfg().SetFsrControlPoint(0, cmd_offset - Pm4::FSR_CONTROL_POINTS_LEFT_X, value);
@@ -3965,6 +3947,10 @@ void GraphicsInitJmpTablesUcIndirect() {
 			     cmd_offset, value);
 		}
 	};
+	return g_hw_uc_indirect_func;
 }
+
+constinit const std::array<hw_uc_indirect_func_t, Pm4::UC_NUM> g_hw_uc_indirect_func =
+    MakeUcIndirectTable();
 
 } // namespace Libs::Graphics

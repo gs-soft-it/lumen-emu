@@ -197,6 +197,7 @@ struct VideoOutConfig {
 	VideoOutConfig*                     master      = nullptr;
 	uint32_t                            slave_count = 0;
 	int                                 flip_rate   = 0;
+	uint64_t                            last_flip_vblank = 0;
 	uint64_t                            output_mode = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
 	float                               gamma       = 1.0f;
 	VideoOutFlipStatus                  flip_status;
@@ -345,7 +346,10 @@ static void TriggerVideoOutEvent(EventQueue::KernelEqueueEvent* event, void* tri
 	triggered_event.fflags =
 	    triggered_event.fflags < 0xfu ? triggered_event.fflags + 1u : triggered_event.fflags;
 	triggered_event.data = MakeVideoOutEventData(triggered_event.data, trigger_data);
-	if (event->triggered) {
+	// Vblanks carry the latest counter. Distinct flip and mode notifications retain their payloads.
+	const bool vblank = event->event.ident == VideoOutEventId(VideoOutEventKind::Vblank) ||
+	                    event->event.ident == VideoOutEventId(VideoOutEventKind::PreVblankStart);
+	if (event->triggered && !vblank) {
 		event->pending_events.push_back(triggered_event);
 		return;
 	}
@@ -502,9 +506,8 @@ static bool IsFlipDueLocked(const VideoOutConfig& cfg, uint64_t generation) {
 	if (!cfg.opened || cfg.closing || cfg.generation != generation) {
 		return false;
 	}
-	const int interval = cfg.flip_rate + 1;
-
-	return interval <= 1 || (cfg.vblank_status.count % static_cast<uint64_t>(interval)) == 0;
+	const auto interval = static_cast<uint64_t>(cfg.flip_rate) + 1;
+	return interval == 1 || cfg.vblank_status.count - cfg.last_flip_vblank >= interval;
 }
 
 static bool IsValidBufferIndex(int index) {
@@ -691,6 +694,7 @@ int VideoOutDriver::Impl::Open(int bus_type, int index) {
 	config.flip_status.flipArg       = -1;
 	config.flip_status.currentBuffer = -1;
 	config.flip_status.count         = 0;
+	config.last_flip_vblank          = 0;
 	config.pre_vblank_status         = VideoOutVblankStatus();
 	config.vblank_status             = VideoOutVblankStatus();
 
@@ -1240,7 +1244,7 @@ bool FlipQueue::Flip(uint32_t micros) {
 	m_processing = true;
 	m_mutex.Unlock();
 
-	// Lock each port in bus order, then present and complete the whole group at one Vblank.
+	// Check the group at one Vblank, locking its ports in bus order.
 	std::sort(requests.begin(), requests.begin() + count,
 	          [](const auto& a, const auto& b) { return a.cfg->bus < b.cfg->bus; });
 	bool due = true;
@@ -1254,10 +1258,17 @@ bool FlipQueue::Flip(uint32_t micros) {
 		}
 		layers[i] = {r.frame, r.cfg->bus, r.premultiplied_alpha, r.trace_origin};
 	}
+	// Presenting requests pin their frames until Cancel observes completion.
+	for (size_t i = count; i != 0; i--) {
+		requests[i - 1].cfg->mutex.Unlock();
+	}
 	if (due) {
 		m_presenter.Present(std::span(layers.data(), count));
 	}
 
+	for (size_t i = 0; i < count; i++) {
+		requests[i].cfg->mutex.Lock();
+	}
 	m_mutex.Lock();
 	for (auto it = m_requests.begin(); it != m_requests.end();) {
 		if (it->group != group) {
@@ -1269,6 +1280,7 @@ bool FlipQueue::Flip(uint32_t micros) {
 			continue;
 		}
 		auto& r = *it;
+		r.cfg->last_flip_vblank = r.cfg->vblank_status.count;
 		r.cfg->flip_status.count++;
 		r.cfg->flip_status.processTime              = LibKernel::KernelGetProcessTime();
 		r.cfg->flip_status.processTimeCounter       = LibKernel::KernelGetProcessTimeCounter();
@@ -1646,8 +1658,6 @@ void VideoOutDriver::WaitFlipDone(int handle, int index) {
 }
 
 KYTY_SYSV_ABI int VideoOutGetFlipStatus(int handle, VideoOutFlipStatus* status) {
-	PRINT_NAME();
-
 	if (status == nullptr) {
 		return VIDEO_OUT_ERROR_INVALID_ADDRESS;
 	}
@@ -1659,17 +1669,19 @@ KYTY_SYSV_ABI int VideoOutGetFlipStatus(int handle, VideoOutFlipStatus* status) 
 
 	DriverState().GetFlipQueue().GetFlipStatus(*ctx, *status);
 
-	LOGF("\t count = %" PRIu64 "\n"
-	     "\t processTime = %" PRIu64 "\n"
-	     "\t processTimeCounter = %" PRIu64 "\n"
-	     "\t submitProcessTimeCounter = %" PRIu64 "\n"
-	     "\t flipArg = %" PRId64 "\n"
-	     "\t gcQueueNum = %d\n"
-	     "\t flipPendingNum = %d\n"
-	     "\t currentBuffer = %d\n",
-	     status->count, status->processTime, status->processTimeCounter,
-	     status->submitProcessTimeCounter, status->flipArg, status->gcQueueNum,
-	     status->flipPendingNum, status->currentBuffer);
+	if (Config::GraphicsDebugDumpEnabled()) {
+		LOGF("\t count = %" PRIu64 "\n"
+		     "\t processTime = %" PRIu64 "\n"
+		     "\t processTimeCounter = %" PRIu64 "\n"
+		     "\t submitProcessTimeCounter = %" PRIu64 "\n"
+		     "\t flipArg = %" PRId64 "\n"
+		     "\t gcQueueNum = %d\n"
+		     "\t flipPendingNum = %d\n"
+		     "\t currentBuffer = %d\n",
+		     status->count, status->processTime, status->processTimeCounter,
+		     status->submitProcessTimeCounter, status->flipArg, status->gcQueueNum,
+		     status->flipPendingNum, status->currentBuffer);
+	}
 
 	return OK;
 }
@@ -1693,8 +1705,6 @@ KYTY_SYSV_ABI int VideoOutIsFlipPending(int handle) {
 }
 
 KYTY_SYSV_ABI int VideoOutGetVblankStatus(int handle, VideoOutVblankStatus* status) {
-	PRINT_NAME();
-
 	if (status == nullptr) {
 		return VIDEO_OUT_ERROR_INVALID_ADDRESS;
 	}
@@ -1708,10 +1718,12 @@ KYTY_SYSV_ABI int VideoOutGetVblankStatus(int handle, VideoOutVblankStatus* stat
 	*status = ctx->vblank_status;
 	ctx->mutex.Unlock();
 
-	LOGF("\t count = %" PRIu64 "\n"
-	     "\t processTime = %" PRIu64 "\n"
-	     "\t processTimeCounter = %" PRIu64 "\n",
-	     status->count, status->processTime, status->processTimeCounter);
+	if (Config::GraphicsDebugDumpEnabled()) {
+		LOGF("\t count = %" PRIu64 "\n"
+		     "\t processTime = %" PRIu64 "\n"
+		     "\t processTimeCounter = %" PRIu64 "\n",
+		     status->count, status->processTime, status->processTimeCounter);
+	}
 
 	return OK;
 }

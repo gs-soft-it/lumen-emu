@@ -4,6 +4,10 @@
 #include "common/arch.h"
 #include "common/signal_context.h"
 
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+#include "core/darwin_vm.h"
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(__linux__) && defined(ARCH_ARM64)
@@ -93,5 +97,31 @@ bool IsWriteError(void* ctx) {
 #error "Unsupported architecture"
 #endif
 }
+
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+bool IsRestoredDataPageFault(void* ctx, const void* fault_address) {
+    const auto* state = static_cast<const ucontext_t*>(ctx)->uc_mcontext;
+    const auto esr = state->__es.__esr;
+    const auto exception_class = (esr >> 26) & 0x3f;
+    const auto fault_status = esr & 0x3f;
+    // Only a stage-one data translation or permission fault can be made
+    // obsolete by another thread's mprotect. Alignment faults must propagate.
+    if ((exception_class != 0x24 && exception_class != 0x25) ||
+        ((fault_status & ~3u) != 0x04 && (fault_status & ~3u) != 0x0c))
+        return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(fault_address);
+    Lumen::DarwinVM::Address begin = address;
+    Lumen::DarwinVM::Size size{};
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    const auto result = Lumen::DarwinVM::Region(mach_task_self(), &begin, &size,
+        VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count, &object);
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    const auto required = (esr & 0x40) ? VM_PROT_WRITE : VM_PROT_READ;
+    return result == KERN_SUCCESS && begin <= address && address - begin < size &&
+           (info.protection & required) != 0;
+}
+#endif
 
 } // namespace Common

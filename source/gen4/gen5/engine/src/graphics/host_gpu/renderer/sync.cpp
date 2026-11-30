@@ -82,9 +82,14 @@ static void InterruptEventTriggerFunc(LibKernel::EventQueue::KernelEqueueEvent* 
 	EXIT_IF(event == nullptr);
 
 	auto triggered_event = event->event;
-	triggered_event.fflags++;
+	triggered_event.fflags = 1;
 	triggered_event.data = reinterpret_cast<intptr_t>(trigger_data);
 	if (event->triggered) {
+		auto& newest = event->pending_events.empty() ? event->event : event->pending_events.back();
+		if (newest.data == triggered_event.data) {
+			++newest.fflags;
+			return;
+		}
 		event->pending_events.push_back(triggered_event);
 	} else {
 		event->event     = triggered_event;

@@ -22,9 +22,6 @@ public:
     explicit Swapchain(const Instance& instance, const Frontend::WindowSDL& window);
     ~Swapchain();
 
-    /// Creates (or recreates) the swapchain with a given size.
-    void Create(u32 width, u32 height);
-
     /// Recreates the swapchain with a given size and current surface.
     void Recreate(u32 width, u32 height);
 
@@ -51,6 +48,14 @@ public:
 
     vk::SurfaceFormatKHR GetSurfaceFormat() const {
         return surface_format;
+    }
+
+    bool SupportsReadback() const {
+        return bool(image_usage & vk::ImageUsageFlagBits::eTransferSrc);
+    }
+
+    bool NeedsRecreation() const {
+        return needs_recreation;
     }
 
     vk::SwapchainKHR GetHandle() const {
@@ -96,23 +101,33 @@ public:
     }
 
 private:
+    struct CreationResult {
+        const char* reason = nullptr;
+        vk::Result result = vk::Result::eSuccess;
+    };
+
+    CreationResult Create(u32 width, u32 height);
+#ifdef __ANDROID__
+    bool HandleAndroidPresentation(vk::Result result, const char* operation, bool acquiring);
+#endif
+
     /// Selects the best available swapchain image format
-    bool FindPresentFormat();
+    CreationResult FindPresentFormat();
 
     /// Selects the best available present mode
     void FindPresentMode();
 
     /// Sets the surface properties according to device capabilities
-    bool SetSurfaceProperties();
+    CreationResult SetSurfaceProperties();
 
     /// Destroys current swapchain resources
     void Destroy();
 
     /// Performs creation of image views and framebuffers from the swapchain images
-    void SetupImages();
+    CreationResult SetupImages();
 
     /// Creates the image acquired and present ready semaphores
-    void RefreshSemaphores();
+    CreationResult RefreshSemaphores();
 
 private:
     const Instance& instance;
@@ -120,7 +135,7 @@ private:
     vk::SwapchainKHR swapchain{};
     vk::SurfaceKHR surface{};
     vk::SurfaceFormatKHR surface_format;
-    vk::Format view_format;
+    vk::ImageUsageFlags image_usage;
     vk::PresentModeKHR present_mode;
     vk::Extent2D extent;
     vk::SurfaceTransformFlagBitsKHR transform;
@@ -136,6 +151,9 @@ private:
     u32 frame_index = 0;
     bool needs_recreation = true;
     bool needs_surface_recreation = false;
+#ifdef __ANDROID__
+    bool retried_unknown_acquire = false;
+#endif
     bool unthrottled_presentation = false;
     bool needs_hdr = false;    // The game requested HDR swapchain
     bool supports_hdr = false; // SC supports HDR output

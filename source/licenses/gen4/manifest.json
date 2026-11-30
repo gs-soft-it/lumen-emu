@@ -671,7 +671,7 @@
       }
     },
     "dependencies.lock.json": {
-      "sha256": "811786656bd788ceb5f940bedb98cf884eaa70162a428562d224598ce6cef526",
+      "sha256": "3aa53479d6e2075f667f8ac511ba146738d73030a5275f01a11ca4b13f60f21a",
       "origin": {
         "path": "source/gen4/tools/dependencies.lock.json"
       }
