@@ -78,6 +78,8 @@ Use a suitably powerful device with adequate cooling, and stop if it becomes exc
 
 ## Compatibility
 
+[iPhone 15 Pro game reports](#iphone-15-pro-game-reports) · [Android game reports](#game-reports)
+
 ### GPU and device compatibility
 
 | GPU family | Driver options | Current scope |
@@ -143,7 +145,7 @@ A contribution does not guarantee a requested feature, game or device compatibil
 
 ## Public source scope
 
-The emulator-core sources are public at [gs-soft-it/lumen-emu](https://github.com/gs-soft-it/lumen-emu), starting from a snapshot exported on 23 October 2026 without the original project's Git history. The **9 November 2026** source update includes the iOS runtime changes described in [SOURCE_SNAPSHOT.json](SOURCE_SNAPSHOT.json).
+The emulator-core sources are public at [gs-soft-it/lumen-emu](https://github.com/gs-soft-it/lumen-emu), starting from a snapshot exported on 23 October 2026 without the original project's Git history. Each export records its source revision and the changes included from the development checkout. [Current source snapshot](SOURCE_SNAPSHOT.json)
 
 Included: emulator engines, CPU translation and virtual memory, rendering, native host bridges, build scripts, dependency locks, local patches, tests and licence records. Runtime input, IME and in-game guest dialogs remain part of the core.
 
@@ -184,6 +186,20 @@ The experimental iOS app targets **ARM64 iPhone and iPad devices** and has a min
 
 **[Download the build 5 IPA](https://github.com/gs-soft-it/lumen-emu/releases/download/v0.1.0-ios-build5/LumenEmu-iOS-0.1.0-build5-arm64.ipa)** · [Release notes, checksums, and source](https://github.com/gs-soft-it/lumen-emu/releases/tag/v0.1.0-ios-build5)
 
+### iPhone 15 Pro game reports
+
+The developer reported these five games as playable on an **iPhone 15 Pro**.
+
+| Game | Console | Title ID | iPhone 15 Pro |
+| --- | --- | --- | --- |
+| Brotato | PS4 | `CUSA40582` | 🟢 Playable |
+| Minecraft: PlayStation 4 Edition | PS4 | `CUSA00265` | 🟢 Playable |
+| Super Meat Boy | PS4 | `CUSA03454` | 🟢 Playable |
+| Dreaming Sarah | PS5 | `PPSA02929` | 🟢 Playable |
+| God of War: Sons of Sparta | PS5 | `PPSA28997` | 🟢 Playable |
+
+Brotato, Super Meat Boy and Dreaming Sarah were tested with development build 3 on iOS 27.2. The Minecraft and God of War reports identify the phone model but give no iOS or Lumen version. The developer did not report frame rates, completion or a repeat test on the downloadable build 5 IPA.
+
 ### Install the IPA with AltStore Classic
 
 1. Install and run AltServer on a Mac or Windows PC. Connect your unlocked iPhone by USB and tap **Trust** if asked. In AltServer, choose **Install AltStore**, select your iPhone, and sign in with your Apple Account. [macOS setup](https://faq.altstore.io/altstore-classic/how-to-install-altstore-macos) · [Windows setup](https://faq.altstore.io/altstore-classic/how-to-install-altstore-windows)
@@ -200,18 +216,6 @@ If you use a free Apple Account, open **My Apps → Refresh All** with AltServer
 4. Return to Lumen and tap **Play** on a game or the included SUCCI demo. Wait for **Starting JIT** to finish. After restarting Lumen, keep LocalDevVPN connected and tap **Play** again to prepare JIT for the new session. If pairing stops working, create and import a fresh record.
 
 The built-in JIT flow was tested on an iPhone 15 Pro running iOS 27.2 with an earlier development-signed build. Build 5 passed Simulator testing. Installation through AltStore Classic and JIT after re-signing build 5 still need to be verified on a physical iPhone.
-
-### iPhone 15 Pro game reports
-
-The developer reported these games playable in hands-on iOS testing.
-
-| Game | Console | Status |
-| --- | --- | --- |
-| Super Meat Boy | PS4 | Playable |
-| Brotato | PS4 | Playable |
-| Dreaming Sarah | PS5 | Playable |
-
-Other titles are pending compatibility testing. 3D game compatibility and performance need further fixes. [iOS changelog](CHANGELOG.md#ios-and-ipados-preview-010-build-5)
 
 ## Prepare the source
 

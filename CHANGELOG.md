@@ -1,5 +1,9 @@
 # Changelog
 
+## iPhone 15 Pro compatibility reports — 30 November 2026
+
+The developer confirmed **Minecraft: PlayStation 4 Edition** and **God of War: Sons of Sparta** as Playable on iPhone 15 Pro. The iOS list now covers three PS4 games and two PS5 games. Each entry identifies the tested console and title ID. [iPhone 15 Pro game reports](README.md#iphone-15-pro-game-reports)
+
 ## Android 0.1.8-spike-fexlab (build 12) — 21 November 2026
 
 The signed GitHub APK includes the dashboard and opens extracted game folders directly. Google Play received its separate build 12 through the store workflow. [GitHub release and APK](https://github.com/gs-soft-it/lumen-emu/releases/tag/v0.1.8-spike-fexlab) · [Written source offer](https://github.com/gs-soft-it/lumen-emu/releases/download/v0.1.8-spike-fexlab/SOURCE-OFFER.txt)
