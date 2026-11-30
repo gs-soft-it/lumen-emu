@@ -184,11 +184,11 @@ APK SHA-256
 
 The experimental iOS app targets **ARM64 iPhone and iPad devices** and has a minimum deployment version of **iOS/iPadOS 17.4**. It uses **FEX with JIT** for PS4 and PS5 CPU emulation and **native Metal** for graphics. The dashboard includes touch controls and the SUCCI benchmark. In Settings, use **Choose library folder…** to select a folder in Files containing your extracted games. Lumen reads them in place.
 
-**[Download the build 5 IPA](https://github.com/gs-soft-it/lumen-emu/releases/download/v0.1.0-ios-build5/LumenEmu-iOS-0.1.0-build5-arm64.ipa)** · [Release notes, checksums, and source](https://github.com/gs-soft-it/lumen-emu/releases/tag/v0.1.0-ios-build5)
+**[Download the 0.1.0 build 6 IPA for AltStore Classic](https://github.com/gs-soft-it/lumen-emu/releases/download/v0.1.0-ios-build6/LumenEmu-iOS-0.1.0-build6-arm64.ipa)** · [Release notes](https://github.com/gs-soft-it/lumen-emu/releases/tag/v0.1.0-ios-build6) · [SHA-256 checksums](https://github.com/gs-soft-it/lumen-emu/releases/download/v0.1.0-ios-build6/SHA256SUMS.txt)
 
 ### iPhone 15 Pro game reports
 
-The developer reported these five games as playable on an **iPhone 15 Pro**.
+These five games were reported as **Playable** on an **iPhone 15 Pro**. Build 6 shows the rating on each library card and identifies the test device in the game details. Other title IDs display **Not tested** until an iOS report is available.
 
 | Game | Console | Title ID | iPhone 15 Pro |
 | --- | --- | --- | --- |
@@ -198,7 +198,7 @@ The developer reported these five games as playable on an **iPhone 15 Pro**.
 | Dreaming Sarah | PS5 | `PPSA02929` | 🟢 Playable |
 | God of War: Sons of Sparta | PS5 | `PPSA28997` | 🟢 Playable |
 
-Brotato, Super Meat Boy and Dreaming Sarah were tested with development build 3 on iOS 27.2. The Minecraft and God of War reports identify the phone model but give no iOS or Lumen version. The developer did not report frame rates, completion or a repeat test on the downloadable build 5 IPA.
+Brotato, Super Meat Boy and Dreaming Sarah were tested with development build 3 on iOS 27.2. The Minecraft and God of War reports identify the phone model only. The Minecraft entry applies specifically to the PS4 edition.
 
 ### Install the IPA with AltStore Classic
 
@@ -215,7 +215,7 @@ If you use a free Apple Account, open **My Apps → Refresh All** with AltServer
 3. Install and open LocalDevVPN on the iPhone. Join a Wi-Fi network and tap **Connect**. Allow the VPN configuration and local network access if prompted. You can open the VPN from Lumen's JIT setup screen. [LocalDevVPN on the App Store](https://apps.apple.com/app/id6755608044)
 4. Return to Lumen and tap **Play** on a game or the included SUCCI demo. Wait for **Starting JIT** to finish. After restarting Lumen, keep LocalDevVPN connected and tap **Play** again to prepare JIT for the new session. If pairing stops working, create and import a fresh record.
 
-The built-in JIT flow was tested on an iPhone 15 Pro running iOS 27.2 with an earlier development-signed build. Build 5 passed Simulator testing. Installation through AltStore Classic and JIT after re-signing build 5 still need to be verified on a physical iPhone.
+The built-in JIT flow was tested on an iPhone 15 Pro running iOS 27.2 with an earlier development-signed build. Simulator checks for build 6 covered the five dashboard ratings, loading both FEX runtime frameworks and preparing JIT for each console. Installation via AltStore Classic, JIT after re-signing and gameplay on a physical device remain unverified for the build 6 IPA.
 
 ## Prepare the source
 
@@ -344,4 +344,4 @@ The initial export recorded CMake parsing, the native Metal build graph, source-
 
 Read [LICENSE](LICENSE), [LICENSES.md](LICENSES.md) and [NOTICE](NOTICE), along with the per-file notices and dependency records. Original Lumen integration is GPL-2.0-only unless a file says otherwise. This does not replace inherited MIT, GPL-2.0-or-later or other component terms.
 
-The iOS release includes a separate corresponding-source archive with the application shell, dependency pins, build recipes and materials for relinking. The licence inventory also records issues that apply to other platform builds and earlier binaries. [iOS release materials](https://github.com/gs-soft-it/lumen-emu/releases/tag/v0.1.0-ios-build5)
+Anyone may request the complete corresponding source for the iOS build 6 IPA from GS-Soft, including the iOS dashboard, build recipes and relinking materials. The written offer includes contact details and terms. [Build 6 source offer](https://github.com/gs-soft-it/lumen-emu/releases/download/v0.1.0-ios-build6/SOURCE-OFFER.txt)

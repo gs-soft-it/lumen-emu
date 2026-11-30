@@ -1,5 +1,13 @@
 # Changelog
 
+## iOS 0.1.0 (build 6) — 30 November 2026
+
+The ARM64 IPA for AltStore Classic includes updated PS4 and PS5 DIRECT C13/FEX runtimes, native Metal graphics and the StikJIT 2.0.1 helper. It requires iOS or iPadOS 17.4 or later. [Release and downloads](https://github.com/gs-soft-it/lumen-emu/releases/tag/v0.1.0-ios-build6)
+
+Build 6 displays the five iPhone 15 Pro results in the library and game details. Simulator checks covered these ratings, runtime loading and JIT preparation. Installation and gameplay on a physical device remain unverified for this IPA. [iPhone 15 Pro game reports](README.md#iphone-15-pro-game-reports)
+
+GS-Soft offers the complete corresponding source for this IPA, including the iOS dashboard, on request. [Written source offer](https://github.com/gs-soft-it/lumen-emu/releases/download/v0.1.0-ios-build6/SOURCE-OFFER.txt) · [Download checksums](https://github.com/gs-soft-it/lumen-emu/releases/download/v0.1.0-ios-build6/SHA256SUMS.txt)
+
 ## iPhone 15 Pro compatibility reports — 30 November 2026
 
 The developer confirmed **Minecraft: PlayStation 4 Edition** and **God of War: Sons of Sparta** as Playable on iPhone 15 Pro. The iOS list now covers three PS4 games and two PS5 games. Each entry identifies the tested console and title ID. [iPhone 15 Pro game reports](README.md#iphone-15-pro-game-reports)
